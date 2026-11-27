@@ -20,7 +20,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.app.model.*
 import com.lunaexplorer.core.*
 
@@ -35,7 +34,7 @@ internal fun QueueDialog(
     onReport: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = onDismiss, properties = vaultDialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.widthIn(max = 620.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 32.dp).heightIn(max = 680.dp),
             shape = RoundedCornerShape(20.dp), tonalElevation = 4.dp) {
             Column {
@@ -163,11 +162,12 @@ private fun OperationRow(
 }
 
 @Composable
-internal fun OverwriteWarning(onDismiss: () -> Unit, onConfirm: () -> Unit) {
+internal fun OverwriteWarning(inVault: Boolean = false, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     AlertDialog(
+        properties = vaultDialogProperties(),
         onDismissRequest = onDismiss,
         title = { Text("Overwrite?") },
-        text = { Text("FTP cannot protect against concurrent changes.") },
+        text = { Text(if (inVault) "This vault cannot protect against concurrent changes." else "FTP cannot protect against concurrent changes.") },
         confirmButton = { TextButton(onClick = onConfirm) { Text("Overwrite") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )

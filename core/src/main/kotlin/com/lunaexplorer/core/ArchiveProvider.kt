@@ -151,6 +151,7 @@ class ArchiveProvider(
         password: String? = null,
         progress: (ArchiveReading) -> Unit = {},
     ): NodeRef = withContext(dispatcher) {
+        if (archive.isVaultEntry) throw StorageException(StorageError.UNSUPPORTED, "Archive browsing is unavailable inside a vault")
         val handle = handleFor(archive)
         val root = NodeRef(id, "$handle|")
         current(handle, version)?.let { cached ->
@@ -958,6 +959,9 @@ class ArchiveProvider(
     // Mutations are recorded in Pending and applied by one rewrite per archive in flush(). Reads
     // within the run see them as already applied.
     override suspend fun create(parent: NodeRef, name: String, directory: Boolean, mimeType: String): Entry {
+        if (currentCoroutineContext()[StorageRun]?.sourcesContainVaultData == true) {
+            throw StorageException(StorageError.UNSUPPORTED, "Editing this archive requires a plaintext temporary file; create a new archive instead")
+        }
         val (handle, folder) = decode(parent)
         val archive = editableArchive(handle, "added to")
         validateName(name)

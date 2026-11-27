@@ -6,7 +6,10 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Screen
+import com.lunaexplorer.core.LocalVaultBacking
+import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +30,18 @@ class Bookmarks(
     private val message: (String) -> Unit,
     private val ownDataPath: () -> String?,
 ) {
+    internal fun vaultProposal(ref: NodeRef): Bookmark? {
+        val backing = (providers.all.firstOrNull { it.id == ref.provider } as? LocalVaultBacking)?.backingDirectory
+            ?: return null
+        return Bookmark(backing.name.ifEmpty { backing.path }, Destination.Vault(backing.path))
+    }
+
+    fun addVault(title: String, destination: Destination.Vault, list: BookmarkList) {
+        val name = title.ifEmpty { File(destination.backingPath).name.ifEmpty { destination.backingPath } }
+        state.update { it.withBookmarks(list, it.bookmarksIn(list).adding(Bookmark(name, destination))) }
+        persist()
+    }
+
     /** For providers without paths: the bookmark keeps the breadcrumbs instead. */
     fun addLocation(title: String, location: Location, file: Boolean, list: BookmarkList = BookmarkList.SIDEBAR) {
         val name = title.trim().ifEmpty { location.title }
@@ -69,6 +84,14 @@ class Bookmarks(
     fun edit(bookmark: Bookmark, title: String, path: String, list: BookmarkList = BookmarkList.SIDEBAR) {
         val place = when (val destination = bookmark.destination) {
             is Destination.Tool, is Destination.Procedure -> { rename(bookmark, title, list); return }
+            is Destination.Vault -> {
+                val edited = bookmark.copy(title = title.ifEmpty { bookmark.title }, destination = Destination.Vault(path))
+                state.update { state ->
+                    state.withBookmarks(list, state.bookmarksIn(list).map { if (it.id == bookmark.id) edited else it })
+                }
+                persist()
+                return
+            }
             is Destination.Place -> destination
         }
         if (place.path == null && place.location != null) { rename(bookmark, title, list); return }
@@ -207,3 +230,7 @@ class Bookmarks(
         const val APP_DATA_TITLE = "Luna app data"
     }
 }
+
+internal val BrowserState.proposesVaultRoot: Boolean get() = location?.ref?.let { ref ->
+    ref.isVaultEntry && selected.isEmpty() && roots.any { it.ref == ref } && (screen == Screen.BROWSER || screen == Screen.HOME)
+} == true

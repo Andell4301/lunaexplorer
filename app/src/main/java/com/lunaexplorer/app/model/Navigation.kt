@@ -41,6 +41,15 @@ enum class Screen(val title: String) {
     PROCEDURES("Stored procedures"),
 }
 
+internal fun BrowserTab.withoutLocations(remove: (Location) -> Boolean): BrowserTab? {
+    val kept = history.indices.filterNot { remove(history[it]) }
+    if (kept.size == history.size) return this
+    if (kept.isEmpty()) return null
+    val current = (kept.count { it <= index } - 1).coerceAtLeast(0)
+    return copy(history = kept.map(history::get), index = current,
+        floor = (kept.count { it <= floor } - 1).coerceIn(0, current))
+}
+
 data class ArchiveOpening(val name: String, val bytesRead: Long = 0, val total: Long? = null, val fromStart: Boolean = false)
 
 sealed interface View {

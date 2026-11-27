@@ -6,7 +6,7 @@ Bug reports, focused fixes and improvements are welcome. For substantial changes
 
 Follow the [build instructions](README.md#build) and use the checked-in Gradle wrapper. Dependencies and toolchain versions are pinned in the Gradle files. Keep local SDK paths, credentials, signing keys and generated files out of version control.
 
-The local terminal builds a small PTY library with NDK 30.0.16248370 and CMake 3.22.1. Install both through the SDK manager.
+Install NDK 30.0.16248370 and CMake 3.22.1 through the SDK manager for the terminal and vault libraries. Install Go 1.26.0 or later and put `go` on PATH for gocryptfs.
 
 The app targets Java 17 bytecode. The `app` module uses Android Gradle Plugin's built-in Kotlin support; the `core` module uses the Kotlin JVM plugin.
 

@@ -5,6 +5,9 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.BrowserTab
 import com.lunaexplorer.app.model.FolderView
 import com.lunaexplorer.app.model.Location
+import com.lunaexplorer.app.model.inFileVault
+import com.lunaexplorer.app.model.withoutLocations
+import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.storage.transfer.TransferAccount
 import com.lunaexplorer.app.storage.b2.B2Account
@@ -32,11 +35,11 @@ object SessionCodec {
     val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; encodeDefaults = false }
 
     fun encode(state: BrowserState): String = json.encodeToString(SessionDocument(
-        tabs = state.tabs,
+        tabs = state.tabs.mapNotNull { tab -> tab.withoutLocations { location -> location.crumbs.any { it.ref.isVaultEntry } } },
         activeTabId = state.activeTabId,
-        bookmarks = state.bookmarks,
-        homeBookmarks = state.homeBookmarks,
-        recent = state.recent.take(30),
+        bookmarks = state.bookmarks.filterNot { it.inFileVault },
+        homeBookmarks = state.homeBookmarks.filterNot { it.inFileVault },
+        recent = state.recent.filterNot { location -> location.crumbs.any { it.ref.isVaultEntry } }.take(30),
         preferences = state.preferences,
         folderViews = state.folderViews,
         smbAccounts = state.smbAccounts,

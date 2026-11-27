@@ -60,6 +60,75 @@ class LunaDatabaseTest {
     private fun operation(type: OperationType = OperationType.COPY) =
         OperationRequest(type = type, sources = listOf(source), destination = destination)
 
+    @Test fun `vault jobs and conflict names stay in memory until the volume is locked`() = runBlocking {
+        val vault = NodeRef("vault-test", "opaque")
+        val privateName = "private-document"
+        val job = operation().copy(destination = vault, sources = listOf(NodeRef("local", privateName)),
+            name = privateName, vaultConfirmed = true)
+        database.enqueue(job, privateName)
+        assertEquals(job, database.request(job.id))
+        database.saveConflicts(job.id, listOf(ItemOutcome(job.sources.single(), status = ItemStatus.CONFLICT,
+            conflictName = privateName)), vault = true)
+        database.finish(job.id, "CONFLICT", "1 conflict")
+        assertEquals(privateName, database.queue.value.single().conflictNames.single())
+        database.readableDatabase.rawQuery("SELECT payload,title,detail,conflicts FROM operations", null).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertTrue((0 until cursor.columnCount).none { privateName in cursor.getString(it) })
+        }
+        database.closeVault(vault.provider)
+        assertNull(database.request(job.id))
+        assertFalse(database.resolveConflict(job.id, ConflictPolicy.REPLACE))
+        assertEquals("INTERRUPTED", database.queue.value.single().status)
+    }
+
+    @Test fun `narrowing a mixed vault conflict keeps the retry private and bound to the open vault`() = runBlocking {
+        val vault = NodeRef("vault-test", "opaque")
+        val job = operation().copy(sources = listOf(source, vault), vaultConfirmed = true)
+        val privateName = "private retry"
+        database.enqueue(job, privateName)
+        database.saveConflicts(job.id, listOf(source, vault).map {
+            ItemOutcome(it, status = ItemStatus.CONFLICT, conflictName = privateName)
+        }, vault = true)
+        database.finish(job.id, "CONFLICT", "2 conflicts")
+        assertTrue(database.resolveConflict(job.id, ConflictPolicy.ASK, privateName))
+        val retry = database.queue.value.single { it.status == "QUEUED" }
+        assertEquals(listOf(source), database.request(retry.id)?.sources)
+        database.readableDatabase.rawQuery("SELECT payload,title,detail,conflicts FROM operations", null).use { cursor ->
+            while (cursor.moveToNext()) assertTrue((0 until cursor.columnCount).none { privateName in cursor.getString(it) })
+        }
+        assertEquals(listOf(retry.id), database.closeVault(vault.provider))
+        assertNull(database.request(retry.id))
+        assertTrue(database.queue.value.all { it.status == "INTERRUPTED" && it.conflicts.isEmpty() })
+    }
+
+    @Test fun `a queued vault job cannot replay after process death`() = runBlocking {
+        val request = operation().copy(destination = NodeRef("vault-test", "opaque"), vaultConfirmed = true)
+        database.enqueue(request, "Private title")
+        database.close()
+        database = LunaDatabase(context, databaseName)
+        database.recoverInterrupted()
+        assertNull(database.claimNext())
+        assertEquals("INTERRUPTED", database.queue.value.single().status)
+    }
+
+    @Test fun `a timeout after process death reports the lost transfers without interrupting new ones`() = runBlocking {
+        val old = NodeRef("vault-old", "opaque")
+        val running = operation().copy(destination = old, vaultConfirmed = true, overwriteSource = true)
+        val queued = operation().copy(destination = old, vaultConfirmed = true)
+        database.enqueue(running, "Private")
+        database.enqueue(queued, "Private")
+        assertEquals(running, database.claimNext())
+        reopen()
+        val current = operation().copy(destination = NodeRef("vault-new", "root"), vaultConfirmed = true)
+        database.enqueue(current, "Private")
+        assertEquals(setOf(running.id, queued.id), database.closeVault(old.provider).toSet())
+        val rows = database.queue.value.associateBy { it.id }
+        assertEquals("INTERRUPTED", rows.getValue(running.id).status)
+        assertTrue(rows.getValue(running.id).detail.contains("partially overwritten"))
+        assertEquals("INTERRUPTED", rows.getValue(queued.id).status)
+        assertEquals(current, database.claimNext())
+    }
+
     @Test fun anUnsupportedDatabaseSchemaIsRefusedWithoutDeletingItsContents() = runBlocking {
         val request = operation()
         database.enqueue(request, "Queued copy")

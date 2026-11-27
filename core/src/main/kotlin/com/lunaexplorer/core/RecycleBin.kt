@@ -26,9 +26,12 @@ class RecycleBin(private val registry: ProviderRegistry) {
 
     /** The bin folder on [ref]'s root, created if missing. Null if that storage cannot host one. */
     suspend fun folderFor(ref: NodeRef): Entry? = withContext(Dispatchers.IO) {
+        if (ref.isVaultEntry) return@withContext null
         try {
+            registry.protectVaultBacking(ref, includesChildren = true)
             val provider = registry.provider(ref)
             val root = containingRoot(provider, ref) ?: return@withContext null
+            registry.protectVaultBacking(root)
             if (Capability.CREATE !in provider.stat(root).capabilities) return@withContext null
             provider.child(root, FOLDER) ?: provider.create(root, FOLDER, directory = true)
         } catch (cancelled: CancellationException) {

@@ -73,6 +73,9 @@ data class ProcedureStep(
 ) {
     fun validate() {
         require(id.isNotEmpty()) { "A step ID is required" }
+        require(destination?.ref?.isVaultEntry != true && sources.none { it.location.ref.isVaultEntry }) {
+            "Vault locations belong to an unlocked session and cannot be saved in a procedure"
+        }
         if (control == ProcedureControl.STOP) {
             require(sources.isEmpty() && destination == null && name == null && archive == null &&
                 !createDestination && !keepVersions && !ignoreMissingSources) { "Stop does not accept file options" }

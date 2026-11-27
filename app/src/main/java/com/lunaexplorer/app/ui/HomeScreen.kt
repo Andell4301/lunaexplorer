@@ -25,6 +25,7 @@ internal fun HomeScreen(
     onRenameBookmark: (Bookmark, BookmarkList) -> Unit,
     onAddBookmark: () -> Unit,
 ) {
+    val screenshots = LocalVaultScreenshots.current
     FastLazyColumn(Modifier.fillMaxSize().testTag("home-screen"), contentPadding = PaddingValues(vertical = 12.dp)) {
         item { HomeHeading("STORAGE") }
         items(state.roots.filter { !it.hidden }, key = { "root:${it.ref.provider}:${it.ref.key}" }) { root ->
@@ -62,6 +63,7 @@ internal fun HomeScreen(
             itemsIndexed(state.homeBookmarks, key = { _, it -> "home:${it.id}" }) { index, bookmark ->
                 BookmarkRow(
                     bookmark = bookmark,
+                    title = screenshots.concealedTitle((bookmark.destination as? Destination.Place)?.location, state.roots) ?: bookmark.title,
                     index = index,
                     count = state.homeBookmarks.size,
                     list = BookmarkList.HOME,

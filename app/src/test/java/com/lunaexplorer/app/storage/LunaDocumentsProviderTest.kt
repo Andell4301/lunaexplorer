@@ -190,6 +190,21 @@ class LunaDocumentsProviderTest {
         assertEquals("hello", file.readText())
     }
 
+    @Test fun `a served folder cannot mutate the backing of an open vault`() {
+        val backing = File(shared, "photos")
+        val file = File(backing, "one.jpg")
+        graph.providers.register(object : StorageProvider by graph.local, com.lunaexplorer.core.LocalVaultBacking {
+            override val id = "vault-test"
+            override val backingDirectory = backing
+        })
+        assertThrows(UnsupportedOperationException::class.java) { provider.openDocument(idOf(file), "wt", null).close() }
+        assertThrows(UnsupportedOperationException::class.java) { provider.createDocument(idOf(backing), "text/plain", "notes") }
+        assertThrows(UnsupportedOperationException::class.java) { provider.renameDocument(idOf(shared), "changed") }
+        assertThrows(UnsupportedOperationException::class.java) { provider.deleteDocument(idOf(file)) }
+        assertEquals(3L, file.length())
+        assertFalse(File(backing, "notes").exists())
+    }
+
     @Test fun `a document is described on its own, with its type and what may be done to it`() {
         val id = idOf(File(shared, "notes.txt"))
         query(documentUri(id)).use { c ->

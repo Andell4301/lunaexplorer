@@ -9,12 +9,12 @@ import com.google.common.util.concurrent.ListenableFuture
 
 /** The least a MediaSession accepts: one item that can be played and paused. */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal class StubPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
+internal class StubPlayer(private val item: MediaItem = MediaItem.EMPTY) : SimpleBasePlayer(Looper.getMainLooper()) {
     private var wanted = false
 
     override fun getState(): State = State.Builder()
         .setAvailableCommands(Player.Commands.Builder().addAllCommands().build())
-        .setPlaylist(listOf(MediaItemData.Builder("stub").setMediaItem(MediaItem.EMPTY).build()))
+        .setPlaylist(listOf(MediaItemData.Builder("stub").setMediaItem(item).build()))
         .setPlayWhenReady(wanted, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
         .build()
 

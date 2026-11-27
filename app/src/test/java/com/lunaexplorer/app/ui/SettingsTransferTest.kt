@@ -3,6 +3,7 @@ package com.lunaexplorer.app.ui
 import android.net.Uri
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.data.*
+import com.lunaexplorer.app.storage.VaultPasswordTransfer
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
 import org.junit.Assert.assertEquals
@@ -14,8 +15,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import com.lunaexplorer.app.model.*
 
 @RunWith(RobolectricTestRunner::class)
@@ -50,6 +55,66 @@ class SettingsTransferTest {
         assertTrue(harness.awaitUntil { !done })
         assertFalse("Nothing may be written", File(harness.directory, "orphan.json").exists())
         assertNotNull(state.message)
+    }
+
+    @Test fun `a delayed picker requires fresh authorization before touching a vault credential export target`() {
+        ready()
+        val ids = setOf(VAULT_PASSWORDS)
+        val record = VaultPasswordTransfer("gocryptfs", "ab".repeat(32), "fe".repeat(32), "private-password")
+        harness.graph.fileVaultPasswords.importCredentials(listOf(record))
+        val target = File(harness.directory, "chosen.json").apply { writeText("existing contents") }
+        fun receive(allow: Boolean): Boolean {
+            var calls = 0
+            var written: Boolean? = null
+            assertTrue(transfer.unlockForExport(ids))
+            transfer.prepareExport(ids, withPasswords = true)
+            harness.vaultKeys.personPresent = false
+            transfer.onExportTarget(Uri.fromFile(target), authenticate = {
+                calls++
+                harness.vaultKeys.personPresent = allow
+                allow
+            }) { written = it }
+            assertTrue(harness.awaitUntil { written != null })
+            assertEquals(1, calls)
+            return requireNotNull(written)
+        }
+        try {
+            assertFalse(receive(false))
+            assertEquals("existing contents", target.readText())
+            assertTrue(receive(true))
+            assertTrue(target.readText().contains(record.password))
+        } finally { harness.graph.fileVaultPasswords.forgetAll() }
+    }
+
+    @Test fun `an old credential file cannot repopulate a dismissed or replaced import preview`() {
+        ready()
+        val document = TransferCodec.export(TransferSource(vaultPasswords = listOf(
+            VaultPasswordTransfer("gocryptfs", "ab".repeat(32), "fe".repeat(32), "private-password"))),
+            setOf(VAULT_PASSWORDS), "stale", 0)
+        val bytes = TransferCodec.encode(document).encodeToByteArray()
+        val uri = Uri.parse("content://test.documents/delayed")
+        for (replace in listOf(false, true)) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            shadowOf(harness.application.contentResolver).registerInputStreamSupplier(uri) {
+                entered.countDown()
+                check(release.await(20, TimeUnit.SECONDS))
+                ByteArrayInputStream(bytes)
+            }
+            val old = transfer.openForImport(uri) { }
+            try {
+                assertTrue(harness.awaitUntil { entered.count == 0L })
+                if (replace) {
+                    val replacement = File(harness.directory, "other.json").apply {
+                        writeText("""{"luna":1,"app":"newer","values":{}}""")
+                    }
+                    transfer.openForImport(Uri.fromFile(replacement)) { }
+                    assertTrue(harness.awaitUntil { transfer.preview.value?.document?.app == "newer" })
+                } else transfer.dropImport()
+            } finally { release.countDown() }
+            assertTrue(harness.awaitUntil { old.isCompleted })
+            assertEquals(if (replace) "newer" else null, transfer.preview.value?.document?.app)
+        }
     }
 
     @Test fun `an export carries the settings as they are and reads back as no change`() {
@@ -132,8 +197,11 @@ class SettingsTransferTest {
     @Test fun `a bookmark whose folder is not here still imports, and says so`() {
         ready()
         viewModel.bookmarks.add("Gone", "/nowhere/at/all/on/this/device")
+        val vault = Destination.Vault("/nowhere/stored vault ")
+        viewModel.bookmarks.addVault("Portable", vault, BookmarkList.SIDEBAR)
         assertTrue(harness.awaitUntil { state.bookmarks.any { it.title == "Gone" } })
         val written = exportAll()
+        viewModel.bookmarks.remove(state.bookmarks.single { it.destination == vault })
 
         var opened = false
         transfer.openForImport(Uri.fromFile(written)) { opened = it }
@@ -142,8 +210,12 @@ class SettingsTransferTest {
         val row = requireNotNull(transfer.preview.value).rows.first { it.id == "bookmarks.sidebar" }
         assertTrue("The warning the file cannot give itself",
             row.missing.any { it.label == "Gone" })
+        assertTrue(row.missing.any { it.label == "Portable" })
         assertTrue("But it is still offered, not refused", row.usable)
-        transfer.dropImport()
+        var done = false
+        transfer.import(setOf("bookmarks.sidebar"), emptyMap()) { done = true }
+        assertTrue(harness.awaitUntil { done })
+        assertEquals(vault, state.bookmarks.single { it.title == "Portable" }.destination)
     }
 
     @Test fun `a single entry can be left behind`() {

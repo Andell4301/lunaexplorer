@@ -1,0 +1,147 @@
+package com.lunaexplorer.app.storage.gocryptfs
+
+import com.lunaexplorer.app.storage.FileVaults
+import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.StorageException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class FileVaultTimeoutTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test fun `a changed credential binding rejects the mounted snapshot before the vault becomes visible`() = runBlocking {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        val registry = ProviderRegistry(emptyList())
+        val volumes = FileVaults(registry, { false }, {}, { 0L })
+        val backing = temp.newFolder()
+        for (name in listOf("gocryptfs.diriv", "gocryptfs.conf")) {
+            javaClass.getResourceAsStream("/gocryptfs/$name")!!.use { backing.resolve(name).writeBytes(it.readBytes()) }
+        }
+        val file = backing.resolve("gocryptfs.conf")
+        val expected = file.readBytes()
+        val replacement = expected + '\n'.code.toByte()
+        file.writeBytes(replacement)
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking {
+                volumes.open(backing, "test".encodeToByteArray(), create = false) { contents ->
+                    assertArrayEquals(replacement, contents)
+                    assertTrue(registry.all.isEmpty())
+                    assertTrue(volumes.unlocked.value.isEmpty())
+                    expected.contentEquals(contents)
+                }
+            }
+        }
+        val reopened = volumes.open(backing, "test".encodeToByteArray(), create = false, acceptConfig = replacement::contentEquals).root
+        try { assertTrue(registry.provider(reopened.ref).stat(reopened.ref).directory) }
+        finally { volumes.lock() }
+    }
+
+    @Test fun `unlocking a mounted vault through an alias returns its existing root`() = runBlocking {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        val volumes = FileVaults(ProviderRegistry(emptyList()), { false }, {}, { 0L })
+        val folder = temp.newFolder("encrypted")
+        val alias = java.nio.file.Files.createSymbolicLink(temp.root.toPath().resolve("alias"), folder.toPath()).toFile()
+        try {
+            val first = volumes.open(folder, "initial password".encodeToByteArray(), create = true)
+            val unused = "other text".encodeToByteArray()
+            val second = volumes.open(alias, unused, create = false)
+            assertEquals(first.root, second.root)
+            assertTrue(first.newlyOpened)
+            assertFalse(second.newlyOpened)
+            assertEquals(setOf(first.root.ref.provider), volumes.unlocked.value)
+            assertArrayEquals(ByteArray(unused.size), unused)
+        } finally { volumes.lock() }
+    }
+
+    @Test fun `open ciphertext storage and its descendants cannot host a second live vault`() = runBlocking {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        val registry = ProviderRegistry(emptyList())
+        val volumes = FileVaults(registry, { false }, {}, { 0L })
+        val backing = temp.newFolder()
+        val secret = { "separate password".encodeToByteArray() }
+        val unlocked = volumes.open(backing, secret(), create = true).root
+        try {
+            val nested = backing.resolve("other").apply { mkdir() }
+            assertThrows(IllegalStateException::class.java) { runBlocking { volumes.open(nested, secret(), create = true) } }
+            assertFalse(nested.resolve("gocryptfs.conf").exists())
+            assertEquals(setOf(unlocked.ref.provider), volumes.unlocked.value)
+        } finally { volumes.lock() }
+    }
+
+    @Test fun `returning early keeps a vault open and expiry revokes access even before the timer runs`() = runBlocking {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        val main = StandardTestDispatcher()
+        Dispatchers.setMain(main)
+        val registry = ProviderRegistry(emptyList())
+        val interrupted = CompletableDeferred<String>()
+        val notification = CompletableDeferred<String>()
+        var elapsed = 0L
+        val volumes = FileVaults(registry, { interrupted.complete(it); true }, { notification.complete(it) }, { elapsed })
+        try {
+            val root = volumes.open(temp.newFolder(), "password".encodeToByteArray(), create = true).root
+            val provider = registry.provider(root.ref)
+            volumes.allowScreenshots(root.ref.provider, true)
+            assertTrue(root.ref.provider in volumes.screenshotExceptions.value)
+            volumes.background(2)
+            assertTrue(volumes.screenshotExceptions.value.isEmpty())
+            volumes.allowScreenshots(root.ref.provider, true)
+            assertTrue(volumes.screenshotExceptions.value.isEmpty())
+            elapsed += 119_000
+            volumes.foreground()
+            elapsed += 200_000
+            assertTrue(provider.stat(root.ref).directory)
+            volumes.background(2)
+            elapsed += 90_000
+            volumes.background(2)
+            elapsed += 30_000
+            assertThrows(StorageException::class.java) { runBlocking { provider.stat(root.ref) } }
+            assertTrue(volumes.unlocked.value.isEmpty())
+            volumes.foreground()
+            withTimeout(10_000) {
+                assertEquals(root.ref.provider, interrupted.await())
+                assertTrue(notification.await().contains("interrupted", ignoreCase = true))
+            }
+            assertThrows(StorageException::class.java) { registry.provider(root.ref) }
+            Unit
+        } finally {
+            volumes.lock()
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test fun `background expiry interrupts and notifies with no foreground activity or further reads`() = runBlocking {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        val main = StandardTestDispatcher()
+        Dispatchers.setMain(main)
+        val interrupted = CompletableDeferred<String>()
+        val notification = CompletableDeferred<String>()
+        val volumes = FileVaults(ProviderRegistry(emptyList()), { interrupted.complete(it); true },
+            { notification.complete(it) }, { main.scheduler.currentTime })
+        try {
+            val root = volumes.open(temp.newFolder(), "password".encodeToByteArray(), create = true).root
+            volumes.background(1)
+            main.scheduler.advanceTimeBy(60_000)
+            main.scheduler.runCurrent()
+            assertTrue(volumes.unlocked.value.isEmpty())
+            withTimeout(10_000) {
+                assertEquals(root.ref.provider, interrupted.await())
+                assertTrue(notification.await().contains("interrupted", ignoreCase = true))
+            }
+        } finally {
+            volumes.lock()
+            Dispatchers.resetMain()
+        }
+    }
+}

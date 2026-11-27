@@ -2,13 +2,17 @@
 
 package com.lunaexplorer.app.ui
 
+import android.os.Build
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.Screenshot
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,16 +22,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.model.ViewerKind
 import com.lunaexplorer.core.ArchiveEngine
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.isVaultEntry
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.first
+
+internal suspend fun BrowserViewModel.awaitViewerClose(ref: NodeRef) {
+    if (ref.isVaultEntry) unlockedFileVaults.first { ref.provider !in it } else awaitCancellation()
+}
 
 fun viewerFor(entry: Entry): ViewerKind = when {
     entry.directory || Capability.READ !in entry.capabilities -> ViewerKind.NONE
-    looksLikeDatabase(entry) -> ViewerKind.DATABASE
-    documentExtension(entry) == "pdf" -> ViewerKind.PDF
-    documentExtension(entry) != null -> ViewerKind.DOCUMENT
+    looksLikeDatabase(entry) && !entry.ref.isVaultEntry -> ViewerKind.DATABASE
+    documentExtension(entry) == "pdf" && (!entry.ref.isVaultEntry || Build.VERSION.SDK_INT >= 30) -> ViewerKind.PDF
+    documentExtension(entry) != null && !entry.ref.isVaultEntry -> ViewerKind.DOCUMENT
     entry.mimeType.startsWith("image/") -> ViewerKind.IMAGE
     entry.mimeType.startsWith("audio/") || entry.mimeType.startsWith("video/") -> ViewerKind.MEDIA
     isTextual(entry.name, entry.mimeType) -> ViewerKind.TEXT
@@ -64,21 +77,65 @@ fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, on
         mutableStateOf((kind == ViewerKind.PDF || kind == ViewerKind.DOCUMENT && documentExtension(entry) == "pdf") &&
             viewModel.state.value.preferences.pdfFullScreen)
     }
+    var pdfFindOpen by remember(entry.ref, kind) { mutableStateOf(false) }
     // decorFitsSystemWindows = false for every kind: a fitted dialog window leaves the browser showing
     // around a full-screen video, and Compose applies these window flags only when the dialog is created.
-    Dialog(onDismissRequest = { if (pdfFullScreen) pdfFullScreen = false else onDismiss() }, properties = DialogProperties(
+    Dialog(onDismissRequest = {
+        when {
+            pdfFindOpen -> pdfFindOpen = false
+            pdfFullScreen -> pdfFullScreen = false
+            else -> onDismiss()
+        }
+    }, properties = DialogProperties(
         usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
+        securePolicy = LocalVaultScreenshots.current.dialog(entry.ref.takeIf { it.isVaultEntry }?.provider),
     )) {
+        PrivateVaultContent(entry.ref.isVaultEntry) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            when (kind) {
-                ViewerKind.IMAGE -> ImageGallery(entry, viewModel, onDismiss)
-                ViewerKind.MEDIA -> RichMediaViewer(entry, viewModel, onDismiss)
-                ViewerKind.DATABASE -> SqliteScreen(entry, viewModel, onDismiss)
-                ViewerKind.PDF, ViewerKind.DOCUMENT -> DocumentViewer(entry, viewModel, onDismiss, asPdf = kind == ViewerKind.PDF,
-                    fullScreen = pdfFullScreen, onFullScreenChange = { pdfFullScreen = it })
-                ViewerKind.HEX -> HexViewer(entry, viewModel, onDismiss)
-                ViewerKind.TEXT, ViewerKind.CODE, ViewerKind.NONE -> Unit
+            Column {
+                if (entry.ref.isVaultEntry) VaultViewerLabel(entry.ref.provider,
+                    protectedVideo = kind == ViewerKind.MEDIA && entry.mimeType.startsWith("video/"))
+                when (kind) {
+                    ViewerKind.IMAGE -> ImageGallery(entry, viewModel, onDismiss)
+                    ViewerKind.MEDIA -> RichMediaViewer(entry, viewModel, onDismiss)
+                    ViewerKind.DATABASE -> SqliteScreen(entry, viewModel, onDismiss)
+                    ViewerKind.PDF, ViewerKind.DOCUMENT -> DocumentViewer(entry, viewModel, onDismiss, asPdf = kind == ViewerKind.PDF,
+                        fullScreen = pdfFullScreen, onFullScreenChange = {
+                            if (it) pdfFindOpen = false
+                            pdfFullScreen = it
+                        }, findOpen = pdfFindOpen, onFindChange = { pdfFindOpen = it })
+                    ViewerKind.HEX -> HexViewer(entry, viewModel, onDismiss)
+                    ViewerKind.TEXT, ViewerKind.CODE, ViewerKind.NONE -> Unit
+                }
             }
+        }
+        }
+    }
+}
+
+@Composable
+internal fun VaultViewerLabel(vaultId: String, protectedVideo: Boolean = false) {
+    Surface(color = MaterialTheme.colorScheme.tertiaryContainer) {
+        Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Outlined.Lock, null, Modifier.size(14.dp))
+            Text("Vault", style = MaterialTheme.typography.labelMedium)
+            Spacer(Modifier.weight(1f))
+            VaultScreenshotStatus(vaultId, protectedVideo = protectedVideo)
+        }
+    }
+}
+
+@Composable
+internal fun VaultScreenshotStatus(vaultId: String, modifier: Modifier = Modifier, protectedVideo: Boolean = false) {
+    if (LocalVaultWindowPolicy.current == SecureFlagPolicy.SecureOn ||
+        LocalVaultScreenshots.current.dialog(vaultId) == SecureFlagPolicy.SecureOn) return
+    Surface(modifier, color = MaterialTheme.colorScheme.tertiaryContainer) {
+        Row(Modifier.padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Outlined.Screenshot, null, Modifier.size(16.dp))
+            Text(if (protectedVideo) "Screenshots allowed · Video hidden" else "Screenshots allowed",
+                style = MaterialTheme.typography.labelMedium)
         }
     }
 }
@@ -128,8 +185,8 @@ private fun ViewerOverflow(
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var properties by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
-    val overlayOpen = menu || properties || renaming || confirmDelete
+    var deleting by remember { mutableStateOf(false) }
+    val overlayOpen = menu || properties || renaming || deleting
     DisposableEffect(overlayOpen) {
         onOverlayVisibilityChange(overlayOpen)
         onDispose { onOverlayVisibilityChange(false) }
@@ -139,6 +196,11 @@ private fun ViewerOverflow(
         IconButton(onClick = { menu = true }, enabled = enabled) { Icon(Icons.Outlined.MoreVert, "More") }
         FastDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             menuItems { menu = false }
+            if (viewModel.canSaveIncoming(entry)) {
+                DropdownMenuItem(text = { Text("Save as…") },
+                    leadingIcon = { Icon(Icons.Outlined.Save, null) },
+                    onClick = { menu = false; viewModel.requestIncomingSave(entry) })
+            }
             DropdownMenuItem(text = { Text("File info") },
                 leadingIcon = { Icon(Icons.Outlined.Info, null) },
                 onClick = { menu = false; properties = true })
@@ -150,11 +212,16 @@ private fun ViewerOverflow(
                 onClick = { menu = false; viewModel.shareFromViewer(entry) })
             DropdownMenuItem(text = { Text("Delete") },
                 leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null) },
-                onClick = { menu = false; confirmDelete = true })
+                onClick = { menu = false; deleting = true; viewModel.requestDelete(listOf(entry), viewer = true) })
         }
     }
 
     if (properties) PropertiesScreen(listOf(entry), viewModel) { properties = false }
+    if (deleting) {
+        val state by viewModel.state.collectAsState()
+        if (state.deleteCheck != null) DeleteDialog(state, viewModel, onDismiss = { deleting = false },
+            onDeleted = { deleting = false; onDismiss() })
+    }
     if (renaming) {
         val state by viewModel.state.collectAsState()
         RenameDialog(entry, includeExtension = state.preferences.renameIncludesExtension,
@@ -164,19 +231,5 @@ private fun ViewerOverflow(
             renaming = false
             if (closeOnRename) onDismiss()
         }
-    }
-    if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text("Delete ${entry.name}?") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmDelete = false
-                    viewModel.operations.deleteEntry(entry)
-                    onDismiss()
-                }) { Text("Delete") }
-            },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
-        )
     }
 }

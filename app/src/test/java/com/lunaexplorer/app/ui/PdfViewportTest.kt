@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -205,5 +206,42 @@ class PdfViewportTest {
         state.panBy(Offset(0f, -10_000f), false)
         assertEquals(1, state.page)
         assertEquals(400f, state.bounds(1).bottom, .01f)
+    }
+
+    @Test fun `revealing a match deep on a continuous page scrolls it into view at the current zoom`() {
+        val pageSize = IntSize(300, 800)
+        val viewportSize = IntSize(300, 300)
+        val state = PdfViewportState(List(4) { pageSize }, PdfDirection.VERTICAL, PdfPageLayout.CONTINUOUS)
+        state.updateViewport(viewportSize)
+        val match = Rect(140f, 580f, 180f, 620f)
+        state.goToPage(2)
+        state.zoomBy(1.5f)
+        val before = state.bounds(2)
+        assertTrue(before.top + match.top * before.height / pageSize.height > viewportSize.height)
+
+        state.revealMatch(2, match)
+
+        val page = state.bounds(2)
+        assertEquals(2, state.page)
+        assertTrue(2 in state.visiblePages())
+        assertEquals(1.5f, state.zoom, .01f)
+        assertEquals(150f, page.left + match.center.x * page.width / pageSize.width, .01f)
+        assertEquals(150f, page.top + match.center.y * page.height / pageSize.height, .01f)
+    }
+
+    @Test fun `revealing a match at the bottom right clamps to the page edge`() {
+        for (layout in PdfPageLayout.entries) {
+            val state = state(PdfDirection.HORIZONTAL, layout)
+            state.updateViewport(IntSize(300, 400))
+            state.zoomBy(2f)
+
+            state.revealMatch(3, Rect(275f, 375f, 295f, 395f))
+
+            assertEquals(3, state.page)
+            assertTrue(3 in state.visiblePages())
+            assertEquals(2f, state.zoom, .01f)
+            assertEquals(300f, state.bounds(3).right, .01f)
+            assertEquals(400f, state.bounds(3).bottom, .01f)
+        }
     }
 }

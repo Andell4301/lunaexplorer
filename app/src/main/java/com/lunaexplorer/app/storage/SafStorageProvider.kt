@@ -41,12 +41,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resumeWithException
 
-class SafStorageProvider(context: Context) : StorageProvider, ContentAddressable {
+class SafStorageProvider(context: Context) : StorageProvider, ContentAddressable, LocalPathComparison {
     override val id = "saf"
     override val features = setOf(Feature.STABLE_KEYS, Feature.RANGE_READ)
     // Removable media and remote document providers may be case-insensitive.
     override fun namesEqual(first: String, second: String): Boolean = first.equals(second, ignoreCase = true)
-    private val resolver = context.applicationContext.contentResolver
+    private val application = context.applicationContext
+    private val resolver = application.contentResolver
     private val projection = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
         Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS)
 
@@ -81,6 +82,9 @@ class SafStorageProvider(context: Context) : StorageProvider, ContentAddressable
     }.getOrDefault("").ifBlank { "Granted folder" }
 
     override fun contentUri(ref: NodeRef): Uri = uri(ref)
+
+    override fun localPathForComparison(ref: NodeRef): java.io.File? =
+        DeviceStorage.pathForExternalDocument(application, uri(ref))
 
     suspend fun takeGrant(uri: Uri, flags: Int) = io {
         val granted = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)

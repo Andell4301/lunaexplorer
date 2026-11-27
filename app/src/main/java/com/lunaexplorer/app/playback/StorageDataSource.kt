@@ -18,10 +18,14 @@ import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 import kotlinx.coroutines.runBlocking
 
+internal const val MAX_SUBTITLE_BYTES = 24L * 1024 * 1024
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class StorageDataSource(
     private val provider: StorageProvider,
     private val ref: NodeRef,
+    private val sidecars: Map<Uri, NodeRef> = emptyMap(),
+    private val mediaUri: Uri? = null,
 ) : BaseDataSource(Feature.NETWORK in provider.features) {
     private var channel: SeekableByteChannel? = null
     private var stream: InputStream? = null
@@ -34,21 +38,25 @@ internal class StorageDataSource(
         transferInitializing(dataSpec)
         try {
             checkInterrupted()
+            val requested = if (dataSpec.uri.scheme == "luna-subtitle") {
+                sidecars[dataSpec.uri]?.takeIf { it.provider == ref.provider } ?: throw IOException("Unknown subtitle")
+            } else {
+                if (mediaUri != null && dataSpec.uri != mediaUri) throw IOException("Unknown media source")
+                ref
+            }
             runBlocking {
-                channel = provider.openChannel(ref)
-                if (channel == null) stream = provider.openRead(ref)
+                channel = provider.openChannel(requested)
+                if (channel == null) stream = provider.openRead(requested)
             }
             checkInterrupted()
             val seekable = channel
-            remaining = if (seekable != null) {
-                val size = seekable.size()
-                if (dataSpec.position > size) throw outOfRange()
-                seekable.position(dataSpec.position)
-                size - dataSpec.position
-            } else {
-                skipTo(dataSpec.position)
-                C.LENGTH_UNSET.toLong()
+            val size = seekable?.size() ?: if (requested != ref) runBlocking { provider.stat(requested).size } else null
+            if (requested != ref && (size == null || size !in 1..MAX_SUBTITLE_BYTES)) {
+                throw IOException("This subtitle file is too large to open here")
             }
+            if (size != null && dataSpec.position > size) throw outOfRange()
+            if (seekable != null) seekable.position(dataSpec.position) else skipTo(dataSpec.position)
+            remaining = size?.minus(dataSpec.position) ?: C.LENGTH_UNSET.toLong()
             if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
                 remaining = if (remaining == C.LENGTH_UNSET.toLong()) dataSpec.length else minOf(remaining, dataSpec.length)
             }

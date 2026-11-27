@@ -1,5 +1,7 @@
 <resources>
     <string name="app_name">Luna Explorer</string>
+    <string name="save_with_luna">Save with Luna</string>
+    <string name="sound_picker">Luna sound picker</string>
     <string name="open_with_images">Luna image viewer</string>
     <string name="open_with_media">Luna player</string>
     <string name="open_with_text">Luna text editor</string>

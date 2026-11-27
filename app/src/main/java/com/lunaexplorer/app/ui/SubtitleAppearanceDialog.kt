@@ -140,7 +140,7 @@ internal fun SubtitleAppearanceControls(appearance: SubtitleAppearance, onChange
 
 @Composable
 private fun AppearanceSwitch(label: String, value: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().toggleable(value, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+    Row(Modifier.fillMaxWidth().settingsSearchAnchor(label).toggleable(value, enabled = enabled, role = Role.Switch, onValueChange = onChange)
         .padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
         Switch(checked = value, onCheckedChange = null, enabled = enabled)
@@ -149,7 +149,7 @@ private fun AppearanceSwitch(label: String, value: Boolean, enabled: Boolean = t
 
 @Composable
 private fun AppearanceSlider(label: String, value: Int, range: IntRange, step: Int, enabled: Boolean, onChange: (Int) -> Unit) {
-    Column {
+    Column(Modifier.settingsSearchAnchor(label)) {
         Text("$label: $value%", style = MaterialTheme.typography.titleSmall)
         Slider(value = value.coerceIn(range).toFloat(), onValueChange = { onChange((it / step).roundToInt() * step) },
             valueRange = range.first.toFloat()..range.last.toFloat(), steps = (range.last - range.first) / step - 1,
@@ -159,7 +159,7 @@ private fun AppearanceSlider(label: String, value: Int, range: IntRange, step: I
 
 @Composable
 private fun <T> AppearanceChoices(label: String, options: List<T>, selected: T, enabled: Boolean, name: (T) -> String, onChange: (T) -> Unit) {
-    Column {
+    Column(Modifier.settingsSearchAnchor(label)) {
         Text(label, style = MaterialTheme.typography.titleSmall)
         Row(Modifier.fillMaxWidth().fastHorizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             options.forEach { option ->
@@ -185,7 +185,7 @@ private fun AppearanceColor(label: String, value: Int, enabled: Boolean, onChang
     var hex by remember(value) { mutableStateOf("#%06X".format(value and 0xFFFFFF)) }
     val parsed = parseSubtitleColorHex(hex)
     val showCustom = custom || subtitleColors.none { it.second == value }
-    Column {
+    Column(Modifier.settingsSearchAnchor(label)) {
         Text(label, style = MaterialTheme.typography.titleSmall)
         Row(Modifier.fillMaxWidth().fastHorizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             subtitleColors.forEach { (name, color) ->

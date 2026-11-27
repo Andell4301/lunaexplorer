@@ -3,9 +3,12 @@ package com.lunaexplorer.app.ui
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.text.TextLayoutResult
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.core.MemoryStorageProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -15,6 +18,7 @@ import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.RandomAccessFile
 import com.lunaexplorer.app.model.*
@@ -50,6 +54,49 @@ class DeleteDialogTest {
         viewModel.toggleSelection(state.entries.first { it.name == name }.ref)
         viewModel.requestDelete()
         compose.waitUntil(10_000) { compose.waitForIdle(); state.overlay == Overlay.Delete }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `toggling overwrite keeps cancel first and the confirmation label on one line`() {
+        show()
+        viewModel.setPreferences(state.preferences.copy(recycleBin = true))
+        requestDeleting("small")
+        val cancel = compose.onNodeWithText("Cancel")
+        val before = cancel.getUnclippedBoundsInRoot()
+        val normal = compose.onNodeWithText("Move to bin").getUnclippedBoundsInRoot()
+        assertTrue(before.right <= normal.left)
+        compose.onNodeWithContentDescription("Overwrite contents").performClick()
+        val after = cancel.getUnclippedBoundsInRoot()
+        val overwrite = compose.onNodeWithText("Overwrite then delete").getUnclippedBoundsInRoot()
+        assertTrue(after.right <= overwrite.left)
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("Overwrite then delete", useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals(1, layouts.single().lineCount)
+    }
+
+    @Test fun `moving into a vault offers overwrite by default and explains it while unchecked`() {
+        assertTrue(harness.awaitUntil { state.ready })
+        viewModel.showScreen(Screen.BROWSER)
+        assertTrue(harness.awaitUntil { state.entries.size == 2 })
+        val vault = MemoryStorageProvider("vault-test")
+        harness.graph.providers.register(vault)
+        viewModel.dropInto(listOf(state.entries.single { it.name == "small" }), vault.root, move = true)
+        val prompt = requireNotNull(viewModel.operations.vaultPrompt.value)
+        compose.setContent { MaterialTheme { VaultOperationDialog(prompt, state, viewModel.operations) } }
+        val overwrite = compose.onNodeWithContentDescription("Overwrite then delete")
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithContentDescription("Overwrite then delete").fetchSemanticsNodes().isNotEmpty()
+        }
+        val note = compose.onNodeWithText("Thumbnails", substring = true)
+        note.assertIsDisplayed()
+        overwrite.assertIsOn().performClick()
+        overwrite.assertIsOff()
+        note.assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performClick()
+        assertNull(viewModel.operations.vaultPrompt.value)
     }
 
     @Test fun `Cancel forgets the check and keeps the folder`() {

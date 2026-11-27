@@ -32,7 +32,24 @@ data class OperationRequest(
     val notifyOnFailure: Boolean = false,
     val deleteAfterArchive: Boolean = false,
     val archiveKeepBoth: Boolean = false,
+    val overwriteSource: Boolean = false,
+    val vaultConfirmed: Boolean = false,
+    val retryVaults: Set<String> = emptySet(),
 )
+
+val OperationRequest.involvesVault: Boolean
+    get() = retryVaults.isNotEmpty() || destination?.isVaultEntry == true || sources.any { it.isVaultEntry }
+
+val OperationRequest.vaultProviders: Set<String>
+    get() = retryVaults + (sources + listOfNotNull(destination)).filter { it.isVaultEntry }.map { it.provider }
+
+val OperationRequest.crossesVault: Boolean
+    get() = destination?.let { target ->
+        sources.any { source -> source.provider != target.provider && (source.isVaultEntry || target.isVaultEntry) }
+    } == true
+
+val OperationRequest.deletesVaultItems: Boolean
+    get() = (type == OperationType.DELETE || deleteAfterArchive) && sources.any { it.isVaultEntry }
 
 data class ItemOutcome(
     val source: NodeRef?,
@@ -44,6 +61,7 @@ data class ItemOutcome(
     /** Set only on a CONFLICT outcome: whether the colliding source is a directory. */
     val sourceDirectory: Boolean = false,
     val conflictName: String? = null,
+    val errno: StorageErrno? = null,
 )
 
 data class OperationResult(val requestId: String, val outcomes: List<ItemOutcome>) {
@@ -72,6 +90,7 @@ sealed interface OperationEvent {
         val artifact: NodeRef? = null,
         val destination: NodeRef? = null,
         val message: String = "",
+        val stagingName: String? = null,
     ) : OperationEvent
     data class ItemFinished(override val requestId: String, val outcome: ItemOutcome) : OperationEvent
     data class Finished(val result: OperationResult) : OperationEvent {
@@ -94,6 +113,15 @@ class OperationEngine(
         password: String = "",
         onEvent: suspend (OperationEvent) -> Unit = {},
     ): OperationResult = withContext(dispatcher) {
+        if ((request.crossesVault || request.deletesVaultItems) && !request.vaultConfirmed) {
+            throw StorageException(StorageError.PERMISSION, "Vault operation requires confirmation")
+        }
+        if (request.overwriteSource && request.type != OperationType.DELETE &&
+            !(request.type == OperationType.MOVE && request.destination?.isVaultEntry == true &&
+                request.sources.none { it.isVaultEntry })) {
+            throw StorageException(StorageError.UNSUPPORTED, "Overwrite requires a deletion or a move into a vault")
+        }
+        protectOpenVaults(request)
         val sources = when (request.type) {
             OperationType.PROCEDURE -> throw IllegalArgumentException("Procedures must run through the operation queue")
             OperationType.CREATE_FOLDER -> listOf(null)
@@ -113,7 +141,7 @@ class OperationEngine(
         }
         onEvent(OperationEvent.Started(request.id, sources.size))
         // DeferredWrites providers read this context element to group the run's writes until flush.
-        val run = StorageRun()
+        val run = StorageRun(sourcesContainVaultData = request.sources.any { it.isVaultEntry })
         // Source deletions for moves into a DeferredWrites provider; they run only after the flush.
         val removeAfterFlush = mutableListOf<suspend () -> Unit>()
         var applied = false
@@ -151,7 +179,8 @@ class OperationEngine(
                         val conflict = failure as? NameConflictException
                         ItemOutcome(source, session.published, if (conflict != null) ItemStatus.CONFLICT else ItemStatus.FAILED,
                             failure.message ?: "Storage operation failed", reason, artifacts,
-                            sourceDirectory = conflict?.directory == true, conflictName = conflict?.name)
+                            sourceDirectory = conflict?.directory == true, conflictName = conflict?.name,
+                            errno = (failure as? StorageException)?.errno)
                     }
                     outcomes += outcome
                     onEvent(OperationEvent.ItemFinished(request.id, outcome))
@@ -170,6 +199,13 @@ class OperationEngine(
                 registry.all.filterIsInstance<DeferredWrites>().forEach { runCatching { it.discardPending(run) } }
             }
         }
+    }
+
+    private fun protectOpenVaults(request: OperationRequest) {
+        request.destination?.let { registry.protectVaultBacking(it) }
+        val coversChildren = request.type !in setOf(OperationType.COPY, OperationType.CREATE_ARCHIVE) ||
+            request.deleteAfterArchive || request.destination?.isVaultEntry == true
+        request.sources.forEach { registry.protectVaultBacking(it, includesChildren = coversChildren) }
     }
 
     private inner class Session(
@@ -201,8 +237,8 @@ class OperationEngine(
         private val retainedByCommit = linkedSetOf<NodeRef>()
         private val nestedArtifacts = mutableListOf<NodeRef>()
 
-        private suspend fun journal(phase: JournalPhase, artifact: NodeRef? = staged, message: String = "") {
-            emit(OperationEvent.Journal(request.id, phase, source, artifact, request.destination, message))
+        private suspend fun journal(phase: JournalPhase, artifact: NodeRef? = staged, message: String = "", stagingName: String? = null) {
+            emit(OperationEvent.Journal(request.id, phase, source, artifact, request.destination, message, stagingName))
         }
 
         /** Runs a removal the user asked for. Staging data and probes are removed outside it, so they never linger hidden. */
@@ -229,7 +265,7 @@ class OperationEngine(
             }
             if (existing != null && existing.directory && original.directory && mergesDirectories()) {
                 // Check source deletability before a merge move can leave the tree partially moved.
-                if (request.type == OperationType.MOVE) requireDeletableTree(origin, original, mutableSetOf())
+                if (request.type == OperationType.MOVE) requireDeletableTree(origin, original, mutableSetOf(), overwrite = request.overwriteSource)
                 return mergeInto(origin, original, target, existing.ref)
             }
             val finalName = resolveName(target, parent, wantedName, existing, original.directory) ?: return skipped(ref)
@@ -254,7 +290,7 @@ class OperationEngine(
             }
 
             // A copying move must be able to delete the whole source tree afterwards; check before copying.
-            if (request.type == OperationType.MOVE) requireDeletableTree(origin, original, mutableSetOf())
+            if (request.type == OperationType.MOVE) requireDeletableTree(origin, original, mutableSetOf(), overwrite = request.overwriteSource)
             totalBytes = if (original.directory) null else original.size
             if (!original.directory) checkSpace(target, parent, original.size)
             val created = createDestination(target, parent, targetFolder, original, finalName, replace)
@@ -264,9 +300,20 @@ class OperationEngine(
             currentCoroutineContext().ensureActive()
             val committed = if (inPlaceName != null) target.stat(created.ref) else {
                 journal(JournalPhase.COMMITTING, message = "Publishing as $finalName")
-                target.commit(created.ref, parent, finalName, replace) { retained, message ->
-                    retainedByCommit += retained
-                    journal(JournalPhase.RETAINED_ARTIFACT, retained, message)
+                registry.protectVaultBacking(parent)
+                replace?.let { registry.protectVaultBacking(it.ref) }
+                try {
+                    target.commit(created.ref, parent, finalName, replace) { retained, message ->
+                        retainedByCommit += retained
+                        journal(JournalPhase.RETAINED_ARTIFACT, retained, message)
+                    }
+                } catch (failure: Exception) {
+                    if (request.involvesVault) {
+                        // A stable staging reference may now point at the published file.
+                        staged = null
+                        retainedByCommit += created.ref
+                    }
+                    throw failure
                 }
             }
             published = committed.ref
@@ -297,11 +344,11 @@ class OperationEngine(
             // A prefix folder cannot be staged: publishing it would copy every object a second time, and each arrives whole anyway.
             if (original.directory && Feature.PREFIX_FOLDERS in target.features) inPlaceDestinations += known
             if (known !in inPlaceDestinations) {
-                val extension = if (original.directory) "" else original.name.substringAfterLast('.', "")
+                val extension = if (original.directory || request.involvesVault) "" else original.name.substringAfterLast('.', "")
                     .takeIf { it.isNotEmpty() && it.length <= 32 }?.let { ".$it" }.orEmpty()
                 val stageName = ".luna-${request.id.take(12)}-${UUID.randomUUID()}.partial$extension"
                 // Journal the name before create so an interruption between create and stat is traceable.
-                journal(JournalPhase.STAGING, null, "Creating $stageName in ${targetFolder.name}")
+                journal(JournalPhase.STAGING, null, "Creating $stageName in ${targetFolder.name}", stagingName = stageName)
                 val stage = target.create(parent, stageName, original.directory, original.mimeType)
                 staged = stage.ref
                 if (Capability.RENAME in stage.capabilities) {
@@ -334,6 +381,7 @@ class OperationEngine(
         private suspend fun mergeInto(origin: StorageProvider, original: Entry, target: StorageProvider, destinationRef: NodeRef): ItemOutcome {
             if (depth > 128) throw StorageException(StorageError.UNSUPPORTED, "Folder tree is too deeply nested to merge")
             requireCapability(original, Capability.LIST)
+            protectOpenVaults(request.copy(destination = destinationRef))
             val destination = target.stat(destinationRef)
             requireDirectory(destination)
             requireCapability(destination, Capability.CREATE)
@@ -366,7 +414,7 @@ class OperationEngine(
                     val artifacts = withContext(NonCancellable) { nested.cleanup() }
                     nestedArtifacts += artifacts
                     ItemOutcome(child.ref, nested.published, ItemStatus.FAILED,
-                        failure.message ?: "Merge failed", classify(failure), artifacts)
+                        failure.message ?: "Merge failed", classify(failure), artifacts, errno = (failure as? StorageException)?.errno)
                 }
                 emit(OperationEvent.ItemFinished(request.id, outcome))
                 when (outcome.status) {
@@ -391,6 +439,8 @@ class OperationEngine(
                             "everything moved is in ${destination.name}")
                 }
                 journal(JournalPhase.DELETING_SOURCE, destination.ref, "Removing the emptied source folder ${original.name}")
+                checkVaultDestination(destination.ref)
+                registry.protectVaultBacking(original.ref, includesChildren = true)
                 removing { origin.delete(original.ref) }
             }
             progress(original.name, force = true)
@@ -399,7 +449,8 @@ class OperationEngine(
                     if (skippedChildren > 0) "; $skippedChildren kept in the source folder" else "")
         }
 
-        private suspend fun copyTree(origin: StorageProvider, item: Entry, target: StorageProvider, created: Entry, depth: Int) {
+        private suspend fun copyTree(origin: StorageProvider, item: Entry, target: StorageProvider, created: Entry,
+            depth: Int, sourceParent: NodeRef? = null) {
             currentCoroutineContext().ensureActive()
             if (depth > 256 || !visited.add(item.ref)) {
                 throw StorageException(StorageError.UNSUPPORTED, "Cyclic or excessively deep folder tree")
@@ -407,7 +458,7 @@ class OperationEngine(
             if (item.directory) {
                 requireCapability(item, Capability.LIST)
                 requireCapability(created, Capability.CREATE)
-                val snapshot = Snapshot(item, null, mutableListOf())
+                val snapshot = Snapshot(item, null, mutableListOf(), sourceParent)
                 manifest += snapshot
                 origin.list(item.ref, complete = true).collect { batch ->
                     for (child in batch) {
@@ -416,7 +467,7 @@ class OperationEngine(
                         snapshot.children!!.add(child.ref)
                         if (!child.directory) checkSpace(target, created.ref, child.size)
                         val newChild = target.create(created.ref, child.name, child.directory, child.mimeType)
-                        copyTree(origin, child, target, newChild, depth + 1)
+                        copyTree(origin, child, target, newChild, depth + 1, item.ref)
                     }
                 }
             } else {
@@ -450,7 +501,7 @@ class OperationEngine(
                 if (checked.size != count || !checked.digest.contentEquals(writtenDigest)) {
                     throw StorageException(StorageError.IO, "Verification failed for ${item.name}; source retained")
                 }
-                manifest += Snapshot(item, Hash(count, writtenDigest), null)
+                manifest += Snapshot(item, Hash(count, writtenDigest), null, sourceParent)
             }
         }
 
@@ -487,7 +538,33 @@ class OperationEngine(
             }
         }
 
+        private suspend fun checkVaultDestination(ref: NodeRef?): LocalVaultBacking? {
+            if (ref == null || !ref.isVaultEntry) return null
+            val target = registry.provider(ref)
+            target.stat(ref)
+            return target as? LocalVaultBacking
+        }
+
+        private suspend fun publishedTree(): Map<NodeRef, NodeRef> {
+            val root = published ?: return emptyMap()
+            if (request.type != OperationType.MOVE || !request.involvesVault) return emptyMap()
+            val target = registry.provider(root)
+            val copied = mutableMapOf<NodeRef, NodeRef>()
+            for (snapshot in manifest) {
+                val parent = snapshot.sourceParent
+                val found = if (parent == null) target.stat(root) else
+                    target.child(copied.getValue(parent), snapshot.entry.name)
+                        ?: throw StorageException(StorageError.CONFLICT, "A published item disappeared; source retained")
+                if (found.directory != snapshot.entry.directory || found.link) {
+                    throw StorageException(StorageError.CONFLICT, "A published item changed; source retained")
+                }
+                copied[snapshot.entry.ref] = found.ref
+            }
+            return copied
+        }
+
         private suspend fun deleteMovedTree(provider: StorageProvider? = null) {
+            val destinations = publishedTree()
             // The manifest lists parents before children; reversed, each directory is empty when deleted.
             for (snapshot in manifest.asReversed()) {
                 currentCoroutineContext().ensureActive()
@@ -505,7 +582,20 @@ class OperationEngine(
                 }
                 emit(OperationEvent.Journal(request.id, JournalPhase.DELETING_SOURCE, current.ref, published,
                     request.destination, "Removing verified source ${current.name}"))
-                origin.delete(current.ref)
+                val destination = destinations[current.ref]
+                if (destination != null && snapshot.hash != null) {
+                    val verified = hash(registry.provider(destination), destination)
+                    if (verified.size != snapshot.hash.size || !verified.digest.contentEquals(snapshot.hash.digest)) {
+                        throw StorageException(StorageError.CONFLICT, "The published copy changed; source retained")
+                    }
+                }
+                registry.protectVaultBacking(current.ref, includesChildren = current.directory)
+                val vault = checkVaultDestination(destination ?: published)
+                if (request.overwriteSource && !current.directory) {
+                    (origin as OverwriteDeletion).overwriteAndDelete(current, snapshot.hash!!.digest) {
+                        vault?.acceptsOperations != false
+                    }
+                } else origin.delete(current.ref)
                 if (current.ref != source || request.deleteAfterArchive) emit(OperationEvent.ItemFinished(request.id,
                     ItemOutcome(current.ref, if (request.deleteAfterArchive) null else published, ItemStatus.SUCCESS,
                         if (request.deleteAfterArchive) "Removed archived source ${current.name}"
@@ -517,10 +607,11 @@ class OperationEngine(
             val provider = registry.provider(ref)
             val entry = provider.stat(ref)
             // Check capabilities for the whole tree before deleting anything.
-            requireDeletableTree(provider, entry, mutableSetOf())
+            requireDeletableTree(provider, entry, mutableSetOf(), overwrite = request.overwriteSource)
             journal(JournalPhase.DELETING_SOURCE, ref, "Explicit recursive deletion requested")
             removing { deleteTree(provider, ref, 0, reportChildren = true) }
-            return ItemOutcome(ref, status = ItemStatus.SUCCESS, message = "Deleted ${entry.name}")
+            val action = if (request.overwriteSource) "Overwrote files and deleted" else "Deleted"
+            return ItemOutcome(ref, status = ItemStatus.SUCCESS, message = "$action ${entry.name}")
         }
 
         private suspend fun deleteTree(provider: StorageProvider, ref: NodeRef, depth: Int, reportChildren: Boolean) {
@@ -545,21 +636,27 @@ class OperationEngine(
                         try {
                             deleteTree(provider, child.ref, depth + 1, reportChildren)
                             if (reportChildren) emit(OperationEvent.ItemFinished(request.id,
-                                ItemOutcome(child.ref, status = ItemStatus.SUCCESS, message = "Deleted ${child.name}")))
+                                ItemOutcome(child.ref, status = ItemStatus.SUCCESS, message =
+                                    if (request.overwriteSource && !child.directory) "Overwrote and deleted ${child.name}" else "Deleted ${child.name}")))
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
                             if (reportChildren) emit(OperationEvent.ItemFinished(request.id,
                                 ItemOutcome(child.ref, status = ItemStatus.FAILED, message = failure.message,
-                                    error = classify(failure))))
+                                    error = classify(failure), errno = (failure as? StorageException)?.errno)))
                             throw failure
                         }
                     }
                 }
             }
+            if (reportChildren) registry.protectVaultBacking(ref, includesChildren = entry.directory)
             if (reportChildren) emit(OperationEvent.Journal(request.id, JournalPhase.DELETING_SOURCE,
                 ref, destination = request.destination, message = "Deleting ${entry.name}"))
-            provider.delete(ref)
+            if (reportChildren && request.overwriteSource && !entry.directory) {
+                val eraser = provider as? OverwriteDeletion ?: throw StorageException(StorageError.UNSUPPORTED,
+                    "This storage cannot overwrite files before deleting them")
+                eraser.overwriteAndDelete(entry, null)
+            } else provider.delete(ref)
         }
 
         suspend fun rename(ref: NodeRef): ItemOutcome {
@@ -663,8 +760,8 @@ class OperationEngine(
                 }
                 archivedSources += entry.ref
             }
-            archives.create(request.sources, parent, name, spec.options(password), verify = request.deleteAfterArchive,
-                onSource = onSource, onVerification = { verifyArchiveOutput = it })
+            archives.create(request.sources, parent, name, spec.options(password), verify = request.deleteAfterArchive || request.involvesVault,
+                onSource = onSource, onVerification = { verifyArchiveOutput = it }, onStage = ::archiveStage)
                 .collect { step -> archive(step) }
             if (request.deleteAfterArchive && archivedSources != expectedSources.keys) {
                 throw StorageException(StorageError.IO, "Some sources were not archived; source retained")
@@ -685,9 +782,9 @@ class OperationEngine(
             requireCapability(folder, Capability.CREATE)
             val item = registry.provider(ref).stat(ref)
             if (request.deleteAfterArchive) snapshotArchiveSource(item)
-            archives.extract(ref, parent, request.name, password, verify = request.deleteAfterArchive,
+            archives.extract(ref, parent, request.name, password, verify = request.deleteAfterArchive || request.involvesVault,
                 onVerification = { verifyArchiveOutput = it }, sourceDigest = manifest.singleOrNull()?.hash?.digest,
-                keepBoth = request.archiveKeepBoth)
+                keepBoth = request.archiveKeepBoth, onStage = ::archiveStage)
                 .collect { step -> archive(step) }
             removeArchiveSources()
             return ItemOutcome(ref, published, ItemStatus.SUCCESS, "Extracted ${item.name}")
@@ -720,6 +817,11 @@ class OperationEngine(
                 requireNotNull(verifyArchiveOutput).invoke()
                 removing { deleteMovedTree() }
             }
+        }
+
+        private suspend fun archiveStage(name: String, ref: NodeRef?) {
+            archiveStaging = ref
+            journal(JournalPhase.STAGING, ref, "Archive staging $name", stagingName = name)
         }
 
         private suspend fun archive(step: ArchiveProgress) {
@@ -814,7 +916,7 @@ class OperationEngine(
     }
 
     private class Hash(val size: Long, val digest: ByteArray)
-    private data class Snapshot(val entry: Entry, val hash: Hash?, val children: MutableList<NodeRef>?)
+    private data class Snapshot(val entry: Entry, val hash: Hash?, val children: MutableList<NodeRef>?, val sourceParent: NodeRef? = null)
     /** A name collision, which a retry with another [ConflictPolicy] can resolve; other CONFLICT errors cannot. */
     private class NameConflictException(message: String, val directory: Boolean, val name: String) : Exception(message)
 
@@ -835,14 +937,19 @@ class OperationEngine(
         return Hash(count, digest.digest())
     }
 
-    private suspend fun requireDeletableTree(provider: StorageProvider, entry: Entry, seen: MutableSet<NodeRef>, depth: Int = 0) {
+    private suspend fun requireDeletableTree(provider: StorageProvider, entry: Entry, seen: MutableSet<NodeRef>, depth: Int = 0, overwrite: Boolean = false) {
         currentCoroutineContext().ensureActive()
         if (depth > 256 || !seen.add(entry.ref)) throw StorageException(StorageError.UNSUPPORTED, "Cyclic or excessively deep folder tree")
         requireCapability(entry, Capability.DELETE)
+        if (overwrite) {
+            val eraser = provider as? OverwriteDeletion ?: throw StorageException(StorageError.UNSUPPORTED,
+                "This storage cannot overwrite files before deleting them")
+            if (!entry.directory || entry.link) eraser.checkOverwrite(entry)
+        }
         if (entry.directory && !entry.link) {
             requireCapability(entry, Capability.LIST)
             provider.list(entry.ref, complete = true).collect { children ->
-                for (child in children) requireDeletableTree(provider, child, seen, depth + 1)
+                for (child in children) requireDeletableTree(provider, child, seen, depth + 1, overwrite)
             }
         }
     }

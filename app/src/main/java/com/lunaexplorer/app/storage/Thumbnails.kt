@@ -36,11 +36,13 @@ import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.isVaultEntry
 import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.nio.channels.Channels
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
@@ -70,7 +72,12 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
     }
 
     // Preview cost is enforced while reading and cannot be inferred from file size.
-    fun supports(entry: Entry, networkLimit: Long = Long.MAX_VALUE): Boolean {
+    fun supports(entry: Entry, networkLimit: Long = Long.MAX_VALUE, vaultLimit: Long = 0): Boolean {
+        if (entry.ref.isVaultEntry) {
+            return !entry.directory && Capability.READ in entry.capabilities && (entry.size ?: -1L) in 1..vaultLimit &&
+                (entry.mimeType.startsWith("image/") || entry.mimeType.startsWith("video/") || entry.mimeType.startsWith("audio/") ||
+                    entry.mimeType == "application/pdf" && Build.VERSION.SDK_INT >= 30)
+        }
         if (entry.directory) {
             if (Capability.LIST !in entry.capabilities) return false
             return !(networkLimit == 0L && remote(entry.ref))
@@ -99,8 +106,8 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
     /** For when what can be read has changed: a preview refused before may be possible now. */
     fun forgetFailures() = failed.clear()
 
-    suspend fun load(entry: Entry, sizePx: Int, networkBudget: Long = Long.MAX_VALUE): Bitmap? {
-        if (!supports(entry, networkBudget)) return null
+    suspend fun load(entry: Entry, sizePx: Int, networkBudget: Long = Long.MAX_VALUE, vaultLimit: Long = 0): Bitmap? {
+        if (!supports(entry, networkBudget, vaultLimit)) return null
         val key = key(entry, sizePx)
         cache.get(key)?.let { return it }
         if (entry.directory) return folderPreview(entry, key, sizePx, networkBudget)
@@ -119,7 +126,8 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
                 continuation.invokeOnCancellation { signal.cancel() }
                 try {
                     caller.ensureActive()
-                    continuation.resume(decode(entry, sizePx, signal, budget))
+                    continuation.resume(if (entry.ref.isVaultEntry) vaultPreview(entry, sizePx, signal, vaultLimit)
+                        else decode(entry, sizePx, signal, budget))
                 } catch (cancelled: CancellationException) {
                     continuation.cancel(cancelled)
                 } catch (_: Throwable) {
@@ -128,6 +136,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
             }
             // A null caused by cancellation must not be cached as a failure.
             caller.ensureActive()
+            if (entry.ref.isVaultEntry) return@withContext bitmap
             if (bitmap == null) return@withContext null.also { rememberFailure(failureKey) }
             cache.put(key, bitmap)
             bitmap
@@ -220,6 +229,29 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
     // Include size because providers may omit modification time.
     private fun key(entry: Entry, sizePx: Int) =
         "${entry.ref.provider}|${entry.ref.key}|${entry.modified}|${entry.size}|$sizePx"
+
+    private fun vaultPreview(entry: Entry, sizePx: Int, signal: CancellationSignal, limit: Long): Bitmap? {
+        val provider = registry.provider(entry.ref)
+        val current = runBlocking { provider.stat(entry.ref) }
+        if (current.mimeType != entry.mimeType || !supports(current, vaultLimit = limit)) return null
+        if (entry.mimeType == "application/pdf") {
+            val descriptor = runBlocking {
+                ViewerFiles.vaultPdf(provider, current, minOf(limit, ReadingDocument.MAX_FILE_BYTES), signal::throwIfCanceled)
+            }
+            return firstPdfPage(descriptor, sizePx)
+        }
+        val made = if (entry.mimeType.startsWith("image/")) {
+            image(entry.ref, null, null, sizePx, null, signal, vaultLimit = limit)
+        } else {
+            val channel = runBlocking { provider.openChannel(entry.ref) } ?: return null
+            ChannelMediaDataSource(channel, signal).use { source ->
+                if (source.size !in 1..limit) return null
+                if (entry.mimeType.startsWith("video/")) videoFrame(null, null, sizePx, source)
+                else albumArt(null, null, sizePx, source)
+            }
+        }
+        return made?.let { scale(it, sizePx) }
+    }
 
     private fun decode(entry: Entry, sizePx: Int, signal: CancellationSignal, budget: ReadBudget?): Bitmap? {
         val provider = registry.provider(entry.ref)
@@ -320,7 +352,8 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         DocumentsContract.getDocumentThumbnail(resolver, uri, Point(sizePx, sizePx), signal)
     }.getOrNull()
 
-    private fun image(ref: NodeRef, path: String?, uri: Uri?, sizePx: Int, budget: ReadBudget?, signal: CancellationSignal): Bitmap? {
+    private fun image(ref: NodeRef, path: String?, uri: Uri?, sizePx: Int, budget: ReadBudget?, signal: CancellationSignal,
+        vaultLimit: Long? = null): Bitmap? {
         if (Build.VERSION.SDK_INT >= 28) {
             // ImageDecoder applies EXIF orientation; BitmapFactory does not.
             val source = when {
@@ -337,7 +370,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
             }.getOrNull()
         }
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        val input = openStream(ref, path, uri, budget, signal) ?: return null
+        val input = openStream(ref, path, uri, budget, signal, vaultLimit) ?: return null
         var exif: ExifInterface? = null
         input.buffered(EXIF_REWIND_LIMIT).use {
             it.mark(EXIF_REWIND_LIMIT)
@@ -353,12 +386,19 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val options = BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, sizePx) }
-        val bitmap = openStream(ref, path, uri, budget, signal)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
+        val bitmap = openStream(ref, path, uri, budget, signal, vaultLimit)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
         return orient(bitmap, if (path == null && uri == null) exif else orientation(path, uri))
     }
 
-    private fun openStream(ref: NodeRef, path: String?, uri: Uri?, budget: ReadBudget?, signal: CancellationSignal): InputStream? = try {
+    private fun openStream(ref: NodeRef, path: String?, uri: Uri?, budget: ReadBudget?, signal: CancellationSignal,
+        vaultLimit: Long?): InputStream? = try {
         val input = when {
+            vaultLimit != null -> runBlocking { registry.provider(ref).openChannel(ref) }?.let { channel ->
+                try {
+                    if (channel.size() in 1..vaultLimit) Channels.newInputStream(channel)
+                    else { channel.close(); null }
+                } catch (error: Throwable) { channel.close(); throw error }
+            }
             path != null -> File(path).inputStream()
             uri != null -> resolver.openInputStream(uri)
             else -> runBlocking { readSource(registry.provider(ref), ref, budget) }

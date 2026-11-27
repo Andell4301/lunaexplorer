@@ -2,6 +2,7 @@ package com.lunaexplorer.app.ui
 
 import android.net.Uri
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -21,12 +22,17 @@ import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import com.lunaexplorer.app.playback.PlaybackSource
+import com.lunaexplorer.core.MemoryStorageProvider
+import com.lunaexplorer.core.ProviderRegistry
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -119,5 +125,38 @@ class EmbeddedSubtitleViewerTest {
             compose.waitForIdle()
             compose.onAllNodesWithTag("editorRows").fetchSemanticsNodes().isNotEmpty()
         }
+    }
+
+    @Test fun `vault subtitle text has a vault indicator and no Android clipboard export`() {
+        val bytes = requireNotNull(javaClass.getResourceAsStream("/subtitles/embedded.mkv")).use { it.readBytes() }
+        val vault = MemoryStorageProvider("vault-test")
+        val unlocked = MutableStateFlow(setOf(vault.id))
+        val source = runBlocking {
+            val movie = vault.file(vault.root, "private.mkv", "")
+            vault.openWrite(movie).use { it.write(bytes) }
+            PlaybackSource.create(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(vault)), vault.stat(movie))
+        }
+        val identity = mediaTrackIdentity(Format.Builder().setId("2").setLabel("English").setLanguage("eng")
+            .setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES).build())
+        var screenshots by mutableStateOf(VaultScreenshots())
+        compose.setContent {
+            CompositionLocalProvider(LocalUnlockedVaults provides unlocked, LocalVaultScreenshots provides screenshots) {
+                MaterialTheme { EmbeddedSubtitleViewer(source, MediaTrack(2, "English", readableSubtitle = identity)) {} }
+            }
+        }
+        awaitRows()
+        compose.onNodeWithText("First caption").assertIsDisplayed()
+        compose.onNodeWithText("Vault").assertIsDisplayed()
+        compose.onNodeWithText("Copy").assertDoesNotExist()
+        val indicator = compose.onNodeWithText("Screenshots allowed", substring = true)
+        indicator.assertDoesNotExist()
+        compose.runOnIdle { screenshots = VaultScreenshots(allowed = vault.id) }
+        indicator.assertIsDisplayed()
+        compose.runOnIdle { screenshots = VaultScreenshots(allowed = "vault-other") }
+        indicator.assertDoesNotExist()
+        compose.runOnIdle { screenshots = VaultScreenshots(block = false) }
+        indicator.assertIsDisplayed()
+        compose.runOnIdle { unlocked.value = emptySet() }
+        compose.onNodeWithText("First caption").assertDoesNotExist()
     }
 }

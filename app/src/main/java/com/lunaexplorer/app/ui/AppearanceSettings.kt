@@ -49,7 +49,7 @@ internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences
         ) { onChange(preferences.copy(theme = mode)) }
     }
     Spacer(Modifier.height(10.dp))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(Modifier.settingsSearchAnchor("Accent"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Accent.entries.forEach { accent ->
             FilterChip(
                 selected = preferences.accent == accent,

@@ -12,6 +12,8 @@ import com.lunaexplorer.app.storage.ClipFiles
 import com.lunaexplorer.app.storage.RemoteFailure
 import com.lunaexplorer.app.storage.DeviceStorage
 import com.lunaexplorer.app.storage.FileInspector
+import com.lunaexplorer.app.storage.FileVaults
+import com.lunaexplorer.app.storage.FileVaultPasswords
 import com.lunaexplorer.app.storage.IncomingStorageProvider
 import com.lunaexplorer.app.storage.KeystoreVaultKeys
 import com.lunaexplorer.app.storage.LocalRoot
@@ -25,6 +27,7 @@ import com.lunaexplorer.app.storage.StorageAnalysis
 import com.lunaexplorer.app.storage.SystemNames
 import com.lunaexplorer.app.storage.SystemProbe
 import com.lunaexplorer.app.storage.ThumbnailLoader
+import com.lunaexplorer.app.storage.VaultShares
 import com.lunaexplorer.app.storage.VaultKeys
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.b2.B2Connector
@@ -48,6 +51,8 @@ import com.lunaexplorer.app.storage.transfer.TransferStorageProvider
 import com.lunaexplorer.app.storage.transfer.TransferProtocol
 import com.lunaexplorer.app.storage.storageUri
 import com.lunaexplorer.app.work.OperationQueue
+import com.lunaexplorer.app.work.VaultNotifications
+import com.lunaexplorer.app.work.VaultTimeoutAlarm
 import com.lunaexplorer.app.work.ProcedureScheduler
 import com.lunaexplorer.core.ArchiveEngine
 import com.lunaexplorer.core.ArchiveProvider
@@ -89,6 +94,7 @@ class AppGraph(
     // The registry is looked up lazily because it is built below and contains this provider.
     val insideArchives: ArchiveProvider = ArchiveProvider({ providers }, stagingDirectory = archiveStaging)
     val vault = CredentialVault(File(application.filesDir, "vault/credentials"), vaultKeys)
+    internal val fileVaultPasswords = FileVaultPasswords(File(application.noBackupFilesDir, "vault-passwords"), vaultKeys)
     /** Kept in sync with the session by the ViewModel. */
     @Volatile var smbAccounts: List<SmbAccount> = emptyList()
     val smb = SmbStorageProvider(
@@ -127,7 +133,10 @@ class AppGraph(
     val database = LunaDatabase(application)
     val procedures = ProcedureStore(application)
     val procedureScheduler = ProcedureScheduler(application, procedures)
-    val queue = OperationQueue(application, database)
+    val queue = OperationQueue(application, database) { incoming.discardFinishedCopies(database::pendingSources) }
+    internal val vaultShares = VaultShares(application, providers)
+    val fileVaults = FileVaults(providers, { id -> vaultShares.revokeMount(id); queue.closeVault(id) }, VaultNotifications(application)::post,
+        alarm = VaultTimeoutAlarm(application))
     val archives = ArchiveEngine(providers, stagingDirectory = archiveStaging)
     val engine = OperationEngine(providers, archives = archives)
     val search = SearchEngine(providers)

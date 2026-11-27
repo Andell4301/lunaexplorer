@@ -11,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -31,6 +32,8 @@ internal fun PdfSelectablePage(
     onSelect: (PdfTextBoundary, PdfTextBoundary, Boolean) -> Unit,
     displayScale: Float = 1f,
     modifier: Modifier = Modifier,
+    findMatches: List<PdfFindMatch> = emptyList(),
+    currentMatch: PdfFindMatch? = null,
 ) {
     var drawnSize by remember(image) { mutableStateOf(IntSize.Zero) }
     val coordinates = PdfPageCoordinates(widthPoints, heightPoints, drawnSize)
@@ -90,6 +93,13 @@ internal fun PdfSelectablePage(
     })) {
         Image(image, "Page $pageNumber", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
         Canvas(Modifier.matchParentSize()) {
+            for (match in findMatches) {
+                val color = if (match === currentMatch) Color(0xAAFF9400) else Color(0x77FFEA00)
+                for (bounds in match.bounds) {
+                    val rect = coordinates.toScreen(bounds)
+                    drawRect(color, rect.topLeft, rect.size)
+                }
+            }
             selection?.let { selected ->
                 selected.bounds.forEach { bounds ->
                     val rect = coordinates.toScreen(bounds)

@@ -1,6 +1,9 @@
 package com.lunaexplorer.app.storage
 
 import android.system.Os
+import android.system.OsConstants
+import android.system.StructStat
+import java.security.MessageDigest
 import com.lunaexplorer.core.*
 import java.io.File
 import java.io.FileNotFoundException
@@ -39,7 +42,7 @@ class LocalStorageProvider(
     private val probe: PathProbe = SystemProbe,
     private val openDirectory: (Path) -> DirectoryStream<Path> = Files::newDirectoryStream,
     override val id: String = "local",
-) : StorageProvider, PathAddressable {
+) : StorageProvider, PathAddressable, OverwriteDeletion {
     override val features = setOf(Feature.STABLE_KEYS, Feature.SET_TIMES, Feature.RANGE_READ)
 
     @Volatile private var rootDefinitions: List<LocalRoot> = initialRoots
@@ -240,6 +243,98 @@ class LocalStorageProvider(
                 remaining.size <= 3 -> "This folder still contains $named"
                 else -> "This folder still contains ${remaining.size} items, including $named"
             }, notEmpty)
+        }
+    }
+
+    private fun overwritePath(entry: Entry): Path {
+        val location = decode(entry.ref)
+        val path = resolve(entry.ref)
+        val root = rootDefinition(location.root)
+        val base = basePath(root)
+        if (location.relative.isEmpty() || entry.directory || entry.link ||
+            base.toRealPath().resolve(base.relativize(path)) != path.toRealPath() ||
+            !Files.isWritable(path) || !Files.isWritable(path.parent)) {
+            fail(StorageError.UNSUPPORTED, "Only writable regular files can be overwritten")
+        }
+        if (entry.version == null || versionOf(attributes(root, path)) != entry.version) {
+            fail(StorageError.CONFLICT, "The source changed before overwriting")
+        }
+        return path
+    }
+
+    private fun checkSingleFile(info: StructStat) {
+        if (!OsConstants.S_ISREG(info.st_mode) || info.st_nlink != 1L) {
+            fail(StorageError.UNSUPPORTED, "Cannot overwrite a link or special file")
+        }
+    }
+
+    override suspend fun checkOverwrite(entry: Entry) = io {
+        checkSingleFile(Os.lstat(overwritePath(entry).toString()))
+    }
+
+    override suspend fun overwriteAndDelete(entry: Entry, expectedDigest: ByteArray?, active: () -> Boolean) = io {
+        fun checkCaller() {
+            if (!active()) throw CancellationException("Overwrite cancelled")
+        }
+        val path = overwritePath(entry).toString()
+        val before = Os.lstat(path)
+        checkSingleFile(before)
+        val fd = Os.open(path, OsConstants.O_RDWR or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK, 0)
+        var writing = false
+        try {
+            val opened = Os.fstat(fd)
+            fun checkIdentity(info: StructStat) {
+                checkSingleFile(info)
+                if (info.st_dev != before.st_dev || info.st_ino != before.st_ino || info.st_size != before.st_size) {
+                    fail(StorageError.CONFLICT, "The source changed during overwriting")
+                }
+            }
+            checkIdentity(opened)
+            overwritePath(entry)
+            val buffer = ByteArray(128 * 1024)
+            checkCaller()
+            if (expectedDigest != null) {
+                val hash = MessageDigest.getInstance("SHA-256")
+                var nextCheck = 0L
+                var read = 0L
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (read >= nextCheck) { checkCaller(); nextCheck = read + CALLER_CHECK_BYTES }
+                    val count = Os.read(fd, buffer, 0, buffer.size)
+                    if (count == 0) break
+                    hash.update(buffer, 0, count)
+                    read += count
+                    if (read > opened.st_size) fail(StorageError.CONFLICT, "The verified source grew")
+                }
+                if (!expectedDigest.contentEquals(hash.digest())) fail(StorageError.CONFLICT, "The verified source changed")
+                buffer.fill(0)
+            }
+            var offset = 0L
+            var nextCheck = 0L
+            writing = true
+            while (offset < opened.st_size) {
+                currentCoroutineContext().ensureActive()
+                if (offset >= nextCheck) {
+                    checkCaller()
+                    checkIdentity(Os.lstat(path))
+                    nextCheck = offset + CALLER_CHECK_BYTES
+                }
+                val count = Os.pwrite(fd, buffer, 0, minOf(buffer.size.toLong(), opened.st_size - offset).toInt(), offset)
+                if (count <= 0) fail(StorageError.IO, "Could not finish overwriting")
+                offset += count
+            }
+            Os.fsync(fd)
+            currentCoroutineContext().ensureActive()
+            checkCaller()
+            checkIdentity(Os.lstat(path))
+            Os.remove(path)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (writing) fail(StorageError.IO, "Overwrite stopped; the source may be partially overwritten", error)
+            throw error
+        } finally {
+            Os.close(fd)
         }
     }
 
@@ -519,6 +614,7 @@ class LocalStorageProvider(
     private fun fail(reason: StorageError, message: String, cause: Throwable? = null): Nothing = throw StorageException(reason, message, cause)
 
     private companion object {
+        const val CALLER_CHECK_BYTES = 4L * 1024 * 1024
         const val SEPARATOR = ' '
         val EXTENSION_TYPES = mapOf(
             "apk" to "application/vnd.android.package-archive", "webp" to "image/webp", "heic" to "image/heic",

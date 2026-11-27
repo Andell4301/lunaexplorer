@@ -80,6 +80,7 @@ internal suspend fun exportVideoClip(
     output: File,
     onProgress: (VideoClipProgress) -> Unit = {},
 ) {
+    require(source.vaultId == null) { "Copy the video out of the vault before cutting a clip" }
     var complete = false
     var overlay: BitmapOverlay? = null
     try {

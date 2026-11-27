@@ -46,6 +46,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RangeSlider
@@ -88,6 +89,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.PlayerView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
@@ -129,6 +131,7 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
     val browserState by viewModel.state.collectAsStateWithLifecycle()
     val selection = remember(player) { player.clipSelection() }
     var pending by remember { mutableStateOf<ClipSaveRequest?>(null) }
+    var vaultSave by remember { mutableStateOf<(() -> Unit)?>(null) }
     var savingTo by remember { mutableStateOf<String?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var exportProgress by remember { mutableStateOf<VideoClipProgress?>(null) }
@@ -156,7 +159,7 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
     val close = { job?.cancel(); frameJob?.cancel(); player.pause(); onDismiss() }
     BackHandler(onBack = close)
 
-    fun save(folder: Entry, destination: String, clip: ClipSaveRequest) {
+    fun save(folder: Entry, destination: String, clip: ClipSaveRequest, vaultConfirmed: Boolean) {
         player.pause()
         frameJob?.cancel()
         failure = null
@@ -170,7 +173,7 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
                 exportVideoClip(context, player.source,
                     VideoClipRequest(clip.start, clip.end, clip.burn, selection), output) { exportProgress = it }
                 exportProgress = null
-                val operationId = viewModel.files.saveClip(output, folder.ref, clip.name)
+                val operationId = viewModel.files.saveClip(output, folder.ref, clip.name, vaultConfirmed)
                 owned = null
                 queued = QueuedVideoClip(operationId, clip.name, destination)
             } catch (cancelled: CancellationException) {
@@ -248,8 +251,21 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
     if (choosing != null) FolderDestinationChooser(viewModel, browserState.preferences.showHidden,
         onDismiss = { pending = null }, onChoose = { folder, path ->
             pending = null
-            save(folder, path, choosing)
+            val vault = folder.ref.isVaultEntry
+            val render = { save(folder, path, choosing, vaultConfirmed = vault) }
+            if (vault && !viewModel.state.value.session.skipVaultTransferWarning) vaultSave = render else render()
         })
+    vaultSave?.let { render ->
+        var skip by remember { mutableStateOf(false) }
+        AlertDialog(onDismissRequest = { vaultSave = null }, title = { Text("Transfer into vault?") },
+            text = { SwitchRow("Skip transfer warnings this session", skip) { skip = it } },
+            confirmButton = { TextButton(onClick = {
+                if (skip) viewModel.rememberForSession(skipVaultTransferWarning = true)
+                vaultSave = null
+                render()
+            }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { vaultSave = null }) { Text("Cancel") } })
+    }
 }
 
 @Composable

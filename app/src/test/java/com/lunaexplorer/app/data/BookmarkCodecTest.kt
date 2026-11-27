@@ -28,6 +28,26 @@ class BookmarkCodecTest {
     private fun place(path: String, location: Location? = null) = Destination.Place(path, location)
     private val Bookmark.place get() = destination as Destination.Place
 
+    @Test fun `a vault bookmark survives without storing private locations or session bookmarks`() {
+        val hidden = Location(listOf(Crumb(NodeRef("vault-test", "opaque"), "private-name")))
+        val after = Location(listOf(Crumb(NodeRef("local", "next"), "next")))
+        val vault = Bookmark("My vault", Destination.Vault("/storage/emulated/0/encrypted "))
+        val bookmarks = listOf(Bookmark("private-label", Destination.Place(location = hidden)), vault)
+        val raw = SessionCodec.encode(state.copy(
+            tabs = listOf(BrowserTab("t", listOf(root, hidden, after), index = 2, floor = 1),
+                BrowserTab("vault-only", listOf(hidden))),
+            activeTabId = "vault-only", bookmarks = bookmarks, homeBookmarks = bookmarks, recent = listOf(hidden, root)))
+        assertFalse(raw.contains("private-name"))
+        assertFalse(raw.contains("private-label"))
+        assertFalse(raw.contains("vault-test"))
+        val restored = SessionCodec.decode(raw)
+        assertEquals(after, restored.location)
+        assertEquals(listOf(root, after), restored.tab!!.history)
+        assertEquals(listOf(root), restored.recent)
+        assertEquals(listOf(vault), restored.bookmarks)
+        assertEquals(listOf(vault), restored.homeBookmarks)
+    }
+
     @Test fun `a bookmark's id survives a round trip`() {
         val original = listOf(Bookmark("Music", place("/storage/emulated/0/Music")),
             Bookmark("Bin", Destination.Tool(Screen.RECYCLE_BIN)),

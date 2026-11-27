@@ -18,6 +18,25 @@ import java.io.File
 class BookmarkUiTest : RobolectricBrowserUiTest() {
 
     @Test
+    fun vaultBookmarkMenuOpensTheEncryptedFolderWithoutUnlocking() {
+        awaitListing()
+        val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        val backing = fixture.directory.resolve("encrypted files ").apply { mkdir() }
+        backing.resolve("gocryptfs.conf").writeText("{}")
+        compose.runOnUiThread {
+            vm.bookmarks.addVault("Photo vault", Destination.Vault(backing.path), BookmarkList.HOME)
+            vm.showScreen(Screen.HOME)
+        }
+        awaitText("Photo vault")
+        compose.onNodeWithContentDescription("Options for Photo vault").performClick()
+        compose.onNodeWithText("Go to vault directory").performClick()
+        awaitCondition("Encrypted folder opened", 10_000) {
+            vm.state.value.directoryPath == backing.path && vm.state.value.entries.any { it.name == "gocryptfs.conf" }
+        }
+        assertEquals(null, vm.state.value.overlay)
+    }
+
+    @Test
     fun lunasOwnDataNeverAppearsAmongTheStorageLocations() {
         awaitListing()
         val viewModel = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }

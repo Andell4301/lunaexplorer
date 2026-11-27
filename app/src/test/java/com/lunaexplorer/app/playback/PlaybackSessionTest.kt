@@ -26,7 +26,7 @@ class PlaybackSessionTest {
 
     private fun playbackSession(id: String, onRefused: () -> Unit = {}): PlaybackSession {
         val player = StubPlayer().also { players.add(it) }
-        return PlaybackSession(context, player, id, onRefused).also { sessions.add(it) }
+        return PlaybackSession(context, player, id, onRefused = onRefused).also { sessions.add(it) }
     }
 
     @After fun cleanup() {
@@ -82,6 +82,21 @@ class PlaybackSessionTest {
         val player = players.first()
         player.play()
         assertTrue("The viewer still owns the player after its session goes", player.playWhenReady)
+    }
+
+    @Test fun `vault media sessions expose transport controls without file metadata`() {
+        val privateItem = androidx.media3.common.MediaItem.Builder().setUri("luna-media://playback/private-title.mp4")
+            .setMediaMetadata(androidx.media3.common.MediaMetadata.Builder().setTitle("Private title")
+                .setArtworkData(byteArrayOf(1), null).build()).build()
+        val underlying = StubPlayer(privateItem).also { players.add(it) }
+        val playback = PlaybackSession(context, underlying, "vault-test", privateSession = true) {}.also { sessions.add(it) }
+        playback.open()
+        val controls = requireNotNull(playback.session).player
+        assertEquals("Vault", controls.mediaMetadata.title)
+        assertNull(controls.mediaMetadata.artworkData)
+        assertNull(controls.currentMediaItem?.localConfiguration)
+        controls.play()
+        assertTrue(underlying.playWhenReady)
     }
 
     @Test fun `a refused start pauses`() {

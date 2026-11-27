@@ -40,6 +40,8 @@ internal fun LocationsPanel(
     onNavigated: () -> Unit,
 ) {
     var disconnect by remember { mutableStateOf<StorageRoot?>(null) }
+    val screenshots = LocalVaultScreenshots.current
+    val recent = state.recent.take(4)
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -73,7 +75,9 @@ internal fun LocationsPanel(
                             }
                         }
                     }
-                    if (root.removable) {
+                    if (root.ref.isVaultEntry) {
+                        ToolIcon(Icons.Outlined.Lock, "Lock ${root.title}", onClick = { viewModel.lockFileVaults(root.ref.provider) })
+                    } else if (root.removable) {
                         ToolIcon(Icons.Outlined.LinkOff, "Disconnect ${root.title}",
                             onClick = { disconnect = root })
                     }
@@ -110,6 +114,7 @@ internal fun LocationsPanel(
                 itemsIndexed(state.bookmarks, key = { _, it -> "bookmark:${it.id}" }) { index, bookmark ->
                     BookmarkRow(
                         bookmark = bookmark,
+                        title = screenshots.concealedTitle((bookmark.destination as? Destination.Place)?.location, state.roots) ?: bookmark.title,
                         index = index,
                         count = state.bookmarks.size,
                         list = BookmarkList.SIDEBAR,
@@ -145,10 +150,10 @@ internal fun LocationsPanel(
                 LocationRow("Stored procedures", Icons.Outlined.AccountTree, Hue.ACCENT,
                     selected = state.screen == Screen.PROCEDURES, onClick = { onNavigated(); onProcedures() })
             }
-            if (state.recent.isNotEmpty()) {
+            if (recent.isNotEmpty()) {
                 item { SectionLabel("RECENT") }
-                items(state.recent.take(4), key = { "recent:${it.ref}" }) { location ->
-                    LocationRow(location.title, Icons.Outlined.History,
+                items(recent, key = { "recent:${it.ref}" }) { location ->
+                    LocationRow(screenshots.concealedTitle(location, state.roots) ?: location.title, Icons.Outlined.History,
                         onClick = { viewModel.navigate(location); onNavigated() })
                 }
             }
@@ -252,7 +257,7 @@ internal fun categoryIcon(category: MediaCategory): ImageVector = when (category
     MediaCategory.PACKAGES -> Icons.Outlined.Android
 }
 
-internal fun rootIcon(root: StorageRoot): ImageVector = when (root.kind) {
+internal fun rootIcon(root: StorageRoot): ImageVector = if (root.ref.isVaultEntry) Icons.Outlined.Lock else when (root.kind) {
     RootKind.INTERNAL -> Icons.Outlined.Smartphone
     RootKind.SD_CARD -> Icons.Outlined.SdCard
     RootKind.USB -> Icons.Outlined.Usb

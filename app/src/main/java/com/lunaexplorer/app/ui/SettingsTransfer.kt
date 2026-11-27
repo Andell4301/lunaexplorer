@@ -6,9 +6,13 @@ import com.lunaexplorer.app.AppGraph
 import com.lunaexplorer.app.data.*
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Preferences
+import com.lunaexplorer.app.model.inFileVault
 import com.lunaexplorer.app.storage.Secrets
+import com.lunaexplorer.app.storage.VaultLocked
+import com.lunaexplorer.app.storage.VaultPasswordImportException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,8 +51,8 @@ class SettingsTransfer(
         val current = state.value
         return TransferSource(
             preferences = current.preferences,
-            bookmarks = current.bookmarks,
-            homeBookmarks = current.homeBookmarks,
+            bookmarks = current.bookmarks.filterNot { it.inFileVault },
+            homeBookmarks = current.homeBookmarks.filterNot { it.inFileVault },
             folderViews = current.folderViews,
             smbAccounts = current.smbAccounts,
             b2Accounts = current.b2Accounts,
@@ -57,6 +61,7 @@ class SettingsTransfer(
             vaultLocked = current.vaultLocked,
             openDefaults = _openDefaults.value,
             recordingLog = graph.debugLog.enabled,
+            hasVaultPasswords = _hasVaultPasswords.value,
             // A secret can outlive its account when that was removed with the vault shut; it does not travel.
             passwords = if (withPasswords) graph.vault.secrets.value?.smbPasswords.orEmpty()
                 .filterKeys { id -> current.smbAccounts.any { it.id == id } } else emptyMap(),
@@ -70,21 +75,31 @@ class SettingsTransfer(
     /** Loaded asynchronously because the read shares the database lock. A flow, so the chooser redraws on arrival. */
     private val _openDefaults = MutableStateFlow<List<OpenDefault>>(emptyList())
     val openDefaults: StateFlow<List<OpenDefault>> = _openDefaults
+    private val _hasVaultPasswords = MutableStateFlow(false)
+    val hasVaultPasswords: StateFlow<Boolean> = _hasVaultPasswords
 
-    fun loadOpenDefaults() { scope.launch { refreshOpenDefaults(); graph.procedures.refresh() } }
+    fun loadOpenDefaults() { scope.launch {
+        refreshOpenDefaults()
+        _hasVaultPasswords.value = withContext(Dispatchers.IO) { graph.fileVaultPasswords.hasAny(includeStaged = false) }
+        graph.procedures.refresh()
+    } }
 
     private suspend fun refreshOpenDefaults() {
-        _openDefaults.value = runCatching { graph.database.openDefaults() }.getOrDefault(emptyList())
+        _openDefaults.value = try { graph.database.openDefaults() } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            emptyList()
+        }
     }
 
     /** Whether [unlockForExport] opened a vault that was shut, and so has it to shut again. */
     private var openedForExport = false
 
     /** Opens the vault so an export can carry passwords. The caller must have authenticated the user first. */
-    fun unlockForExport(): Boolean {
+    fun unlockForExport(ids: Set<String>): Boolean {
+        val needsNetwork = ids.any { it != VAULT_PASSWORDS && SettingsRegistry.unit(it)?.sensitive == true }
         val wasOpen = vault.isOpen
-        val opened = vault.open()
-        openedForExport = opened && !wasOpen
+        val opened = !needsNetwork || vault.open()
+        openedForExport = openedForExport || (needsNetwork && opened && !wasOpen)
         _unlocked.value = opened
         if (!opened) message("The stored passwords could not be read")
         return opened
@@ -106,7 +121,7 @@ class SettingsTransfer(
         _pendingExport.value = PendingExport(ids, withPasswords)
     }
 
-    fun onExportTarget(target: Uri, onDone: (Boolean) -> Unit = {}) {
+    fun onExportTarget(target: Uri, authenticate: suspend () -> Boolean = { false }, onDone: (Boolean) -> Unit = {}) {
         val pending = _pendingExport.value
         if (pending == null) {
             // The picker has already created the file, so report that nothing was written to it.
@@ -116,7 +131,7 @@ class SettingsTransfer(
             return
         }
         _pendingExport.value = null
-        export(target, pending.ids, pending.withPasswords, onDone)
+        writeExport(target, pending.ids, pending.withPasswords, authenticate, onDone)
     }
 
     fun cancelExport() { _pendingExport.value = null; forgetUnlock() }
@@ -125,34 +140,69 @@ class SettingsTransfer(
     private val _exported = MutableStateFlow(0)
     val exported: StateFlow<Int> = _exported
 
-    fun export(target: Uri, ids: Set<String>, withPasswords: Boolean, onDone: (Boolean) -> Unit) {
+    fun export(target: Uri, ids: Set<String>, withPasswords: Boolean, onDone: (Boolean) -> Unit) =
+        writeExport(target, ids, withPasswords, { false }, onDone)
+
+    private fun writeExport(target: Uri, ids: Set<String>, withPasswords: Boolean, authenticate: suspend () -> Boolean,
+        onDone: (Boolean) -> Unit) {
         scope.launch {
-            val source = snapshot(withPasswords)
-            val document = TransferCodec.export(source, ids, app = versionName(),
-                written = System.currentTimeMillis())
-            val written = withContext(Dispatchers.IO) {
-                runCatching {
-                    application.contentResolver.openOutputStream(target, "wt")?.use { stream ->
-                        stream.write(TransferCodec.encode(document).toByteArray())
-                    } ?: error("No file to write to")
-                }.isSuccess
-            }
-            message(if (written) "Exported ${ids.size} ${if (ids.size == 1) "setting" else "settings"}"
+            var count = 0
+            val written = try {
+                val selected = ids.filterTo(mutableSetOf()) { withPasswords || SettingsRegistry.unit(it)?.sensitive != true }
+                val networkSecrets = selected.any { it != VAULT_PASSWORDS && SettingsRegistry.unit(it)?.sensitive == true }
+                if (networkSecrets || VAULT_PASSWORDS in selected) check(_unlocked.value)
+                if (networkSecrets) check(vault.isOpen)
+                val credentials = if (VAULT_PASSWORDS in selected) {
+                    val records = try { withContext(Dispatchers.IO) { graph.fileVaultPasswords.exportCredentials() } }
+                    catch (_: VaultLocked) {
+                        check(authenticate())
+                        withContext(Dispatchers.IO) { graph.fileVaultPasswords.exportCredentials() }
+                    }
+                    check(records.isNotEmpty())
+                    records
+                } else emptyList()
+                val source = snapshot(networkSecrets).copy(vaultPasswords = credentials)
+                withContext(Dispatchers.IO) {
+                    val document = TransferCodec.export(source, selected, app = versionName(), written = System.currentTimeMillis())
+                    count = document.values.size
+                    val bytes = TransferCodec.encode(document).encodeToByteArray()
+                    try {
+                        application.contentResolver.openOutputStream(target, "wt")?.use { stream ->
+                            stream.write(bytes)
+                        } ?: error("No file to write to")
+                    } finally { bytes.fill(0) }
+                }
+                true
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                false
+            } finally { forgetUnlock() }
+            message(if (written) "Exported $count ${if (count == 1) "setting" else "settings"}"
             else "The settings could not be written")
             if (written) _exported.value++
-            forgetUnlock()
             onDone(written)
         }
     }
 
-    fun openForImport(source: Uri, onDone: (Boolean) -> Unit) {
-        scope.launch {
-            val raw = withContext(Dispatchers.IO) {
-                runCatching {
-                    application.contentResolver.openInputStream(source)?.use { it.readBytes().decodeToString() }
-                }.getOrNull()
+    private var importReader: Job? = null
+
+    fun openForImport(source: Uri, onDone: (Boolean) -> Unit): Job {
+        dropImport()
+        return scope.launch {
+            val document = withContext(Dispatchers.IO) {
+                try {
+                    application.contentResolver.openInputStream(source)?.use { stream ->
+                        val bytes = stream.readBytes()
+                        try {
+                            ensureActive()
+                            TransferCodec.decode(bytes.decodeToString())
+                        } finally { bytes.fill(0) }
+                    }
+                } catch (_: Exception) {
+                    ensureActive()
+                    null
+                }
             }
-            val document = raw?.let(TransferCodec::decode)
             if (document == null) {
                 message("That file is not a Luna settings export")
                 onDone(false); return@launch
@@ -172,7 +222,7 @@ class SettingsTransfer(
             }
             _preview.value = read
             onDone(true)
-        }
+        }.also { importReader = it }
     }
 
     /** Paths in [document] that this device can reach. One batch, so the preview does not hit storage per row. */
@@ -204,7 +254,11 @@ class SettingsTransfer(
         }
     }
 
-    fun dropImport() { _preview.value = null }
+    fun dropImport() {
+        importReader?.cancel()
+        importReader = null
+        _preview.value = null
+    }
 
     fun needsAuthentication(chosen: Set<String>, items: Map<String, Set<String>>): Boolean {
         val read = _preview.value ?: return false
@@ -213,15 +267,19 @@ class SettingsTransfer(
         val changesLock = after.vaultLocked != before.vaultLocked && (!after.vaultLocked || vault.canLock())
         val writesSecrets = after.passwords != before.passwords || after.b2Keys != before.b2Keys ||
             after.transferCredentials != before.transferCredentials
-        return changesLock || (writesSecrets && !vault.usable())
+        return changesLock || after.vaultPasswords.isNotEmpty() || (writesSecrets && !vault.usable())
     }
 
-    fun import(chosen: Set<String>, items: Map<String, Set<String>>, onDone: () -> Unit) {
+    fun import(chosen: Set<String>, items: Map<String, Set<String>>, authenticated: Boolean = false, onDone: () -> Unit) {
         val read = _preview.value ?: return
         scope.launch {
             val before = snapshot()
             val result = SettingsPreviewer.apply(read, before, chosen, items)
             val after = result.source
+            if (after.vaultPasswords.isNotEmpty() && !authenticated) {
+                message("Authenticate to import saved vault passwords")
+                return@launch
+            }
 
             // Lists and accounts first, so the preference write below publishes settled state. vaultLocked is
             // not copied: it identifies the vault's key and may only change through setLocked, which re-encrypts.
@@ -250,6 +308,20 @@ class SettingsTransfer(
                 }
             }
             val refusals = mutableListOf<Pair<String, String>>()
+            var applied = result.applied.size
+            if (after.vaultPasswords.isNotEmpty()) {
+                val label = requireNotNull(SettingsRegistry.unit(VAULT_PASSWORDS)).label
+                try {
+                    withContext(Dispatchers.IO) { graph.fileVaultPasswords.importCredentials(after.vaultPasswords) }
+                    _hasVaultPasswords.value = true
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    val installed = (error as? VaultPasswordImportException)?.imported ?: 0
+                    if (installed == 0) applied--
+                    else _hasVaultPasswords.value = true
+                    refusals += label to "$installed of ${after.vaultPasswords.size} written"
+                }
+            }
             if (after.procedures != before.procedures) {
                 try {
                     graph.procedures.replace(after.procedures)
@@ -296,9 +368,11 @@ class SettingsTransfer(
             persist()
             refreshAccess()
 
-            _preview.value = null
-            message(summary(result, refusals))
-            onDone()
+            message(summary(result, applied, refusals))
+            if (_preview.value === read) {
+                _preview.value = null
+                onDone()
+            }
         }
     }
 
@@ -312,8 +386,7 @@ class SettingsTransfer(
         }.getOrElse { "they could not be written" }
     }
 
-    private fun summary(result: TransferResult, refusals: List<Pair<String, String>>): String {
-        val applied = result.applied.size
+    private fun summary(result: TransferResult, applied: Int, refusals: List<Pair<String, String>>): String {
         val head = "Imported $applied ${if (applied == 1) "setting" else "settings"}"
         val unreadable = "${result.refused.size} could not be read".takeIf { result.refused.isNotEmpty() }
         val failed = refusals.joinToString("; ") { (what, why) -> "$what: $why" }.ifBlank { null }

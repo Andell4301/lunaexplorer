@@ -29,6 +29,15 @@ class ViewerFilesTest {
 
     private fun stagedFiles(): List<File> = File(cache, "viewers").listFiles().orEmpty().toList()
 
+    @Test fun `vault entries never reach the ordinary viewer cache`() = runBlocking {
+        var opened = false
+        val vault = entry.copy(ref = NodeRef("vault-test", "opaque"))
+        val result = ViewerFiles.stage(cache, provider { opened = true; byteArrayOf(1).inputStream() }, vault, 1024)
+        assertTrue(result.isFailure)
+        assertFalse(opened)
+        assertFalse(File(cache, "viewers").exists())
+    }
+
     @Test fun `staging copies provider bytes to distinct seekable files and closes each source`() = runBlocking {
         val data = "A remote document with Unicode 日本語".toByteArray()
         var closed = 0

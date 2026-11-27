@@ -4,6 +4,7 @@ import android.os.Build
 import com.lunaexplorer.app.storage.LocalStorageProvider
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OverwriteDeletion
 import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.RootKind
@@ -26,7 +27,7 @@ internal class AssistedLocalProvider(
     private val ownPackage: String,
     /** Null while the helper is switched off or not connected. */
     private val helper: () -> HelperFiles?,
-) : StorageProvider, PathAddressable {
+) : StorageProvider, PathAddressable, OverwriteDeletion {
     override val id get() = direct.id
     override val features get() = direct.features
 
@@ -80,6 +81,14 @@ internal class AssistedLocalProvider(
     override suspend fun rename(ref: NodeRef, name: String): Entry = assisting(ref)?.rename(ref, name) ?: direct.rename(ref, name)
 
     override suspend fun delete(ref: NodeRef) { assisting(ref)?.delete(ref) ?: direct.delete(ref) }
+
+    override suspend fun checkOverwrite(entry: Entry) {
+        assisting(entry.ref)?.checkOverwrite(entry) ?: direct.checkOverwrite(entry)
+    }
+
+    override suspend fun overwriteAndDelete(entry: Entry, expectedDigest: ByteArray?, active: () -> Boolean) {
+        assisting(entry.ref)?.overwriteAndDelete(entry, expectedDigest, active) ?: direct.overwriteAndDelete(entry, expectedDigest, active)
+    }
 
     override suspend fun setModified(ref: NodeRef, epochMillis: Long): Long =
         assisting(ref)?.setModified(ref, epochMillis) ?: direct.setModified(ref, epochMillis)

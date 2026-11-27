@@ -1,0 +1,87 @@
+package com.lunaexplorer.app.ui
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import com.lunaexplorer.app.model.BrowserState
+import com.lunaexplorer.app.model.Destination
+import com.lunaexplorer.app.model.Location
+import com.lunaexplorer.app.model.Overlay
+import com.lunaexplorer.app.model.Screen
+import com.lunaexplorer.app.model.View
+import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.isVaultEntry
+
+internal data class VaultScreenshots(val block: Boolean = true, val allowed: String? = null, val visible: String? = allowed) {
+    fun blocks(ref: NodeRef?): Boolean = ref?.isVaultEntry == true && block && ref.provider != allowed
+
+    fun concealedTitle(location: Location?, roots: List<StorageRoot>): String? {
+        if (!block) return null
+        val vault = location?.crumbs?.firstOrNull { it.ref.isVaultEntry && it.ref.provider != visible } ?: return null
+        return roots.find { it.ref.provider == vault.ref.provider }?.title ?: "Vault"
+    }
+
+    fun dialog(vault: String?): SecureFlagPolicy = when {
+        vault == null -> SecureFlagPolicy.Inherit
+        block && allowed != vault -> SecureFlagPolicy.SecureOn
+        else -> SecureFlagPolicy.Inherit
+    }
+
+    fun protectRecents(state: BrowserState): Boolean =
+        if (allowed == null) secureBrowser(state) else copy(allowed = null).secureBrowser(state)
+
+    fun secureBrowser(state: BrowserState): Boolean {
+        if (!block) return false
+        if (state.screen == Screen.BROWSER) {
+            if (state.view !is View.Category && state.location?.crumbs?.any { blocks(it.ref) } == true) return true
+            if (state.clipboard?.entries?.any { blocks(it.ref) } == true) return true
+            when (val view = state.view) {
+                is View.Folder -> if (blocks(view.ref) || blocks(view.listingRef)) return true
+                is View.Search -> if (blocks(view.root)) return true
+                is View.Category -> if (state.entries.any { blocks(it.ref) }) return true
+                null -> Unit
+            }
+        }
+        if (blocks(state.vaultShare?.ref) || state.deleteCheck?.entries?.any { blocks(it.ref) } == true) return true
+        return when (val overlay = state.overlay) {
+            is Overlay.Viewer -> blocks(overlay.entry.ref)
+            is Overlay.Properties -> overlay.entries.any { blocks(it.ref) }
+            is Overlay.Terminal -> blocks(overlay.directory) || overlay.entries.any { blocks(it.ref) }
+            Overlay.Queue -> state.operations.any { job ->
+                job.conflicts.any { blocks(it.ref) } || job.artifacts.any(::blocks)
+            }
+            is Overlay.Overwrite -> overlay.inVault
+            is Overlay.Drop -> blocks(overlay.destination) || overlay.entries.any { blocks(it.ref) }
+            is Overlay.EditBookmark -> (overlay.bookmark.destination as? Destination.Place)?.location?.crumbs?.any { blocks(it.ref) } == true
+            is Overlay.AddBookmark -> (overlay.proposal.destination as? Destination.Place)?.location?.crumbs?.any { blocks(it.ref) } == true
+            is Overlay.OpenBookmarkedVault, is Overlay.ArchivePassword -> true
+            is Overlay.Package -> blocks(overlay.entry.ref)
+            is Overlay.Install -> blocks(overlay.entry.ref)
+            is Overlay.Manifest -> blocks(overlay.entry.ref)
+            is Overlay.Opening -> blocks(overlay.entry.ref)
+            else -> false
+        }
+    }
+}
+
+internal val BrowserState.screenshotVault: String? get() {
+    if (!preferences.blockVaultScreenshots || screen != Screen.BROWSER) return null
+    val folder = location?.ref ?: return null
+    val shown = when (val current = view) {
+        is View.Category -> return null
+        is View.Search -> current.root
+        is View.Folder -> current.ref
+        null -> folder
+    }
+    return shown.provider.takeIf { shown.isVaultEntry && it == folder.provider }
+}
+
+internal val LocalVaultScreenshots = compositionLocalOf { VaultScreenshots() }
+
+internal val LocalVaultWindowPolicy = compositionLocalOf { SecureFlagPolicy.Inherit }
+
+@Composable
+internal fun vaultDialogProperties(usePlatformDefaultWidth: Boolean = true): DialogProperties =
+    DialogProperties(usePlatformDefaultWidth = usePlatformDefaultWidth, securePolicy = LocalVaultWindowPolicy.current)

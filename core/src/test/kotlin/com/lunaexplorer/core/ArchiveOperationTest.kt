@@ -126,6 +126,20 @@ class ArchiveOperationTest {
         assertTrue(events.filterIsInstance<OperationEvent.Progress>().all { it.totalItems == 0 })
     }
 
+    @Test fun `vault extraction keeps the existing member when a replacement write fails`() = runBlocking {
+        val vault = MemoryStorageProvider("vault-test")
+        registry.register(vault)
+        val existing = vault.file(vault.root, "file1.txt", "original")
+        assertTrue(engine.run(createRequest(sources(1))).successful)
+        val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
+        vault.writeFailure = StorageError.NO_SPACE
+        val result = engine.run(OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = vault.root, vaultConfirmed = true))
+        assertFalse(result.successful)
+        assertEquals("original", vault.text(existing))
+        assertFalse(vault.hasStages())
+    }
+
     @Test fun extractingRequiresExactlyOneArchive() = runBlocking {
         val refs = sources(2)
         val failure = runCatching {

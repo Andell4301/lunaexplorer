@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.model
 
 import java.util.UUID
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -15,6 +16,12 @@ data class Bookmark(
 @Serializable
 sealed interface Destination {
     fun sameAs(other: Destination): Boolean
+
+    @Serializable
+    @SerialName("vault")
+    data class Vault(val backingPath: String) : Destination {
+        override fun sameAs(other: Destination): Boolean = this == other
+    }
 
     @Serializable
     @SerialName("tool")
@@ -43,3 +50,6 @@ sealed interface Destination {
 }
 
 enum class BookmarkList(val label: String) { SIDEBAR("Sidebar"), HOME("Home") }
+
+internal val Bookmark.inFileVault: Boolean get() =
+    (destination as? Destination.Place)?.location?.crumbs?.any { it.ref.isVaultEntry } == true

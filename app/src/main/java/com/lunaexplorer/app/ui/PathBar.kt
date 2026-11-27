@@ -46,9 +46,25 @@ internal fun PathBar(
 ) {
     var menu by remember { mutableStateOf(false) }
     var pathMenu by remember { mutableStateOf(false) }
+    var vaultFolder by remember { mutableStateOf<Entry?>(null) }
+    vaultFolder?.let { FileVaultDialog(it, viewModel) { vaultFolder = null } }
+    var configId by remember { mutableStateOf<String?>(null) }
+    configId?.let { VaultConfigDialog(it, viewModel) { configId = null } }
+    var thumbnailVault by remember { mutableStateOf<String?>(null) }
+    thumbnailVault?.let { VaultThumbnailDialog(it, viewModel) { thumbnailVault = null } }
     val tab = state.tab
     val browsing = state.screen == Screen.BROWSER
     val folder = browsing && state.view is View.Folder
+    val category = (state.view as? View.Category)?.category
+    val volume = (state.view as? View.Search)?.root ?: state.location?.ref
+    val vault = volume?.takeIf { browsing && category == null && it.isVaultEntry }
+    var importing by remember(vault) { mutableStateOf(false) }
+    if (importing && vault != null && folder) {
+        VaultImportChooser(viewModel, state.preferences.showHidden, vault, onDismiss = { importing = false }) { files ->
+            importing = false
+            viewModel.operations.importIntoVault(vault, files)
+        }
+    }
     val crumbs = state.location?.crumbs.orEmpty()
     val scroll = rememberScrollState()
     LaunchedEffect(crumbs) {
@@ -57,7 +73,7 @@ internal fun PathBar(
         scroll.animateScrollTo(scroll.maxValue)
     }
 
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow)) {
         Row(
             Modifier.fillMaxWidth().statusBarsPadding().height(52.dp).padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -72,7 +88,11 @@ internal fun PathBar(
                 onClick = onBack ?: { viewModel.back() })
 
             val tool = state.screen.takeIf { it != Screen.BROWSER }
-            val category = (state.view as? View.Category)?.category
+            if (vault != null) {
+                Icon(Icons.Outlined.Lock, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                Text("Vault", Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary)
+            }
             Row(Modifier.weight(1f).fastHorizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
                 when {
                     tool != null -> Text(tool.title, Modifier.padding(horizontal = 8.dp),
@@ -185,7 +205,7 @@ internal fun PathBar(
                     }
                     if (browsing) HorizontalDivider()
                     DropdownMenuItem(
-                        text = { Text("Bookmark") },
+                        text = { Text(if (state.proposesVaultRoot) "Bookmark vault" else "Bookmark") },
                         leadingIcon = { Icon(Icons.Outlined.BookmarkAdd, null) },
                         enabled = state.location != null || state.screen != Screen.BROWSER,
                         onClick = { menu = false; onAddBookmarkPath() })
@@ -201,9 +221,48 @@ internal fun PathBar(
                     }
                     if (folder) {
                         HorizontalDivider()
+                        val directory = state.directory
+                        if (volume?.isVaultEntry == true) {
+                            if (directory?.ref == volume && Capability.CREATE in directory.capabilities) {
+                                DropdownMenuItem(text = { Text("Import files and folders…") },
+                                    leadingIcon = { Icon(Icons.Outlined.FileDownload, null) },
+                                    onClick = { menu = false; importing = true })
+                            }
+                            DropdownMenuItem(text = { Text("Vault thumbnails") },
+                                leadingIcon = { Icon(Icons.Outlined.Image, null) },
+                                onClick = { menu = false; thumbnailVault = volume.provider })
+                            if (state.preferences.blockVaultScreenshots) {
+                                val exceptions by viewModel.vaultScreenshotExceptions.collectAsState()
+                                val allowed = volume.provider in exceptions
+                                DropdownMenuItem(text = { Text(if (allowed) "Block screenshots again" else "Allow screenshots temporarily") },
+                                    leadingIcon = { Icon(Icons.Outlined.Screenshot, null) },
+                                    onClick = { menu = false; viewModel.allowVaultScreenshots(volume.provider, !allowed) })
+                            }
+                            DropdownMenuItem(text = { Text("Vault configuration") },
+                                leadingIcon = { Icon(Icons.Outlined.Info, null) },
+                                onClick = { menu = false; configId = volume.provider })
+                            if (!state.proposesVaultRoot) DropdownMenuItem(text = { Text("Bookmark vault") },
+                                leadingIcon = { Icon(Icons.Outlined.BookmarkAdd, null) },
+                                onClick = {
+                                    menu = false
+                                    viewModel.bookmarks.vaultProposal(volume)?.let { viewModel.showOverlay(Overlay.AddBookmark(it)) }
+                                })
+                            DropdownMenuItem(text = { Text("Lock vault") },
+                                leadingIcon = { Icon(Icons.Outlined.Lock, null) },
+                                onClick = { menu = false; viewModel.lockFileVaults(volume.provider) })
+                        } else if (menu && directory != null && directory.ref == volume && viewModel.isLocalFolder(directory.ref)) {
+                            key(directory.ref) {
+                                val action by produceState<FileVaultAction?>(null, directory, state.refreshing) {
+                                    value = viewModel.fileVaultAction(directory.ref)
+                                }
+                                if (action != null) DropdownMenuItem(text = { Text("gocryptfs vault…") },
+                                    leadingIcon = { Icon(Icons.Outlined.LockOpen, null) },
+                                    onClick = { menu = false; vaultFolder = directory })
+                            }
+                        }
                         DropdownMenuItem(text = { Text("Properties") }, leadingIcon = { Icon(Icons.Outlined.Info, null) },
                             enabled = state.directory != null, onClick = { menu = false; onProperties() })
-                        DropdownMenuItem(text = { Text("Open in system files app") },
+                        if (volume?.isVaultEntry != true) DropdownMenuItem(text = { Text("Open in system files app") },
                             leadingIcon = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) },
                             onClick = { menu = false; onSystemBrowser() })
                     }
@@ -225,17 +284,21 @@ internal fun PathBar(
                 }
             }
         }
+        if (vault != null) VaultScreenshotStatus(vault.provider, Modifier.fillMaxWidth())
     }
 }
 
 @Composable
 internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel) {
+    val screenshots = LocalVaultScreenshots.current
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).fastHorizontalScroll(rememberScrollState())) {
                 state.tabs.forEach { tab ->
                     val active = tab.id == state.activeTabId
-                    val title = tab.screen.title.ifEmpty { tab.location.title }
+                    val title = tab.screen.title.ifEmpty {
+                        screenshots.concealedTitle(tab.location, state.roots) ?: tab.location.title
+                    }
                     val droppable = tab.screen == Screen.BROWSER
                     var hovered by remember(tab.id) { mutableStateOf(false) }
                     val target = rememberDropTarget(onHover = { hovered = it }) { items ->
@@ -252,6 +315,10 @@ internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel) {
                             .then(if (droppable) Modifier.lunaDropTarget(target) else Modifier)) {
                         Column {
                             Row(Modifier.height(48.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (tab.screen == Screen.BROWSER && tab.location.ref.isVaultEntry) {
+                                    Icon(Icons.Outlined.Lock, "Vault", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(4.dp))
+                                }
                                 Text(title, Modifier.weight(1f, fill = false), maxLines = 1,
                                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge,
                                     color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)

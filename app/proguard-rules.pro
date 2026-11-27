@@ -5,6 +5,8 @@
 }
 
 -keep class com.lunaexplorer.app.terminal.TerminalService { public <init>(); }
+-keep class com.lunaexplorer.app.RingtonePickerActivity { public <init>(); }
+-keep class com.lunaexplorer.app.work.VaultTimeoutReceiver { public <init>(); }
 -keep class com.lunaexplorer.app.ui.TerminalWorkspaceModel { public <init>(android.app.Application); }
 
 # Room (via WorkManager)
@@ -97,6 +99,7 @@
 
 # JNI resolves these methods by class and method name.
 -keep class com.lunaexplorer.app.terminal.NativePty { native <methods>; }
+-keep class com.lunaexplorer.app.storage.gocryptfs.NativeVolume { native <methods>; }
 
 # The offline terminal calls these methods through the WebView JavaScript bridge.
 -keep class com.lunaexplorer.app.ui.TerminalBridge {

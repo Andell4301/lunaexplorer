@@ -48,14 +48,14 @@ internal fun PdfSettings(
         onChange(preferences.copy(pdfSwipeToTurn = it))
     }
     Spacer(Modifier.height(16.dp))
-    Text("Direction", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    Text("Direction", Modifier.settingsSearchAnchor("Direction"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
     PdfDirection.entries.forEach { direction ->
         ChoiceRow(direction.label, preferences.pdfDirection == direction) {
             onChange(preferences.copy(pdfDirection = direction))
         }
     }
     Spacer(Modifier.height(16.dp))
-    Text("Layout", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    Text("Layout", Modifier.settingsSearchAnchor("Layout"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
     PdfPageLayout.entries.forEach { layout ->
         ChoiceRow(layout.label, preferences.pdfPageLayout == layout) {
             onChange(preferences.copy(pdfPageLayout = layout))

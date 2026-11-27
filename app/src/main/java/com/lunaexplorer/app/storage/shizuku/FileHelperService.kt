@@ -98,6 +98,14 @@ class FileHelperService() : IFileHelper.Stub() {
 
     override fun delete(key: String) = answering { files.delete(ref(key)) }
 
+    override fun checkOverwrite(item: String) = answering {
+        files.checkOverwrite(Wire.entry(files.id, Wire.json.decodeFromString<Wire.Item>(item)))
+    }
+
+    override fun overwriteAndDelete(item: String, expectedDigest: ByteArray?, control: IOverwriteControl) = answering {
+        files.overwriteAndDelete(Wire.entry(files.id, Wire.json.decodeFromString<Wire.Item>(item)), expectedDigest) { control.active() }
+    }
+
     override fun relocate(key: String, parent: String, name: String): String? =
         answering { files.relocate(ref(key), ref(parent), name)?.let(::encoded) }
 

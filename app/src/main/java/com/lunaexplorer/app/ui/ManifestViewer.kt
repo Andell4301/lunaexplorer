@@ -6,12 +6,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import com.lunaexplorer.app.storage.InstalledApp
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 
 @Composable
 fun ManifestScreen(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
     val session = remember(viewModel, entry.ref) { viewModel.manifestSession(entry) }
     TextEditorScreen(session, code = true, onDismiss,
-        onScheme = { viewModel.setPreferences(viewModel.state.value.preferences.copy(syntaxScheme = it)) })
+        onScheme = { viewModel.setPreferences(viewModel.state.value.preferences.copy(syntaxScheme = it)) },
+        vaultId = entry.ref.takeIf { it.isVaultEntry }?.provider)
 }
 
 @Composable

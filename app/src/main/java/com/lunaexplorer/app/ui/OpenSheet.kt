@@ -2,6 +2,7 @@
 
 package com.lunaexplorer.app.ui
 
+import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.clickable
@@ -33,6 +34,7 @@ import com.lunaexplorer.app.storage.OpenCandidate
 import com.lunaexplorer.core.ArchiveEngine
 import com.lunaexplorer.core.BROWSABLE_ARCHIVE_EXTENSIONS
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.app.model.*
 
 @Composable
@@ -120,60 +122,63 @@ fun OpenSheet(
                     }
                 }
 
-                HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                Text("APPS", Modifier.padding(horizontal = 20.dp),
-                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                if (!entry.ref.isVaultEntry) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    Text("APPS", Modifier.padding(horizontal = 20.dp),
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
 
-                val apps = candidates
-                when {
-                    apps == null -> Row(
-                        Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Text("Looking", style = MaterialTheme.typography.bodySmall)
-                    }
-                    apps.isEmpty() -> Text(
-                        "No installed app handles $declared.",
-                        Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    else -> {
-                        val shownApps = if (allApps || apps.size <= 4) apps else apps.take(3)
-                        shownApps.forEach { candidate ->
-                            OpenRow(
-                                bitmap = icons[candidate.component],
-                                icon = Icons.Outlined.Android,
-                                title = candidate.label,
-                                detail = candidate.packageName,
-                                highlight = false,
-                            ) {
-                                saveDefault(candidate.component, candidate.label)
-                                onExternal(candidate, declared)
-                            }
+                    val apps = candidates
+                    when {
+                        apps == null -> Row(
+                            Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Looking", style = MaterialTheme.typography.bodySmall)
                         }
-                        if (apps.size > 4) {
-                            TextButton(onClick = { allApps = !allApps }, modifier = Modifier.padding(horizontal = 12.dp)) {
-                                Text(if (allApps) "Fewer" else "All ${apps.size} apps")
+                        apps.isEmpty() -> Text(
+                            "No installed app handles $declared.",
+                            Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        else -> {
+                            val shownApps = if (allApps || apps.size <= 4) apps else apps.take(3)
+                            shownApps.forEach { candidate ->
+                                OpenRow(
+                                    bitmap = icons[candidate.component],
+                                    icon = Icons.Outlined.Android,
+                                    title = candidate.label,
+                                    detail = candidate.packageName,
+                                    highlight = false,
+                                ) {
+                                    saveDefault(candidate.component, candidate.label)
+                                    onExternal(candidate, declared)
+                                }
+                            }
+                            if (apps.size > 4) {
+                                TextButton(onClick = { allApps = !allApps }, modifier = Modifier.padding(horizontal = 12.dp)) {
+                                    Text(if (allApps) "Fewer" else "All ${apps.size} apps")
+                                }
                             }
                         }
                     }
                 }
-
-                HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                Row(
-                    Modifier.fillMaxWidth().clickable { always = !always }
-                        .padding(horizontal = 20.dp, vertical = 4.dp).heightIn(min = 48.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Checkbox(checked = always, onCheckedChange = { always = it })
-                    Spacer(Modifier.width(8.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("Always for ${defaultScope(entry)}", style = MaterialTheme.typography.bodyMedium)
-                        Text("Reset in Settings", style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!entry.ref.isVaultEntry) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    Row(
+                        Modifier.fillMaxWidth().clickable { always = !always }
+                            .padding(horizontal = 20.dp, vertical = 4.dp).heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = always, onCheckedChange = { always = it })
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Always for ${defaultScope(entry)}", style = MaterialTheme.typography.bodyMedium)
+                            Text("Reset in Settings", style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                 }
             }
@@ -194,12 +199,14 @@ internal fun internalTargets(entry: Entry, archives: ArchiveEngine? = null): Lis
     add(ViewerKind.CODE to InternalTarget("luna:code", "Code editor", "Edit with syntax highlighting", Icons.Outlined.Code))
     add(ViewerKind.IMAGE to InternalTarget("luna:image", "Image viewer", "Show as a picture", Icons.Outlined.ImageIcon))
     add(ViewerKind.MEDIA to InternalTarget("luna:media", "Player", "Play as audio or video", Icons.Outlined.PlayArrow))
-    add(ViewerKind.PDF to InternalTarget("luna:pdf", "PDF viewer", "Read PDF pages", Icons.Outlined.PictureAsPdf))
-    add(ViewerKind.DOCUMENT to InternalTarget("luna:document", "Book and document viewer", "Read EPUB, Word (.docx) and PowerPoint (.pptx)", Icons.AutoMirrored.Outlined.MenuBook))
-    if (archives?.canBrowse(entry) ?: hasBrowsableExtension(entry)) {
+    if (!entry.ref.isVaultEntry || Build.VERSION.SDK_INT >= 30) {
+        add(ViewerKind.PDF to InternalTarget("luna:pdf", "PDF viewer", "Read PDF pages", Icons.Outlined.PictureAsPdf))
+    }
+    if (!entry.ref.isVaultEntry) add(ViewerKind.DOCUMENT to InternalTarget("luna:document", "Book and document viewer", "Read EPUB, Word (.docx) and PowerPoint (.pptx)", Icons.AutoMirrored.Outlined.MenuBook))
+    if (!entry.ref.isVaultEntry && (archives?.canBrowse(entry) ?: hasBrowsableExtension(entry))) {
         add(ViewerKind.NONE to InternalTarget("luna:archive", "Archive browser", "Look inside", Icons.Outlined.FolderZip))
     }
-    if (looksLikeDatabase(entry)) {
+    if (!entry.ref.isVaultEntry && looksLikeDatabase(entry)) {
         add(ViewerKind.DATABASE to InternalTarget("luna:sqlite", "Database", "Tables and rows", Icons.Outlined.Storage))
     }
     add(ViewerKind.HEX to InternalTarget("luna:hex", "Hex viewer", "Show as bytes", Icons.Outlined.Memory))

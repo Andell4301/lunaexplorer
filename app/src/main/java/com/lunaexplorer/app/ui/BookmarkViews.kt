@@ -18,6 +18,7 @@ import com.lunaexplorer.app.model.*
 @Composable
 internal fun BookmarkRow(
     bookmark: Bookmark,
+    title: String,
     index: Int,
     count: Int,
     list: BookmarkList,
@@ -31,8 +32,11 @@ internal fun BookmarkRow(
     val unresolved = (bookmark.destination as? Destination.Place)?.takeIf { it.location == null }?.path
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
-            LocationRow(bookmark.title,
-                if (bookmark.destination is Destination.Procedure) Icons.Outlined.PlayArrow else Icons.Outlined.BookmarkBorder,
+            LocationRow(title, when (bookmark.destination) {
+                is Destination.Vault -> Icons.Outlined.Lock
+                is Destination.Procedure -> Icons.Outlined.PlayArrow
+                else -> Icons.Outlined.BookmarkBorder
+            },
                 Hue.ACCENT,
                 selected = selected,
                 onClick = { viewModel.openBookmark(bookmark); onOpen() },
@@ -45,8 +49,10 @@ internal fun BookmarkRow(
                 })
         }
         Box {
-            ToolIcon(Icons.Outlined.MoreVert, "Options for ${bookmark.title}", onClick = { menu = true })
+            ToolIcon(Icons.Outlined.MoreVert, "Options for $title", onClick = { menu = true })
             FastDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                if (bookmark.destination is Destination.Vault) DropdownMenuItem(text = { Text("Go to vault directory") },
+                    onClick = { menu = false; viewModel.openBookmark(bookmark, showVaultDirectory = true); onOpen() })
                 DropdownMenuItem(text = { Text("Rename") },
                     onClick = { menu = false; onRename() })
                 DropdownMenuItem(text = { Text("Move up") }, enabled = index > 0,
@@ -62,10 +68,11 @@ internal fun BookmarkRow(
     }
 }
 
-internal fun bookmarkProposal(state: BrowserState): Bookmark {
+internal fun Bookmarks.proposal(state: BrowserState): Bookmark {
     val picked = state.selectedEntries.singleOrNull()
     val folder = state.directoryPath
     val here = state.location
+    if (here != null && state.proposesVaultRoot) vaultProposal(here.ref)?.let { return it }
     // A path is preferred because it survives root ref changes; crumbs are for providers without paths.
     return when {
         picked != null -> Bookmark(picked.name, Destination.Place(
@@ -116,7 +123,9 @@ internal fun EditBookmarkDialog(
         destination = bookmark.destination,
         showList = false,
         onDismiss = onDismiss,
-    ) { name, destination, _ -> onSave(name, (destination as? Destination.Place)?.path.orEmpty()) }
+    ) { name, destination, _ ->
+        onSave(name, if (destination is Destination.Vault) destination.backingPath else (destination as? Destination.Place)?.path.orEmpty())
+    }
 }
 
 @Composable
@@ -134,11 +143,12 @@ private fun BookmarkFields(
 ) {
     val place = destination as? Destination.Place
     var name by rememberSaveable { mutableStateOf(initialName) }
-    var path by rememberSaveable { mutableStateOf(place?.path.orEmpty()) }
+    val vault = destination as? Destination.Vault
+    var path by rememberSaveable { mutableStateOf(vault?.backingPath ?: place?.path.orEmpty()) }
     var list by rememberSaveable { mutableStateOf(initialList) }
     var pickedFolder by rememberSaveable { mutableStateOf(false) }
     var choosing by remember { mutableStateOf(false) }
-    val usePath = pickedFolder || (place != null && (place.path != null || place.location == null))
+    val usePath = vault != null || pickedFolder || (place != null && (place.path != null || place.location == null))
     if (choosing && viewModel != null) {
         FolderChooser(viewModel, showHidden, onDismiss = { choosing = false }) { chosen ->
             path = chosen
@@ -147,15 +157,16 @@ private fun BookmarkFields(
         }
         return
     }
-    AlertDialog(onDismissRequest = onDismiss,
+    AlertDialog(properties = vaultDialogProperties(), onDismissRequest = onDismiss,
         title = { Text(heading) },
-        text = {
+        text = vaultDialogContent {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true,
                     label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
                 when {
                     usePath -> OutlinedTextField(value = path, onValueChange = { path = it }, singleLine = true,
-                        label = { Text("Path") }, placeholder = { Text("/storage/emulated/0/Music") },
+                        label = { Text(if (vault != null) "Vault folder" else "Path") },
+                        placeholder = if (vault == null) ({ Text("/storage/emulated/0/Music") }) else null,
                         modifier = Modifier.fillMaxWidth())
                     destination is Destination.Place && destination.path == null && destination.location != null ->
                         Text("Opens " + destination.location.crumbs.joinToString(" › ") { it.name },
@@ -183,8 +194,14 @@ private fun BookmarkFields(
         },
         confirmButton = {
             // Name and path are passed on untrimmed: trailing spaces can be part of a filename.
-            TextButton(onClick = { onConfirm(name, if (usePath) Destination.Place(path = path) else destination, list) },
-                enabled = !usePath || path.isNotBlank()) { Text(confirm) }
+            TextButton(onClick = {
+                val target = when {
+                    vault != null -> Destination.Vault(path)
+                    usePath -> Destination.Place(path = path)
+                    else -> destination
+                }
+                onConfirm(name, target, list)
+            }, enabled = if (vault != null) path.startsWith('/') else !usePath || path.isNotBlank()) { Text(confirm) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )

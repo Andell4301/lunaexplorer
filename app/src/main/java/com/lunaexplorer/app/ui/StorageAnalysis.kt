@@ -44,7 +44,7 @@ internal fun DuplicateReview(report: DuplicateReport, viewModel: BrowserViewMode
                     TextButton(enabled = chosen.isNotEmpty(),
                         onClick = { chosen = emptySet() }) { Text("Tick none") }
                     FilledTonalButton(enabled = chosen.isNotEmpty(), onClick = {
-                        viewModel.tools.deleteFiles(chosen.toList())
+                        viewModel.tools.deleteFiles(chosen.toList()) { viewModel.requestDelete(it) }
                         onDismiss()
                     }) { Text("Remove ${chosen.size}  ·  ${formatBytes(bytes)}") }
                 }

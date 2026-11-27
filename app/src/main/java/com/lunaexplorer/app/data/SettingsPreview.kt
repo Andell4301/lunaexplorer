@@ -47,7 +47,7 @@ object SettingsPreviewer {
             when (val attempt = unit.write(TransferValue(incoming), source)) {
                 is TransferWrite.Refused -> TransferRow(
                     unit, incoming, TransferVerdict.UNREADABLE,
-                    current = describe(current), offered = describe(incoming), refusal = attempt.why,
+                    current = describe(unit, current), offered = describe(unit, incoming), refusal = attempt.why,
                     items = unit.items?.invoke(incoming, source).orEmpty(),
                 )
                 is TransferWrite.Applied -> {
@@ -61,7 +61,7 @@ object SettingsPreviewer {
                     }
                     TransferRow(
                         unit, incoming, verdict,
-                        current = describe(current), offered = describe(incoming),
+                        current = describe(unit, current), offered = describe(unit, incoming),
                         items = unit.items?.invoke(incoming, source).orEmpty(),
                     )
                 }
@@ -99,8 +99,8 @@ data class TransferResult(
     val refused: List<Pair<String, String>>,
 )
 
-private fun describe(value: JsonElement?): String {
-    if (value == null) return ""
+private fun describe(unit: TransferUnit, value: JsonElement?): String {
+    if (value == null || unit.sensitive) return ""
     val text = value.toString()
     return when {
         text.startsWith("[") || text.startsWith("{") -> ""

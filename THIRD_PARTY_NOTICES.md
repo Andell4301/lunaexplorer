@@ -38,6 +38,14 @@ for readability; release shrinking may remove unused code.
 | Guava and failureaccess | 33.3.1-android; 1.0.2 | Apache-2.0 | [Guava](https://github.com/google/guava) |
 | Java annotations: JSR-305, Error Prone, J2ObjC, JetBrains and JSpecify | 3.0.2; 2.28.0; 3.0.0; 23.0.0; 1.0.0 | Apache-2.0 | [JSR-305](https://code.google.com/archive/p/jsr-305/), [Error Prone](https://github.com/google/error-prone), [J2ObjC](https://github.com/google/j2objc), [JetBrains](https://github.com/JetBrains/java-annotations), [JSpecify](https://github.com/jspecify/jspecify) |
 | Checker Framework qualifiers | 3.43.0 | MIT | [Checker Framework](https://github.com/typetools/checker-framework) |
+| gocryptfs native backend and desktop test fixtures | libgocryptfs 6c9b64d5; fixtures from gocryptfs v2.6.1 | MIT | [libgocryptfs](https://github.com/hardcore-sushi/libgocryptfs/tree/6c9b64d5e36919ffcad05c9287a19e4911257e4c), [gocryptfs](https://github.com/rfjakob/gocryptfs/tree/v2.6.1/tests/example_filesystems) |
+| Go runtime, golang.org/x/crypto and golang.org/x/sys | toolchain, v0.59.0, v0.50.0 | BSD-3-Clause | [Go](https://go.dev/), [Go cryptography](https://pkg.go.dev/golang.org/x/crypto), [Go syscalls](https://pkg.go.dev/golang.org/x/sys) |
+| EME and jacobsa-crypto | v1.1.2 and v1.1.0 | MIT and Apache-2.0 | [EME](https://github.com/rfjakob/eme), [jacobsa-crypto](https://github.com/aperturerobotics/jacobsa-crypto) |
+
+The native vault backend uses libgocryptfs's Go filesystem and cryptography
+packages. Luna supplies the volume lifetime, JNI bindings, exclusive
+publication, and storage-provider adapter. The Go toolchain builds the native
+libraries from source for each Android ABI.
 
 Commons Net supplies FTP and FTPS. SSHJ supplies SFTP and SSH authentication,
 with Bouncy Castle's PKIX and utility modules for private-key parsing.

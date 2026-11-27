@@ -125,7 +125,7 @@ internal fun DocumentProviderSettings(preferences: Preferences, viewModel: Brows
     }
     Spacer(Modifier.height(6.dp))
     if (!adding) {
-        OutlinedButton(onClick = { adding = true; renaming = null }) { Text("Add a folder") }
+        OutlinedButton(onClick = { adding = true; renaming = null }, modifier = Modifier.settingsSearchAnchor("Add a folder")) { Text("Add a folder") }
     } else {
         AddServedFolder(viewModel, preferences.showHidden, onCancel = { adding = false }) { folder, name ->
             adding = false
@@ -249,6 +249,8 @@ private fun LargeDeleteField(saved: Int, onSave: (Int) -> Unit) {
 
 @Composable
 internal fun OpenWithLunaSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
+    SwitchRow("Save with Luna", preferences.offerSaveFiles) { onChange(preferences.copy(offerSaveFiles = it)) }
+    SwitchRow("Sound picker", preferences.offerSoundPicker) { onChange(preferences.copy(offerSoundPicker = it)) }
     ViewerAdvertising.kinds.forEach { kind ->
         SwitchRow(kind.label, kind.key in preferences.openWithLuna) { on ->
             onChange(preferences.copy(openWithLuna = if (on) preferences.openWithLuna + kind.key else preferences.openWithLuna - kind.key))
@@ -332,7 +334,7 @@ internal fun AudioPlayerSettings(preferences: Preferences, onChange: (Preference
 
 @Composable
 internal fun PlayerSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
-    Text("Default exit behavior", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    Text("Default exit behavior", Modifier.settingsSearchAnchor("Default exit behavior"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
     VideoExitBehavior.entries.forEach { behavior ->
         ChoiceRow(behavior.label, preferences.videoExitBehavior == behavior) {
             onChange(preferences.copy(videoExitBehavior = behavior))

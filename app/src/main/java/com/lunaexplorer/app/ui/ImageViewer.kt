@@ -60,6 +60,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Gif
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -72,7 +73,10 @@ internal const val FITTED = 1.01f
 @Composable
 internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
     val siblings = remember(entry.ref) {
-        viewModel.siblingsOf(entry) { it.mimeType.startsWith("image/") }
+        viewModel.siblingsOf(entry) {
+            it.mimeType.startsWith("image/") && (it.ref.provider == entry.ref.provider ||
+                !it.ref.isVaultEntry && !entry.ref.isVaultEntry)
+        }
     }
     val start = remember(siblings, entry.ref) {
         siblings.indexOfFirst { it.ref == entry.ref }.coerceAtLeast(0)
@@ -183,6 +187,13 @@ private fun ImagePage(
             },
             onFailure = { failure = it.message ?: "This image could not be read" },
         )
+        if (entry.ref.isVaultEntry) {
+            viewModel.awaitViewerClose(entry.ref)
+            (animation as? Animatable)?.stop()
+            image = null
+            animation = null
+            onFrames(null)
+        }
     }
 
     val tapped by rememberUpdatedState(onTap)
@@ -213,6 +224,7 @@ internal fun ZoomableImage(
     onTap: () -> Unit = {},
 ) {
     val tapped by rememberUpdatedState(onTap)
+    val reportScale by rememberUpdatedState(onScaleChanged)
     var scale by remember(subject) { mutableFloatStateOf(1f) }
     var offset by remember(subject) { mutableStateOf(Offset.Zero) }
     var container by remember(subject) { mutableStateOf(IntSize.Zero) }
@@ -240,7 +252,7 @@ internal fun ZoomableImage(
     Image(picture, description, modifier.fillMaxSize()
         .onSizeChanged { container = it }
         // Read gestures before graphicsLayer so deltas use viewport pixels.
-        .pointerInput(subject) {
+        .pointerInput(subject, fitted) {
             // Pinches are claimed at once, one-finger drags only while zoomed; a fitted image
             // leaves drags to the pager.
             awaitEachGesture {
@@ -252,10 +264,10 @@ internal fun ZoomableImage(
                     val pressed = event.changes.count { it.pressed }
                     if (pressed == 0) break
                     val pinching = pressed >= 2
-                    if (!pinching && scale <= FITTED) break
+                    if (!pinching && scale <= FITTED && !claimed) continue
                     val zoom = event.calculateZoom()
                     val pan = event.calculatePan()
-                    val centroid = event.calculateCentroid(useCurrent = true)
+                    val centroid = event.calculateCentroid(useCurrent = false)
                     if (!claimed) {
                         if (pinching) {
                             claimed = true
@@ -276,9 +288,10 @@ internal fun ZoomableImage(
                     }
                     scale = next
                     if (scale <= FITTED) offset = Offset.Zero
-                    onScaleChanged(scale)
                     event.changes.forEach { if (it.positionChanged()) it.consume() }
                 }
+                // Changing the pager's input modifiers mid-pinch cancels the active pointer sequence.
+                if (claimed) reportScale(scale)
             }
         }
         .graphicsLayer {
@@ -287,7 +300,7 @@ internal fun ZoomableImage(
             translationX = offset.x
             translationY = offset.y
         }
-        .pointerInput(subject) {
+        .pointerInput(subject, fitted) {
             detectTapGestures(
                 onTap = { tapped() },
                 onDoubleTap = { position ->
@@ -296,7 +309,7 @@ internal fun ZoomableImage(
                         scale = 3f
                         offset = bounded(focus * (1f - 3f), 3f)
                     }
-                    onScaleChanged(scale)
+                    reportScale(scale)
                 },
             )
         }, contentScale = ContentScale.Fit)

@@ -33,9 +33,9 @@ internal fun NameDialog(
 ) {
     var name by rememberSaveable { mutableStateOf("") }
     val error = remember(name) { runCatching { validateName(name) }.exceptionOrNull()?.message }
-    AlertDialog(onDismissRequest = onDismiss,
+    AlertDialog(properties = vaultDialogProperties(), onDismissRequest = onDismiss,
         title = { Text(title) },
-        text = {
+        text = vaultDialogContent {
             Column {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(label) }, singleLine = true,
                     isError = name.isNotEmpty() && error != null, modifier = Modifier.fillMaxWidth(),
@@ -102,9 +102,9 @@ internal fun RenameDialog(
         include = on
     }
 
-    AlertDialog(onDismissRequest = onDismiss,
+    AlertDialog(properties = vaultDialogProperties(), onDismissRequest = onDismiss,
         title = { Text("Rename") },
-        text = {
+        text = vaultDialogContent {
             Column {
                 OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("Name") }, singleLine = true,
                     suffix = if (suffix.isEmpty()) null else ({ Text(".$suffix") }),
@@ -133,22 +133,93 @@ internal fun RenameDialog(
     )
 }
 
+@Composable
+internal fun OverwriteLimit() {
+    Text("Overwriting makes recovery harder. Thumbnails, backups, and other copies may remain.",
+        style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+internal fun VaultOperationDialog(prompt: BrowserOperations.VaultPrompt, state: BrowserState, operations: BrowserOperations) {
+    val request = prompt.request
+    var eligible by remember(prompt) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(prompt) {
+        eligible = prompt.importOptions && operations.canOverwriteFiles(request.sources)
+    }
+    val incoming = request.destination?.isVaultEntry == true
+    val transferWarning = request.crossesVault && !state.session.skipVaultTransferWarning
+    val deleteWarning = request.deletesVaultItems && !state.session.skipVaultDeleteWarning
+    var move by remember(prompt) { mutableStateOf(request.type == OperationType.MOVE) }
+    var overwrite by remember(prompt) { mutableStateOf(true) }
+    var skipTransfer by remember(prompt) { mutableStateOf(false) }
+    var skipDelete by remember(prompt) { mutableStateOf(false) }
+    val title = when {
+        transferWarning && incoming && request.sources.any { it.isVaultEntry } -> "Transfer between vaults?"
+        transferWarning && incoming -> "Transfer into vault?"
+        transferWarning -> "Transfer out of vault?"
+        deleteWarning -> "Delete vault items?"
+        prompt.chooseImportMode -> "Import into vault?"
+        else -> "Original files"
+    }
+    AlertDialog(properties = vaultDialogProperties(), onDismissRequest = operations::cancelVaultPrompt,
+        title = { Text(title) },
+        text = {
+            Column(Modifier.fastVerticalScroll(rememberScrollState())) {
+                if (transferWarning && !incoming) Text("The destination will receive decrypted files.")
+                if (deleteWarning) Text("Vault items bypass the recycle bin and are deleted permanently.")
+                if (prompt.chooseImportMode && prompt.importOptions) {
+                    ChoiceRow("Copy", !move) { move = false }
+                    ChoiceRow("Move", move) { move = true }
+                } else if (prompt.importOptions) {
+                    SwitchRow("Delete originals", move) { move = it }
+                }
+                if (move && eligible == true) {
+                    SwitchRow("Overwrite then delete", overwrite) { overwrite = it }
+                    OverwriteLimit()
+                }
+                if (transferWarning) SwitchRow("Skip transfer warnings this session", skipTransfer) { skipTransfer = it }
+                if (deleteWarning) SwitchRow("Skip vault deletion warnings this session", skipDelete) { skipDelete = it }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !move || !prompt.importOptions || eligible != null, onClick = {
+                operations.confirmVaultPrompt(prompt, move, overwrite && eligible == true, skipTransfer, skipDelete)
+            }) {
+                Text(when {
+                    prompt.chooseImportMode && prompt.importOptions -> "Import"
+                    prompt.chooseImportMode -> "Copy"
+                    prompt.importOptions && move -> "Move"
+                    prompt.importOptions -> "Copy"
+                    else -> "Continue"
+                })
+            }
+        },
+        dismissButton = { TextButton(onClick = operations::cancelVaultPrompt) { Text("Cancel") } },
+    )
+}
+
 private fun deleteReasons(check: DeleteCheck, largeDeleteGb: Int): List<String> = buildList {
     check.androidPaths.forEach { add("This is $it.") }
     if (check.large) add("${formatBytes(check.bytes)} — above the $largeDeleteGb GB warning you set.")
 }
 
 @Composable
-internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
+internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDismiss: () -> Unit,
+    onDeleted: () -> Unit = onDismiss) {
     val check = state.deleteCheck
     // Count the entries the check captured: the live selection can change while a slow measurement runs.
-    val count = (check?.entries ?: state.selectedEntries).size
+    val entries = check?.entries ?: state.selectedEntries
+    val count = entries.size
+    val vault = entries.any { it.ref.isVaultEntry }
+    val vaultOnly = vault && entries.all { it.ref.isVaultEntry }
+    val warnVault = vault && !state.session.skipVaultDeleteWarning
+    var overwrite by remember(check?.entries) { mutableStateOf(check?.overwriteRequested == true) }
     val plural = if (count == 1) "item" else "items"
     // Archive members can't be binned: the recycle bin is a move within the same storage.
     val inArchive = viewModel.insideArchive()
     // Nor can anything on storage that keeps old versions: there the choice is to hide or to remove them all.
     val versioned = check?.versioned == true
-    val bin = state.recycleBin && !inArchive && !versioned
+    val bin = state.recycleBin && !inArchive && !versioned && !vaultOnly && !overwrite
     val guarded = check?.guarded == true
     val measuring = check?.measuring == true
     // Nothing can be confirmed or skipped until the Android-path lookup has answered.
@@ -166,14 +237,14 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
         if (viewModel.guardsDeletion()) { confirming = toBin; confirmingHide = hide; return }
         val choice = if (hide) VersionedDelete.HIDE else VersionedDelete.PURGE
         // A versioned delete never goes to the bin, which must not become the session's answer for other storage.
-        if (stopAsking) viewModel.rememberForSession(confirmDelete = false,
+        if (stopAsking && !vault && !overwrite) viewModel.rememberForSession(confirmDelete = false,
             recycleBin = toBin.takeUnless { versioned }, versionedDelete = choice.takeIf { versioned })
         if (always && versioned) {
             viewModel.setPreferences(state.preferences.copy(versionedDelete = choice))
             viewModel.rememberForSession(versionedDelete = choice)
         }
-        viewModel.deleteChecked(toBin, keepVersions = hide)
-        onDismiss()
+        viewModel.deleteChecked(toBin, keepVersions = hide, overwrite = overwrite, skipVaultWarning = warnVault && stopAsking)
+        onDeleted()
     }
 
     val pending = confirming
@@ -181,6 +252,7 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
         GuardedDeleteDialog(
             reasons = deleteReasons(check, state.preferences.largeDeleteGb),
             action = when {
+                overwrite -> "Overwrite then delete"
                 pending -> "Move to bin"
                 versioned -> if (confirmingHide) "Hide" else "Delete every version"
                 bin -> "Delete permanently"
@@ -188,25 +260,33 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
             },
             onCancel = cancel,
         ) {
-            viewModel.deleteChecked(pending, keepVersions = confirmingHide)
-            onDismiss()
+            viewModel.deleteChecked(pending, keepVersions = confirmingHide, overwrite = overwrite, skipVaultWarning = warnVault && stopAsking)
+            onDeleted()
         }
         return
     }
     AlertDialog(
+        properties = vaultDialogProperties(),
         onDismissRequest = cancel,
         icon = { Icon(if (bin || versioned) Icons.Outlined.Delete else Icons.Outlined.DeleteForever, null) },
         title = { Text(if (bin) "Move $count $plural to the recycle bin?" else "Delete $count $plural?") },
         text = {
-            Column {
+            Column(Modifier.fastVerticalScroll(rememberScrollState())) {
                 Text(when {
+                    vaultOnly && warnVault -> "Vault items are deleted permanently. They bypass the recycle bin."
                     versioned -> "Hidden items keep every stored version, which still take up space there. " +
                         "Deleting every version cannot be undone."
+                    bin && vault -> "Other items move to the recycle bin."
                     bin -> "You can put them back from the recycle bin until you empty it."
                     inArchive -> "The archive is written out again without them. There is no recycle " +
                         "bin inside an archive, so this cannot be undone."
                     else -> "Folders and everything inside them go permanently. This cannot be undone."
                 })
+                if (warnVault && !vaultOnly) Text("Vault items bypass the recycle bin and are deleted permanently.")
+                if (viewModel.operations.canOverwriteEntries(entries)) {
+                    SwitchRow("Overwrite contents", overwrite) { overwrite = it }
+                    if (overwrite) OverwriteLimit()
+                }
                 if (check != null) {
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -224,7 +304,7 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
                         TextButton(onClick = { skipped = true }, contentPadding = PaddingValues(0.dp)) { Text("Skip check") }
                     }
                 }
-                if (!guarded) {
+                if (!guarded && (!vault || warnVault)) {
                     Spacer(Modifier.height(12.dp))
                     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp)
                         .combinedClickable(onClick = { stopAsking = !stopAsking }, role = Role.Checkbox),
@@ -252,21 +332,24 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
                     Text("Delete every version")
                 }
                 TextButton(onClick = { run(false, hide = true) }, enabled = ready) { Text("Hide") }
-            } else Row {
+            } else Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
                 if (bin) {
                     TextButton(onClick = { run(false) }, enabled = ready,
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                         Text("Delete permanently")
                     }
                 }
-                TextButton(onClick = { run(bin) }, enabled = ready,
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = if (bin) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)) {
-                    Text(if (bin) "Move to bin" else "Delete")
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                    TextButton(onClick = cancel) { Text("Cancel") }
+                    TextButton(onClick = { run(bin) }, enabled = ready,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = if (bin) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)) {
+                        Text(when { overwrite -> "Overwrite then delete"; bin -> "Move to bin"; else -> "Delete" })
+                    }
                 }
             }
         },
-        dismissButton = { TextButton(onClick = cancel) { Text("Cancel") } },
+        dismissButton = if (versioned) { { TextButton(onClick = cancel) { Text("Cancel") } } } else null,
     )
 }
 
@@ -278,6 +361,7 @@ private fun GuardedDeleteDialog(
     onConfirm: () -> Unit,
 ) {
     AlertDialog(
+        properties = vaultDialogProperties(),
         onDismissRequest = onCancel,
         icon = { Icon(Icons.Outlined.Warning, null, tint = MaterialTheme.colorScheme.error) },
         title = { Text("Are you sure?") },
@@ -300,9 +384,9 @@ private fun GuardedDeleteDialog(
 @Composable
 internal fun GoToPathDialog(initial: String, onDismiss: () -> Unit, onGo: (String) -> Unit) {
     var path by rememberSaveable { mutableStateOf(initial) }
-    AlertDialog(onDismissRequest = onDismiss,
+    AlertDialog(properties = vaultDialogProperties(), onDismissRequest = onDismiss,
         title = { Text("Go to path") },
-        text = {
+        text = vaultDialogContent {
             OutlinedTextField(value = path, onValueChange = { path = it }, singleLine = true,
                 label = { Text("Absolute path") }, placeholder = { Text("/storage/emulated/0") },
                 modifier = Modifier.fillMaxWidth())
@@ -446,8 +530,8 @@ internal fun SearchDialog(
     val valid = (min.isBlank() || minBytes != null) && (max.isBlank() || maxBytes != null) &&
         (minBytes == null || maxBytes == null || minBytes <= maxBytes) && (after.isBlank() || afterDate != null) &&
         patternError == null && textError == null
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Search") },
-        text = {
+    AlertDialog(properties = vaultDialogProperties(), onDismissRequest = onDismiss, title = { Text("Search") },
+        text = vaultDialogContent {
             Column(Modifier.fastVerticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Everything inside $scope", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -516,9 +600,10 @@ internal fun PinPathDialog(initial: String, onDismiss: () -> Unit, onPin: (Strin
     var path by rememberSaveable(initial) { mutableStateOf(initial) }
     var label by rememberSaveable { mutableStateOf("") }
     AlertDialog(
+        properties = vaultDialogProperties(),
         onDismissRequest = onDismiss,
         title = { Text("Pin a path") },
-        text = {
+        text = vaultDialogContent {
             Column {
                 OutlinedTextField(path, { path = it }, singleLine = true,
                     label = { Text("Absolute path") },

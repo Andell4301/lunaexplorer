@@ -4,8 +4,14 @@ import android.app.Application
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.lunaexplorer.core.Capability
+import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -23,7 +29,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.InputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class)
@@ -94,6 +103,79 @@ class IncomingStorageProviderTest {
         val ref = provider.referenceTo(uri)
         assertNull(provider.openChannel(ref))
         assertArrayEquals(bytes, provider.openRead(ref).use { it.readBytes() })
+    }
+
+    @Test fun `a queued save can outlive a one-shot grant and a name conflict`() = runTest {
+        var reads = 0
+        resolver.registerInputStreamSupplier(uri) {
+            if (++reads > 1) throw SecurityException("Grant expired")
+            ByteArrayInputStream(bytes)
+        }
+        FakeShareProvider.name = "attachment.tmp"
+        FakeShareProvider.size = -1
+        val entry = provider.metadata(provider.referenceTo(uri, "application/pdf"), checkReadable = false)
+        val pending = mutableSetOf<NodeRef>()
+        provider.withQueuedCopy(entry, { pending }) { pending += it }
+        val queued = pending.single()
+        val restarted = IncomingStorageProvider(context)
+
+        assertEquals(1, reads)
+        assertFalse(queued.key.contains(uri.toString()))
+        assertEquals("application/pdf", restarted.stat(queued).mimeType)
+        repeat(2) { assertArrayEquals(bytes, restarted.openRead(queued).use { it.readBytes() }) }
+        restarted.discardFinishedCopies { pending }
+        assertArrayEquals(bytes, restarted.openRead(queued).use { it.readBytes() })
+
+        val sibling = File(context.noBackupFilesDir, "incoming-saves/kept.pdf").apply { writeBytes(bytes) }
+        pending.clear()
+        restarted.discardFinishedCopies { pending }
+        assertEquals(StorageError.NOT_FOUND, failing { restarted.stat(queued) }.reason)
+        assertArrayEquals(bytes, sibling.readBytes())
+    }
+
+    @Test fun `failed input preparation removes its partial copy before enqueue`() = runTest {
+        FakeShareProvider.size = 1000
+        val entry = provider.metadata(provider.referenceTo(uri), checkReadable = false)
+        val result = try {
+            provider.withQueuedCopy(entry, { emptySet() }) { throw AssertionError("No usable source") }
+            null
+        } catch (failure: IllegalStateException) { failure }
+        assertNotNull(result)
+        assertTrue(File(context.noBackupFilesDir, "incoming-saves").list().orEmpty().isEmpty())
+    }
+
+    @Test fun `cancelling a save closes a blocked sender and removes its partial copy`() = runBlocking {
+        val reading = CompletableDeferred<Unit>()
+        val closed = CountDownLatch(1)
+        resolver.registerInputStreamSupplier(uri) {
+            object : InputStream() {
+                override fun read(): Int {
+                    reading.complete(Unit)
+                    check(closed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    return -1
+                }
+                override fun close() { closed.countDown() }
+            }
+        }
+        val entry = provider.metadata(provider.referenceTo(uri), checkReadable = false)
+        val job = launch {
+            provider.withQueuedCopy(entry, { emptySet() }) { throw AssertionError("Cancelled input reached the queue") }
+        }
+        withTimeout(5_000) { reading.await(); job.cancelAndJoin() }
+        assertEquals(0L, closed.count)
+        assertTrue(File(context.noBackupFilesDir, "incoming-saves").list().orEmpty().isEmpty())
+    }
+
+    @Test fun `externally supplied Luna private file and provider links are rejected before reading`() = runTest {
+        val file = File(context.filesDir, "private.pdf").apply { writeBytes(bytes) }
+        val link = File(temporary.root, "linked-file")
+        java.nio.file.Files.createSymbolicLink(link.toPath(), file.toPath())
+        for (value in listOf(Uri.fromFile(file), Uri.fromFile(link),
+            Uri.parse("content://0@${context.packageName}.files/device/private"),
+            Uri.parse("content://${context.packageName}.stream/protected"))) {
+            val failure = failing { provider.referenceTo(value) }
+            assertTrue(failure.reason == StorageError.PERMISSION || failure.reason == StorageError.UNSUPPORTED)
+        }
     }
 
     @Test fun `a refused grant is a permission error before any viewer opens`() = runTest {

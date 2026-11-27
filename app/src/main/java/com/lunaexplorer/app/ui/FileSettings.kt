@@ -56,7 +56,7 @@ internal fun FileSettings(
         }
     }
     Spacer(Modifier.height(10.dp))
-    Text("Sort by", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    Text("Sort by", Modifier.settingsSearchAnchor("Sort by"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
     Spacer(Modifier.height(6.dp))
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         SortOrder.entries.forEach { order ->
@@ -92,7 +92,6 @@ internal fun FileSettings(
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Spacer(Modifier.height(8.dp))
 }
-
 
 @Composable
 internal fun OpenDefaultsSetting(viewModel: BrowserViewModel) {
@@ -199,7 +198,7 @@ internal fun CategoryExtras(preferences: Preferences, onChange: (Preferences) ->
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     Spacer(Modifier.height(12.dp))
-    Text("Additional extensions", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    Text("Additional extensions", Modifier.settingsSearchAnchor("Additional extensions"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
     Spacer(Modifier.height(6.dp))
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(

@@ -17,6 +17,7 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.isVaultEntry
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FilterInputStream
@@ -241,6 +242,7 @@ class ApkInstaller(context: Context, private val registry: ProviderRegistry) {
     }
 
     suspend fun install(entry: Entry, chosen: Set<String>, onStatus: (String) -> Unit) = withContext(Dispatchers.IO) {
+        if (entry.ref.isVaultEntry) throw StorageException(StorageError.UNSUPPORTED, "Copy the package out of the vault before installing it")
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         val sessionId = installer.createSession(params)

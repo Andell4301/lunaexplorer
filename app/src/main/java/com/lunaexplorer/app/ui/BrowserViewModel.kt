@@ -15,12 +15,17 @@ import com.lunaexplorer.app.storage.LunaDocumentsProvider
 import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.ThumbnailLoader
 import com.lunaexplorer.app.storage.ViewerAdvertising
+import com.lunaexplorer.app.storage.gocryptfs.gocryptfsConfigDigest
+import com.lunaexplorer.app.storage.gocryptfs.gocryptfsSettingsId
 import com.lunaexplorer.app.storage.shizuku.HelperState
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -30,6 +35,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     val state = _state.asStateFlow()
     private val saves = Channel<BrowserState>(Channel.CONFLATED)
     private var browseJob: Job? = null
+    private var bookmarkJob: Job? = null
     private var generation = 0L
     private var accessJob: Job? = null
     private var accessGeneration = 0L
@@ -138,6 +144,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     private fun showFlat(session: FlatSession) {
+        clearCrossingVault((session.view as? View.Search)?.root)
         browseJob?.cancel(); generation++
         session.showing = true
         allEntries = session.raw
@@ -171,6 +178,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     private fun startFlat(view: View, presorted: Boolean = false, work: suspend CoroutineScope.(FlatSession) -> Unit) {
+        clearCrossingVault((view as? View.Search)?.root)
         browseJob?.cancel()
         val tabId = _state.value.activeTabId
         endFlat(tabId)
@@ -277,6 +285,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private fun forgetCurrentListing() { _state.value.location?.ref?.let { forgetListings(it) } }
 
     val thumbnails: ThumbnailLoader get() = graph.thumbnails
+    val unlockedFileVaults get() = graph.fileVaults.unlocked
+    val vaultScreenshotExceptions get() = graph.fileVaults.screenshotExceptions
+    fun allowVaultScreenshots(id: String, allow: Boolean) = graph.fileVaults.allowScreenshots(id, allow)
 
     val debugLog: DebugLog get() = graph.debugLog
 
@@ -317,6 +328,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 val parent = graph.local.referenceTo(folder.trim())
                     ?: throw StorageException(StorageError.NOT_FOUND, "Luna cannot reach that folder")
                 val provider = graph.providers.provider(parent)
+                graph.providers.protectVaultBacking(parent)
                 if (!step { provider.stat(parent) }.directory) throw StorageException(StorageError.UNSUPPORTED, "That is not a folder")
                 if (step { provider.child(parent, file) } != null) throw StorageException(StorageError.CONFLICT, "$file is already there")
                 val created = step { provider.create(parent, file, directory = false, mimeType = "text/plain") }
@@ -369,19 +381,20 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 loadRoots(_state.value.preferences)
             } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { return@launch }
             if (requested != accessGeneration) return@launch
+            val available = roots.filter { !it.ref.isVaultEntry || graph.providers.all.any { provider -> provider.id == it.ref.provider } }
             val previous = _state.value.roots.map { it.ref }
             val hadAccess = _state.value.fullAccess
             val fullAccess = graph.hasFullAccess()
             // Newly granted access can widen listings, so drop the cache and force the reload.
             val opened = fullAccess && !hadAccess
             if (opened) forgetListings()
-            _state.update { it.copy(roots = roots, fullAccess = fullAccess) }
+            _state.update { it.copy(roots = available, fullAccess = fullAccess) }
             when {
-                _state.value.tabs.isEmpty() -> roots.firstOrNull { !it.hidden }?.let { navigateRoot(it) }
+                _state.value.tabs.isEmpty() -> available.firstOrNull { !it.hidden }?.let { navigateRoot(it) }
                 _state.value.searchActive -> if (opened) reload()
                 else -> loadDirectory(preserveSelection = true, force = opened)
             }
-            if (previous != roots.map { it.ref } && !opened) {
+            if (previous != available.map { it.ref } && !opened) {
                 if (_state.value.searchActive) closeSearch(toOrigin = false)
                 val front = _state.value.activeTabId
                 flats.values.filter { it.parkedAt == null && it.tabId != front }.forEach { endFlat(it.tabId) }
@@ -403,6 +416,10 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         password: String? = null,
         location: Location? = (_state.value.view as? View.Folder)?.listingLocation,
     ) {
+        if (entry.ref.isVaultEntry) {
+            showMessage("Archive browsing is unavailable inside a vault")
+            return
+        }
         // A nested archive is read through its parent archive, so the parent's password comes first.
         if (password == null && entry.ref.provider == graph.insideArchives.id && graph.insideArchives.needsPassword(entry.ref)) {
             requireArchivePassword(entry) { browseArchive(entry, location = location) }
@@ -537,11 +554,148 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     private fun persist() { saves.trySend(_state.value) }
     private fun rootLocation(root: StorageRoot) = Location(listOf(Crumb(root.ref, root.title)))
+
+    fun isLocalFolder(ref: NodeRef) = ref.provider == graph.local.id
+
+    internal val fileVaultPasswords get() = graph.fileVaultPasswords
+
+    internal fun mountedVaultSettings(): Map<String, VaultThumbnailTarget> = graph.providers.all.mapNotNull { provider ->
+        val vault = provider as? LocalVaultBacking ?: return@mapNotNull null
+        val backing = vault.backingDirectory ?: return@mapNotNull null
+        val id = vault.vaultSettingsId ?: return@mapNotNull null
+        provider.id to VaultThumbnailTarget(id, backing.name.ifEmpty { backing.path })
+    }.toMap()
+
+    internal suspend fun thumbnailVaultAt(path: String): VaultThumbnailTarget = withContext(Dispatchers.IO) {
+        require(File(path).isAbsolute)
+        val ref = requireNotNull(graph.local.refFor(path))
+        val backing = fileVaultBacking(ref)
+        VaultThumbnailTarget(gocryptfsSettingsId(gocryptfsConfigDigest(backing)), backing.name.ifEmpty { backing.path })
+    }
+    internal suspend fun fileVaultConfig(id: String) = graph.fileVaults.configContents(id)
+
+    internal suspend fun enterOpenFileVault(folder: NodeRef): Boolean {
+        val opened = graph.fileVaults.openedRoot(fileVaultBacking(folder)) ?: return false
+        navigateRoot(opened)
+        return true
+    }
+
+    internal suspend fun fileVaultBacking(folder: NodeRef): File = withContext(Dispatchers.IO) {
+        require(isLocalFolder(folder)) { "Choose a local folder" }
+        File(requireNotNull(resolver.pathOf(folder)) { "Choose a directly accessible folder" })
+    }
+
+    internal suspend fun fileVaultAction(folder: NodeRef): FileVaultAction? = withContext(Dispatchers.IO) {
+        if (!isLocalFolder(folder)) return@withContext null
+        val directory = resolver.pathOf(folder)?.let { File(it).toPath() } ?: return@withContext null
+        try {
+            if (Files.isRegularFile(directory.resolve("gocryptfs.conf"), NOFOLLOW_LINKS)) FileVaultAction.UNLOCK
+            else Files.newDirectoryStream(directory).use {
+                if (!it.iterator().hasNext() && Files.isWritable(directory)) FileVaultAction.CREATE else null
+            }
+        } catch (_: IOException) { null }
+        catch (_: java.nio.file.DirectoryIteratorException) { null }
+        catch (_: SecurityException) { null }
+    }
+
+    suspend fun openFileVault(folder: NodeRef, password: ByteArray, create: Boolean,
+        acceptConfig: ((ByteArray) -> Boolean)? = null,
+        verified: suspend (File, String) -> Unit = { _, _ -> }) {
+        var opening: StorageRoot? = null
+        try {
+            val backing = fileVaultBacking(folder)
+            val opened = graph.fileVaults.open(backing, password, create, acceptConfig)
+            val root = opened.root
+            if (opened.newlyOpened) {
+                opening = root
+                verified(backing, root.ref.provider)
+            }
+            currentCoroutineContext().ensureActive()
+            check(root.ref.provider in unlockedFileVaults.value) { "Vault locked" }
+            accessJob?.cancel()
+            accessGeneration++
+            _state.update { state -> state.copy(roots = state.roots.filterNot { it.ref == root.ref } + root) }
+            navigateRoot(root)
+            opening = null
+        } finally {
+            password.fill(0)
+            opening?.let { graph.fileVaults.lock(it.ref.provider) }
+        }
+    }
+
+    fun lockFileVaults(id: String) = graph.fileVaults.lock(id)
+
+    private fun discardFileVault(id: String) {
+        val state = _state.value
+        fun closed(ref: NodeRef) = ref.provider == id
+        fun privateLocation(location: Location) = location.crumbs.any { closed(it.ref) }
+        fun retained(bookmark: Bookmark) =
+            (bookmark.destination as? Destination.Place)?.location?.let(::privateLocation) != true
+        operations.closeVault(id)
+        accessJob?.cancel()
+        accessGeneration++
+        val leaving = state.location?.ref?.let(::closed) == true || state.listingRef?.let(::closed) == true ||
+            (state.view as? View.Search)?.root?.let(::closed) == true || state.entries.any { closed(it.ref) }
+        if (leaving) {
+            browseJob?.cancel()
+            generation++
+            allEntries = emptyList()
+            cancelArchiveOpening()
+        }
+        if (leaving || state.deleteCheck?.entries?.any { closed(it.ref) } == true) cancelDeleteCheck()
+        val closeOverlay = when (val overlay = state.overlay) {
+            is Overlay.Viewer -> closed(overlay.entry.ref)
+            is Overlay.Properties -> overlay.entries.any { closed(it.ref) }
+            is Overlay.Opening -> closed(overlay.entry.ref)
+            is Overlay.Manifest -> closed(overlay.entry.ref)
+            is Overlay.Package -> closed(overlay.entry.ref)
+            is Overlay.Install -> closed(overlay.entry.ref)
+            is Overlay.ArchivePassword -> closed(overlay.entry.ref)
+            is Overlay.AddBookmark -> leaving || !retained(overlay.proposal)
+            is Overlay.EditBookmark -> leaving || !retained(overlay.bookmark)
+            is Overlay.Drop -> closed(overlay.destination) || overlay.entries.any { closed(it.ref) }
+            else -> leaving || state.clipboard?.entries?.any { closed(it.ref) } == true
+        }
+        if (closeOverlay) releaseEditor()
+        if (pendingReveal?.let(::closed) == true) pendingReveal = null
+        if (dragOrigin?.let(::closed) == true) dragOrigin = null
+        if (playbackResume?.ref?.let(::closed) == true) playbackResume = null
+        synchronized(listings) { listings.keys.removeAll(::closed) }
+        val roots = state.roots.filterNot { closed(it.ref) }
+        val tabs = state.tabs.mapNotNull { it.withoutLocations(::privateLocation) }
+            .ifEmpty { roots.firstOrNull { !it.hidden }?.let { listOf(BrowserTab(history = listOf(rootLocation(it)))) }.orEmpty() }
+        val active = tabs.firstOrNull { it.id == state.activeTabId } ?: tabs.firstOrNull()
+        for (session in flats.values.toList()) {
+            val history = state.tabs.firstOrNull { it.id == session.tabId }?.history.orEmpty()
+            val parked = session.parkedAt
+            if (tabs.none { it.id == session.tabId } || (session.view as? View.Search)?.root?.let(::closed) == true ||
+                parked?.let { history.getOrNull(it)?.let(::privateLocation) } == true) {
+                endFlat(session.tabId)
+            } else if (parked != null) {
+                session.parkedAt = history.take(parked).count { !privateLocation(it) }
+            }
+        }
+        _state.update {
+            val current = if (leaving) it.copy(view = null, entries = emptyList(), selected = emptySet(),
+                sections = emptyList(), filter = "", extensions = emptySet(), searching = false, loading = false,
+                refreshing = false, error = null, errorReason = null, message = null) else it
+            current.copy(roots = roots, tabs = tabs, activeTabId = active?.id.orEmpty(),
+                recent = it.recent.filterNot(::privateLocation), bookmarks = it.bookmarks.filter(::retained),
+                homeBookmarks = it.homeBookmarks.filter(::retained), overlay = it.overlay.takeUnless { closeOverlay },
+                clipboard = it.clipboard?.takeUnless { clip -> clip.entries.any { closed(it.ref) } },
+                vaultShare = it.vaultShare?.takeUnless { entry -> closed(entry.ref) },
+                screen = active?.screen ?: Screen.HOME, backStack = active?.backStack.orEmpty())
+        }
+        if (leaving) showFrontTab()
+        persist()
+    }
     fun showMessage(message: String) { _state.update { it.copy(message = message) } }
     fun dismissMessage() { _state.update { it.copy(message = null) } }
     fun navigateRoot(root: StorageRoot) = navigate(rootLocation(root))
 
     fun navigate(location: Location) {
+        if (location.ref.isVaultEntry && graph.providers.all.none { it.id == location.ref.provider }) return
+        clearCrossingVault(location.ref)
         cancelArchiveOpening()
         val state = _state.value
         val current = state.tab ?: BrowserTab(history = listOf(location))
@@ -627,13 +781,18 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         return true
     }
 
-    fun openBookmark(bookmark: Bookmark) {
+    fun openBookmark(bookmark: Bookmark, showVaultDirectory: Boolean = false) {
+        bookmarkJob?.cancel()
         val place = when (val destination = bookmark.destination) {
+            is Destination.Vault -> {
+                bookmarkJob = viewModelScope.launch { openBookmarkedVault(destination, showVaultDirectory) }
+                return
+            }
             is Destination.Tool -> { showScreen(destination.screen); return }
             is Destination.Procedure -> { procedures.run(destination.procedureId); return }
             is Destination.Place -> destination
         }
-        viewModelScope.launch {
+        bookmarkJob = viewModelScope.launch {
             if (place.file) {
                 val path = place.path
                 if (path != null && revealPath(path)) return@launch
@@ -653,6 +812,38 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 return@launch
             }
             navigate(located)
+        }
+    }
+
+    private suspend fun openBookmarkedVault(destination: Destination.Vault, showDirectory: Boolean) {
+        val from = _state.value
+        fun stillHere() = _state.value.let {
+            it.activeTabId == from.activeTabId && it.location == from.location && it.screen == from.screen && it.overlay == from.overlay
+        }
+        try {
+            val directory = File(destination.backingPath)
+            require(directory.isAbsolute)
+            if (showDirectory) {
+                val ref = requireNotNull(graph.local.refFor(destination.backingPath))
+                val entry = withContext(Dispatchers.IO) { graph.providers.provider(ref).stat(ref) }
+                require(entry.directory)
+                val location = resolver.locate(destination.backingPath)?.location?.takeIf { it.ref == ref }
+                    ?: Location(listOf(Crumb(ref, entry.name)))
+                if (stillHere()) navigate(location)
+                return
+            }
+            val opened = graph.fileVaults.openedRoot(directory)
+            if (!stillHere()) return
+            if (opened != null) { navigateRoot(opened); return }
+            val entry = withContext(Dispatchers.IO) {
+                val ref = requireNotNull(graph.local.refFor(destination.backingPath))
+                require(fileVaultAction(ref) == FileVaultAction.UNLOCK)
+                graph.providers.provider(ref).stat(ref)
+            }
+            if (stillHere()) showOverlay(Overlay.OpenBookmarkedVault(entry))
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (stillHere()) showMessage("Bookmarked vault is unavailable")
         }
     }
 
@@ -796,6 +987,18 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         return true
     }
 
+    private fun clearCrossingVault(next: NodeRef?) {
+        val previous = when (val view = _state.value.view) {
+            is View.Search -> view.root
+            is View.Folder -> view.listingRef ?: view.ref
+            else -> null
+        }
+        if (previous?.provider == next?.provider || (previous?.isVaultEntry != true && next?.isVaultEntry != true)) return
+        allEntries = emptyList()
+        _state.update { it.copy(view = null, entries = emptyList(), sections = emptyList(), selected = emptySet(),
+            filter = "", extensions = emptySet(), error = null, message = null) }
+    }
+
     private fun loadDirectory(preserveSelection: Boolean = false, force: Boolean = false, fresh: Boolean = false) {
         // A query whose results are parked for Back keeps running; any other is unreachable now.
         flat?.let { session -> if (session.parkedAt == null) endFlat(session.tabId) else session.showing = false }
@@ -804,6 +1007,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         val location = _state.value.location ?: return
         val ref = location.ref
         allEntries = emptyList()
+        clearCrossingVault(ref)
 
         // Show cached rows immediately and re-read unless the cache is still fresh.
         val cached = if (force) null else cachedListing(ref)
@@ -827,7 +1031,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 }
             }
             if (System.nanoTime() - cached.readAt < LISTING_FRESH_NANOS) {
-                DebugLog.d(BROWSE) { "Showed ${ref.provider}:${ref.key} from a listing read moments ago" }
+                if (!ref.isVaultEntry) DebugLog.d(BROWSE) { "Showed ${ref.provider}:${ref.key} from a listing read moments ago" }
                 return
             }
         }
@@ -844,17 +1048,17 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         browseJob = viewModelScope.launch {
             val started = System.nanoTime()
             val where = "${ref.provider}:${ref.key}"
-            DebugLog.d(BROWSE) { "Opening $where" + if (cached != null) " (the remembered listing is shown meanwhile)" else "" }
+            if (!ref.isVaultEntry) DebugLog.d(BROWSE) { "Opening $where" + if (cached != null) " (the remembered listing is shown meanwhile)" else "" }
             try {
                 val provider = graph.providers.provider(ref)
                 if (fresh) (provider as? CachedListings)?.forget(ref)
                 val folder = withContext(Dispatchers.IO) { provider.stat(ref) }
                 if (!folder.directory) throw StorageException(StorageError.NOT_FOUND, "This location is no longer a folder")
-                DebugLog.d(BROWSE) { "Found $where in ${DebugLog.millisSince(started)} ms; listing it" }
+                if (!ref.isVaultEntry) DebugLog.d(BROWSE) { "Found $where in ${DebugLog.millisSince(started)} ms; listing it" }
                 val path = withContext(Dispatchers.IO) { (provider as? PathAddressable)?.shownPathOf(ref) }
                 val closed = withContext(Dispatchers.IO) { graph.closedToApps(ref) }
                 // Folder overrides are keyed by path, or by ref where the provider declares STABLE_KEYS.
-                val key = path ?: ref.takeIf { Feature.STABLE_KEYS in provider.features }?.let { "${it.provider}:${it.key}" }
+                val key = if (ref.isVaultEntry) null else path ?: ref.takeIf { Feature.STABLE_KEYS in provider.features }?.let { "${it.provider}:${it.key}" }
                 if (token == generation) _state.update { it.copy(view = folderView(it, ref).copy(directory = folder, path = path, folderKey = key, closedToApps = closed)) }
                 var published = false
                 val accumulated = ArrayList<Entry>(1024)
@@ -875,14 +1079,14 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 }
                 val unchanged = cached != null && sameListing(cached.entries, accumulated)
                 if (!unchanged || !published) publishEntries(accumulated, location, token)
-                cacheListing(ref, folder, path, key, accumulated.toList(), closed)
-                DebugLog.i(BROWSE) { "Listed $where: ${accumulated.size} items in ${DebugLog.millisSince(started)} ms" }
+                if (token == generation) cacheListing(ref, folder, path, key, accumulated.toList(), closed)
+                if (!ref.isVaultEntry) DebugLog.i(BROWSE) { "Listed $where: ${accumulated.size} items in ${DebugLog.millisSince(started)} ms" }
                 if (token == generation) _state.update { it.copy(loading = false, refreshing = false) }
             } catch (cancelled: CancellationException) {
-                DebugLog.d(BROWSE) { "Stopped opening $where after ${DebugLog.millisSince(started)} ms" }
+                if (!ref.isVaultEntry) DebugLog.d(BROWSE) { "Stopped opening $where after ${DebugLog.millisSince(started)} ms" }
                 throw cancelled
             } catch (error: Exception) {
-                DebugLog.w(BROWSE, error) {
+                if (!ref.isVaultEntry) DebugLog.w(BROWSE, error) {
                     "Could not open $where after ${DebugLog.millisSince(started)} ms: " +
                         "${(error as? StorageException)?.reason ?: error.javaClass.simpleName} · ${error.message}"
                 }
@@ -1060,25 +1264,41 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         }
     }
 
-    private fun advertiseViewers(kinds: Set<String>) {
+    private fun advertiseViewers(preferences: Preferences) {
         componentWrites.trySend {
-            try { ViewerAdvertising.apply(getApplication(), kinds) }
+            try { ViewerAdvertising.apply(getApplication(), preferences.openWithLuna, preferences.offerSaveFiles, preferences.offerSoundPicker) }
             catch (error: Exception) { DebugLog.w(BROWSE, error) { "Could not update Open with Luna: ${error.message}" } }
         }
     }
 
-    /** A file: uri inside Luna's roots opens as that file; anything else is read through the incoming provider. */
-    fun openExternal(uri: Uri, declaredType: String?) {
-        viewModelScope.launch {
+    private var externalOpen: Job? = null
+    private var externalEntry: Entry? = null
+    private var externalSource: NodeRef? = null
+
+    fun openExternal(uri: Uri, declaredType: String?, save: Boolean = false) {
+        externalOpen?.cancel()
+        externalEntry = null
+        externalSource = null
+        dismissIncomingSave()
+        externalOpen = viewModelScope.launch {
             try {
-                val entry = withContext(Dispatchers.IO) {
-                    val ref = uri.path?.takeIf { uri.scheme == "file" }?.let { graph.local.referenceTo(it) }
-                        ?: graph.incoming.referenceTo(uri, declaredType)
-                    graph.providers.provider(ref).stat(ref)
+                val (entry, incoming) = withContext(Dispatchers.IO) {
+                    val ref = graph.incoming.referenceTo(uri, declaredType)
+                    val local = uri.path?.takeIf { !save && uri.scheme == "file" && File(it).canRead() }
+                        ?.let(graph.local::referenceTo)?.takeUnless(graph::closedToApps)
+                    val metadata = if (local != null) graph.providers.provider(local).stat(local)
+                        else graph.incoming.metadata(ref, checkReadable = !save)
+                    metadata to ref
                 }
                 val declared = declaredType?.takeIf { it.contains('/') && !it.endsWith("/*") }
                 val typed = if (declared != null && entry.mimeType == "application/octet-stream") entry.copy(mimeType = declared) else entry
+                externalEntry = typed.takeUnless { it.directory }
+                externalSource = incoming
                 when {
+                    save -> {
+                        require(!typed.directory) { "Choose a file to save" }
+                        requestIncomingSave(typed)
+                    }
                     packages.isPackage(typed) -> showOverlay(Overlay.Package(typed))
                     opensAsArchive(typed, graph.archives) -> browseArchive(typed)
                     else -> when (val kind = viewerFor(typed)) {
@@ -1094,6 +1314,38 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         }
     }
 
+    internal fun canSaveIncoming(entry: Entry): Boolean = entry == externalEntry
+
+    internal fun requestIncomingSave(entry: Entry) {
+        if (canSaveIncoming(entry)) _state.update { it.copy(saveIncoming = entry) }
+    }
+
+    internal fun dismissIncomingSave() { _state.update { it.copy(saveIncoming = null) } }
+
+    internal suspend fun saveIncoming(entry: Entry, folder: NodeRef, name: String, vaultConfirmed: Boolean) {
+        require(entry == _state.value.saveIncoming && canSaveIncoming(entry)) { "Open the shared file again" }
+        val sourceEntry = entry.copy(ref = requireNotNull(externalSource))
+        validateName(name)
+        require(!folder.isVaultEntry || vaultConfirmed) { "Confirm the transfer into the vault" }
+        requireNotNull(files.folderForSaving(folder)) { "This folder is read-only" }
+        val staging = withContext(Dispatchers.IO) {
+            (graph.providers.provider(folder) as? PathAddressable)?.pathOf(folder)?.let(graph.incoming::ownsDirectory) == true
+        }
+        require(!staging) { "Choose a folder outside Luna’s temporary files" }
+        graph.incoming.withQueuedCopy(sourceEntry, graph.database::pendingSources) { source ->
+            val request = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = folder,
+                name = name, vaultConfirmed = vaultConfirmed)
+            try {
+                graph.queue.enqueue(request, "Save $name")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (graph.database.request(request.id) == null) throw error
+            }
+        }
+    }
+
     fun setPreferences(preferences: Preferences) {
         val previous = _state.value.preferences
         _state.update { it.copy(preferences = preferences) }; persist()
@@ -1101,7 +1353,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         if (!previous.shizuku && preferences.shizuku && Build.VERSION.SDK_INT >= 30) graph.shizuku.setEnabled(true, ask = true)
         // Update the index before it builds the next query.
         applyToGraph(preferences)
-        if (previous.openWithLuna != preferences.openWithLuna) advertiseViewers(preferences.openWithLuna)
+        if (previous.openWithLuna != preferences.openWithLuna || previous.offerSaveFiles != preferences.offerSaveFiles ||
+            previous.offerSoundPicker != preferences.offerSoundPicker) advertiseViewers(preferences)
         if (previous.showDeviceRoot != preferences.showDeviceRoot ||
             previous.showAppData != preferences.showAppData) { refreshAccess(); return }
         // Only a category in view: startFlat brings the browser to the front, which a category parked
@@ -1144,9 +1397,10 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
      * the large-deletion warning. Otherwise deletes once folders are measured, showing the dialog only if
      * measuring takes a while.
      */
-    fun requestDelete() {
+    fun requestDelete() = requestDelete(_state.value.selectedEntries, alwaysAsk = false)
+
+    fun requestDelete(entries: List<Entry>, alwaysAsk: Boolean = true, overwrite: Boolean = false, viewer: Boolean = false) {
         val state = _state.value
-        val entries = state.selectedEntries
         if (entries.isEmpty()) return
         deleteJob?.cancel()
         val folders = entries.filter { it.directory }
@@ -1154,9 +1408,10 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             // Null turns the size warning off; the Android-folder guard still applies.
             threshold = state.preferences.takeIf { it.warnLargeDelete }
                 ?.let { DeleteGuard.thresholdBytes(it.largeDeleteGb) },
-            versioned = operations.keepsVersions(entries))
+            versioned = operations.keepsVersions(entries), overwriteRequested = overwrite, viewer = viewer)
         _state.update { it.copy(deleteCheck = check) }
-        if (state.confirmDelete || check.large || (check.versioned && state.versionedDelete == VersionedDelete.ASK)) askDelete()
+        if (alwaysAsk || state.confirmDelete || check.large || (check.versioned && state.versionedDelete == VersionedDelete.ASK) ||
+            (entries.any { it.ref.isVaultEntry } && !state.session.skipVaultDeleteWarning)) askDelete()
         deleteJob = viewModelScope.launch {
             // The guard canonicalises paths, which touches the filesystem.
             val androidPaths = try {
@@ -1166,7 +1421,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                DebugLog.w(BROWSE, error) { "Could not check the selection for Android folders: ${error.message}" }
+                if (entries.none { it.ref.isVaultEntry }) DebugLog.w(BROWSE, error) {
+                    "Could not check the selection for Android folders: ${error.message}"
+                }
                 emptyList()
             }
             // Set guardKnown even when the lookup failed: the dialog refuses to confirm until it is set.
@@ -1182,7 +1439,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                DebugLog.w(BROWSE, error) { "Could not measure the selection before deleting: ${error.message}" }
+                if (entries.none { it.ref.isVaultEntry }) DebugLog.w(BROWSE, error) {
+                    "Could not measure the selection before deleting: ${error.message}"
+                }
             } finally {
                 reveal.cancel()
             }
@@ -1194,21 +1453,25 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         _state.update { state -> state.deleteCheck?.let { state.copy(deleteCheck = change(it)) } ?: state }
     }
 
-    private fun askDelete() { if (_state.value.overlay != Overlay.Delete) showOverlay(Overlay.Delete) }
+    private fun askDelete() {
+        val state = _state.value
+        if (state.deleteCheck?.viewer == false && state.overlay != Overlay.Delete) showOverlay(Overlay.Delete)
+    }
 
     private fun finishDeleteCheck() {
         updateDeleteCheck { it.copy(measuring = false) }
         val check = _state.value.deleteCheck ?: return
-        if (_state.value.overlay == Overlay.Delete) return
+        if (check.viewer || _state.value.overlay == Overlay.Delete) return
         if (check.guarded) askDelete()
         else deleteChecked(_state.value.recycleBin, keepVersions = _state.value.versionedDelete == VersionedDelete.HIDE)
     }
 
     /** [keepVersions] only matters where old versions are kept, and there [toBin] does not. */
-    fun deleteChecked(toBin: Boolean, keepVersions: Boolean = false) {
+    fun deleteChecked(toBin: Boolean, keepVersions: Boolean = false, overwrite: Boolean = false, skipVaultWarning: Boolean = false) {
         val entries = _state.value.deleteCheck?.entries ?: _state.value.selectedEntries
         cancelDeleteCheck()
-        operations.deleteEntries(entries, toBin, keepVersions)
+        if (skipVaultWarning) _state.update { it.copy(session = it.session.copy(skipVaultDeleteWarning = true)) }
+        operations.deleteEntries(entries, toBin, keepVersions, overwrite, vaultConfirmed = true)
     }
 
     /** Read at the tap, not at composition: a guard can arrive between the last frame and the press. */
@@ -1221,7 +1484,23 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     fun shareFromViewer(entry: Entry) {
+        if (entry.ref.isVaultEntry) { requestVaultShare(entry); return }
         _state.update { it.copy(selected = setOf(entry.ref)) }
+        _shareRequests.tryEmit(entry)
+    }
+
+    internal fun requestVaultShare(entry: Entry) {
+        if (!entry.ref.isVaultEntry || entry.ref.provider !in unlockedFileVaults.value ||
+            entry.directory || Capability.READ !in entry.capabilities) return
+        if (_state.value.session.skipVaultShareWarning) _shareRequests.tryEmit(entry)
+        else _state.update { it.copy(vaultShare = entry) }
+    }
+
+    internal fun dismissVaultShare() { _state.update { it.copy(vaultShare = null) } }
+
+    internal fun confirmVaultShare(entry: Entry, skip: Boolean) {
+        if (_state.value.vaultShare != entry || entry.ref.provider !in unlockedFileVaults.value) return
+        _state.update { it.copy(vaultShare = null, session = it.session.copy(skipVaultShareWarning = skip)) }
         _shareRequests.tryEmit(entry)
     }
 
@@ -1246,6 +1525,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         recycleBin: Boolean? = null,
         dropAction: DropAction? = null,
         versionedDelete: VersionedDelete? = null,
+        skipVaultTransferWarning: Boolean? = null,
     ) {
         _state.update {
             it.copy(session = it.session.copy(
@@ -1253,6 +1533,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 recycleBin = recycleBin ?: it.session.recycleBin,
                 dropAction = dropAction ?: it.session.dropAction,
                 versionedDelete = versionedDelete ?: it.session.versionedDelete,
+                skipVaultTransferWarning = skipVaultTransferWarning ?: it.session.skipVaultTransferWarning,
             ))
         }
     }
@@ -1431,8 +1712,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                     withContext(run) {
                         val staged = mutableListOf<Pair<NodeRef, String>>()
                         for (action in plan) {
-                            val provider = graph.providers.provider(action.entry.ref)
                             try {
+                                graph.providers.protectVaultBacking(action.entry.ref, includesChildren = action.entry.directory)
+                                val provider = graph.providers.provider(action.entry.ref)
                                 if (action.viaTemporary) {
                                     val temporary = ".luna-rename-${UUID.randomUUID()}"
                                     val moved = provider.rename(action.entry.ref, temporary)
@@ -1442,15 +1724,18 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                                     renamed++
                                 }
                             } catch (error: Exception) {
-                                failures += "${action.entry.name}: ${error.message ?: "failed"}"
+                                ensureActive()
+                                failures += if (action.entry.ref.isVaultEntry) "Vault rename failed" else "${action.entry.name}: ${error.message ?: "failed"}"
                             }
                         }
                         for ((ref, target) in staged) {
                             try {
+                                graph.providers.protectVaultBacking(ref, includesChildren = true)
                                 graph.providers.provider(ref).rename(ref, target)
                                 renamed++
                             } catch (error: Exception) {
-                                failures += "$target: ${error.message ?: "failed"}"
+                                ensureActive()
+                                failures += if (ref.isVaultEntry) "Vault rename failed" else "$target: ${error.message ?: "failed"}"
                             }
                         }
                     }
@@ -1458,6 +1743,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                         try {
                             writer.flush(run)
                         } catch (error: Exception) {
+                            ensureActive()
                             // The flush is one rewrite, so its failure means no rename landed.
                             failures += error.message ?: "Could not save the new names"
                             renamed = 0
@@ -1590,7 +1876,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         showMessage("Settings are back to their defaults")
     }
 
-    fun canPinShortcut() = graph.shortcuts.canPin()
+    fun canPinShortcut() = _state.value.location?.ref?.isVaultEntry != true && graph.shortcuts.canPin()
 
     fun pinCurrentFolder() {
         val path = _state.value.directoryPath
@@ -1608,6 +1894,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private fun publishShortcuts(recentLocations: List<Location>) {
         val recent = recentLocations.mapNotNull { location ->
             val ref = location.crumbs.lastOrNull()?.ref ?: return@mapNotNull null
+            if (ref.isVaultEntry) return@mapNotNull null
             val path = resolver.shownPathOf(ref) ?: return@mapNotNull null
             path to location.title
         }
@@ -1693,6 +1980,21 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     // Startup can resume immediately, so all fields must be initialized before launching it.
     init {
         viewModelScope.launch {
+            state.map { it.screenshotVault }.distinctUntilChanged().collect { active ->
+                for (id in vaultScreenshotExceptions.value) if (id != active) allowVaultScreenshots(id, false)
+            }
+        }
+        viewModelScope.launch {
+            var known = unlockedFileVaults.value
+            unlockedFileVaults.collect { unlocked ->
+                val stale = _state.value.roots.mapNotNull { root ->
+                    root.ref.provider.takeIf { root.ref.isVaultEntry && it !in unlocked }
+                }
+                ((known - unlocked) + stale).forEach(::discardFileVault)
+                known = unlocked
+            }
+        }
+        viewModelScope.launch {
             var published: List<Location>? = null
             var served: List<ServedFolder>? = null
             for (snapshot in saves) {
@@ -1740,7 +2042,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                     else initial.preferences.startScreen, emptyList())
             // Apply restored preferences before the index builds a query.
             applyToGraph(initial.preferences)
-            advertiseViewers(initial.preferences.openWithLuna)
+            advertiseViewers(initial.preferences)
             smb.apply()
             b2.apply()
             servers.apply()

@@ -171,7 +171,7 @@ private val networkThumbnailPresets = listOf(
 @Composable
 internal fun NetworkThumbnailSetting(current: NetworkThumbnails, onChange: (NetworkThumbnails) -> Unit) {
     var editing by rememberSaveable { mutableStateOf(false) }
-    Text("Network thumbnails", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    Text("Network thumbnails", Modifier.settingsSearchAnchor("Network thumbnails"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
     Text("Data read per thumbnail. Large files can still have previews.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Spacer(Modifier.height(6.dp))

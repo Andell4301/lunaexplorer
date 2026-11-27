@@ -11,7 +11,6 @@ import com.backblaze.b2.client.B2StorageClientWebifier
 import com.backblaze.b2.client.B2StorageClientWebifierImpl
 import com.backblaze.b2.client.B2UploadingPartStorer
 import com.backblaze.b2.client.contentSources.B2ContentSource
-import com.backblaze.b2.client.contentSources.B2FileContentSource
 import com.backblaze.b2.client.contentSources.B2Headers
 import com.backblaze.b2.client.contentSources.B2HeadersImpl
 import com.backblaze.b2.client.exceptions.B2BadRequestException
@@ -45,7 +44,6 @@ import com.backblaze.b2.util.B2ByteRange
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.core.StorageError
 import java.io.ByteArrayInputStream
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.CancellationException
@@ -300,7 +298,7 @@ class B2SdkConnector(
                 override fun close() = body.close()
             }
 
-            override fun upload(key: String, source: File, modified: Long?, contentType: String): B2Item =
+            override fun upload(key: String, source: B2UploadSource, modified: Long?, contentType: String): B2Item =
                 calling("upload ${where(key)}") {
                     client.uploadSmallFile(
                         B2UploadFileRequest.builder(bucket.id, key, contentType, Staged(source, modified)).build()
@@ -314,7 +312,7 @@ class B2SdkConnector(
                     client.startLargeFile(request.build()).fileId
                 }
 
-            override fun uploadPart(largeFileId: String, number: Int, source: File): String =
+            override fun uploadPart(largeFileId: String, number: Int, source: B2UploadSource): String =
                 calling("upload part $number to ${bucket.name}") {
                     onWorkers(1) { executor, stopped ->
                         client.storePartsForLargeFile(
@@ -392,14 +390,13 @@ class B2SdkConnector(
     }
 
     /** The staged file's own timestamp says nothing about the item, so the SDK is not given it. */
-    private class Staged(file: File, private val modified: Long?, private val stopped: AtomicBoolean? = null) : B2ContentSource {
-        private val content = B2FileContentSource.build(file)
-        override fun getContentLength(): Long = content.contentLength
-        override fun getSha1OrNull(): String? = content.sha1OrNull
+    private class Staged(private val content: B2UploadSource, private val modified: Long?, private val stopped: AtomicBoolean? = null) : B2ContentSource {
+        override fun getContentLength(): Long = content.length
+        override fun getSha1OrNull(): String? = content.sha1
         override fun getSrcLastModifiedMillisOrNull(): Long? = modified
         // The SDK sends a part again after its wait even when the caller was cancelled during it.
         override fun createInputStream(): InputStream =
-            if (stopped?.get() == true) throw IOException("The upload was abandoned") else content.createInputStream()
+            if (stopped?.get() == true) throw IOException("The upload was abandoned") else content.open()
     }
 
     /** The SDK waits for every part before reporting a failed one. This ends the parts not yet begun once one has failed. */

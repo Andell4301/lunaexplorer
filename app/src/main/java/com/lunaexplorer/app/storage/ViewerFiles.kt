@@ -1,9 +1,14 @@
 package com.lunaexplorer.app.storage
 
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -13,10 +18,43 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 internal object ViewerFiles {
+    suspend fun vaultPdf(provider: StorageProvider, entry: Entry, limit: Long = ReadingDocument.MAX_FILE_BYTES,
+        checkCancelled: () -> Unit = {}): ParcelFileDescriptor {
+        if (Build.VERSION.SDK_INT < 30) throw StorageException(StorageError.UNSUPPORTED, "Vault PDFs need Android 11 or later")
+        if ((entry.size ?: 0) > limit) throw StorageException(StorageError.UNSUPPORTED, "This PDF is too large to open in memory")
+        val fd = Os.memfd_create("luna-pdf", OsConstants.MFD_CLOEXEC)
+        try {
+            provider.openRead(entry.ref).use { input ->
+                val buffer = ByteArray(128 * 1024)
+                var total = 0L
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    checkCancelled()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    check(count > 0) { "The PDF stopped returning bytes" }
+                    total += count
+                    if (total > limit) throw StorageException(StorageError.UNSUPPORTED, "This PDF is too large to open in memory")
+                    var position = 0
+                    while (position < count) {
+                        val written = Os.write(fd, buffer, position, count - position)
+                        check(written > 0) { "The PDF could not be buffered" }
+                        position += written
+                    }
+                }
+            }
+            Os.lseek(fd, 0, OsConstants.SEEK_SET)
+            return ParcelFileDescriptor.dup(fd)
+        } finally {
+            Os.close(fd)
+        }
+    }
+
     suspend fun stage(cacheDir: File, provider: StorageProvider, entry: Entry, limit: Long, tooLarge: String = TOO_LARGE): Result<File> {
         var staged: File? = null
         return try {
             Result.success(withContext(Dispatchers.IO) {
+                if (entry.ref.isVaultEntry) throw StorageException(StorageError.UNSUPPORTED, "This viewer needs a temporary file outside the vault")
                 require(limit > 0)
                 if ((entry.size ?: 0) > limit) throw StorageException(StorageError.UNSUPPORTED, tooLarge)
                 val directory = File(cacheDir, "viewers")

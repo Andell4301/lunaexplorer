@@ -49,6 +49,7 @@ internal class TextEditorSession private constructor(
         private set
     val title: String get() = file?.name ?: label.orEmpty()
     private var draft by mutableStateOf<String?>(null)
+    private var closed = false
     var text: String?
         get() = draft
         set(value) {
@@ -103,7 +104,8 @@ internal class TextEditorSession private constructor(
         val content = draft ?: return
         saving = true
         saveError = null
-        write(target, content) { result ->
+        write(target, content) saved@{ result ->
+            if (closed) return@saved
             saving = false
             result.fold(
                 onSuccess = {
@@ -118,8 +120,17 @@ internal class TextEditorSession private constructor(
     }
 
     fun close() {
+        closed = true
         loading.cancel()
-        find.cancel()
+        find.hide()
+        find.setQuery("", 0)
+        draft = null
+        original = ""
+        document = null
+        file = null
+        saveError = null
+        failure = null
+        writable = false
     }
 
     companion object {

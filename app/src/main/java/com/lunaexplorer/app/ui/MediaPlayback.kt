@@ -33,6 +33,7 @@ import com.lunaexplorer.app.model.SubtitleAppearance
 import com.lunaexplorer.app.playback.PlaybackSession
 import com.lunaexplorer.app.playback.PlaybackSource
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.Entry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -53,18 +54,22 @@ internal class MediaPlayback(
     context: Context,
     val source: PlaybackSource,
     val subtitleDirectory: File,
-    private val title: String = "",
+    name: String,
 ) {
+    private val privateSession = source.vaultId != null
+    private val title = if (privateSession) "Vault" else name
     private val uri = source.uri
     private val appContext = context.applicationContext
     private val subtitleOffset = SubtitleOffset()
     private val handler = Handler(Looper.getMainLooper())
     private val clipReads = ClipPlaybackCache(source.uri, source.dataSources)
     private val player = ExoPlayer.Builder(context.applicationContext)
+        .setUsePlatformDiagnostics(!privateSession)
         .setMediaSourceFactory(DefaultMediaSourceFactory(clipReads,
             lunaExtractorsFactory(OffsetSubtitleParserFactory(subtitleOffset)))
             .setSubtitleParserFactory(OffsetSubtitleParserFactory(subtitleOffset)))
-        .setAudioAttributes(AudioAttributes.DEFAULT, true)
+        .setAudioAttributes(if (privateSession) AudioAttributes.Builder().setAllowedCapturePolicy(C.ALLOW_CAPTURE_BY_NONE).build()
+            else AudioAttributes.DEFAULT, true)
         .setHandleAudioBecomingNoisy(true)
         .setSeekBackIncrementMs(SEEK_INCREMENT_MS)
         .setSeekForwardIncrementMs(SEEK_INCREMENT_MS)
@@ -341,7 +346,7 @@ internal class MediaPlayback(
     fun setBackground(on: Boolean) {
         if (closed || on == background) return
         if (on) {
-            session = PlaybackSession(appContext, player, subtitleDirectory.name) { pause() }.also { it.open() }
+            session = PlaybackSession(appContext, player, subtitleDirectory.name, privateSession) { pause() }.also { it.open() }
             player.setWakeMode(C.WAKE_MODE_NETWORK)
         } else {
             session?.close()
@@ -478,10 +483,18 @@ internal class MediaPlayback(
     }
 
     fun addSubtitle(file: File, label: String): Boolean {
+        if (source.vaultId != null) return false
+        return addSubtitle(Uri.fromFile(file), file.name, label)
+    }
+
+    fun addSubtitle(entry: Entry): Boolean =
+        addSubtitle(source.subtitleUri(entry.ref), entry.name, entry.name)
+
+    private fun addSubtitle(uri: Uri, name: String, label: String): Boolean {
         if (closed) return false
-        val mimeType = subtitleMimeType(file.name) ?: return false
-        val id = file.name
-        externalSubtitles.add(MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(file))
+        val mimeType = subtitleMimeType(name) ?: return false
+        val id = uri.lastPathSegment ?: return false
+        externalSubtitles.add(MediaItem.SubtitleConfiguration.Builder(uri)
             .setMimeType(mimeType).setId(id).setLabel(label).build())
         pendingExternalId = id
         preferredSubtitle = null

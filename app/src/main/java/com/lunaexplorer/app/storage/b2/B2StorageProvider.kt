@@ -17,6 +17,7 @@ import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.StorageRun
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
@@ -432,6 +433,7 @@ class B2StorageProvider(
         val options = place.account.options
         val partSize = (options.partMegabytes.toLong() * 1_000_000).coerceIn(auth.minimumPartSize, MAX_SINGLE_UPLOAD)
         return B2UploadStream(staging, partSize, place.path, typeFor(place.name, "application/octet-stream"),
+            privateSource = currentCoroutineContext()[StorageRun]?.sourcesContainVaultData == true,
             bucket = { unwrapped { sessions.bucket(place.account, place.bucket, withKey) } },
             onPublished = {
                 // Only the placeholder goes. Content this write covers stays beneath it as an older version.

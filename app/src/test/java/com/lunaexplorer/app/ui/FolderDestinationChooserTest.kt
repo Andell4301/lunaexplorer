@@ -1,16 +1,29 @@
 package com.lunaexplorer.app.ui
 
+import android.graphics.Bitmap
+import android.graphics.Color
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.storage.LocalRoot
+import com.lunaexplorer.app.storage.LocalStorageProvider
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.MemoryStorageProvider
+import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -18,7 +31,9 @@ import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class, qualifiers = "w393dp-h852dp-xhdpi")
@@ -41,6 +56,116 @@ class FolderDestinationChooserTest {
     private fun choose(name: String) {
         compose.waitUntil(5_000) { compose.onAllNodesWithText(name).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText(name).performClick()
+    }
+
+    @Test
+    @Config(sdk = [28])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `import previews follow the thumbnail switch and preserve selection`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val image = File(harness.directory, "flower.png")
+        val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+        image.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        harness.viewModel.setPreferences(harness.state.preferences.copy(thumbnails = false))
+        compose.setContent {
+            val preferences = harness.viewModel.state.collectAsState().value.preferences
+            CompositionLocalProvider(LocalThumbnails provides harness.viewModel.thumbnails.takeIf { preferences.thumbnails }) {
+                MaterialTheme {
+                    VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {}
+                }
+            }
+        }
+        choose("Harness")
+        choose(image.name)
+        val row = compose.onNodeWithText(image.name)
+        fun previewShown() = compose.onAllNodesWithTag("pickerThumbnail", useUnmergedTree = true)
+            .fetchSemanticsNodes().isNotEmpty()
+        assertFalse(previewShown())
+        compose.onNodeWithContentDescription("Show thumbnails").performClick()
+        compose.waitUntil(5_000) { previewShown() }
+        assertFalse(harness.state.preferences.thumbnails)
+        val folderLabel = compose.onNodeWithText("Clips", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val fileLabel = compose.onNodeWithText(image.name, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        assertEquals(fileLabel.left, folderLabel.left, 0.5f)
+        val checkboxes = compose.onAllNodesWithTag("pickerCheckbox", useUnmergedTree = true).fetchSemanticsNodes()
+        assertEquals(2, checkboxes.size)
+        assertEquals(checkboxes[0].boundsInRoot.center.x, checkboxes[1].boundsInRoot.center.x, 0.5f)
+        compose.onNodeWithContentDescription("Hide thumbnails").performClick()
+        compose.waitUntil(5_000) { !previewShown() }
+        row.assertIsOn()
+    }
+
+    @Test fun `import keeps files selected across folders and includes read-only source storage`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val source = MemoryStorageProvider("archive-source")
+        val first = source.file(source.root, "first", "one")
+        val subfolder = source.folder(source.root, "Subfolder")
+        val second = source.file(subfolder, " second ", "two")
+        harness.graph.providers.register(object : StorageProvider by source {
+            override suspend fun roots() = listOf(StorageRoot(source.root, "Read-only source", readOnly = true))
+        })
+        harness.viewModel.refreshAccess()
+        assertTrue(harness.awaitUntil { harness.state.roots.any { it.ref == source.root } })
+        var chosen = emptyList<Entry>()
+        compose.setContent {
+            MaterialTheme {
+                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) { chosen = it }
+            }
+        }
+        choose("Read-only source")
+        choose("Subfolder")
+        choose(" second ")
+        compose.onNodeWithContentDescription("Up").performClick()
+        choose("first")
+        choose("Import (2)")
+        assertEquals(setOf(first, second), chosen.map { it.ref }.toSet())
+    }
+
+    @Test fun `a selected folder includes previous and subsequent selections beneath it`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        File(harness.directory, "Clips/clip.txt").writeText("clip")
+        var chosen = emptyList<Entry>()
+        compose.setContent {
+            MaterialTheme {
+                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"),
+                    onDismiss = {}) { chosen = it }
+            }
+        }
+        choose("Harness")
+        choose("Clips")
+        choose("clip.txt")
+        compose.onNodeWithContentDescription("Up").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("Select Clips").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Select Clips").performClick()
+        choose("Clips")
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("clip.txt").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("clip.txt").assertIsOn()
+        choose("Import (1)")
+        assertEquals(listOf("Clips"), chosen.map { it.name })
+        assertTrue(chosen.single().directory)
+    }
+
+    @Test fun `the import picker reads a PDF that only its source provider can open`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val pdf = File(harness.directory, "scan.pdf").apply { writeText("%PDF-1.4\n") }
+        val source = LocalStorageProvider(listOf(LocalRoot("docs", "Scanned documents", harness.directory)), id = "assisted-source")
+        val document = requireNotNull(source.referenceTo(pdf.path))
+        val opened = AtomicBoolean()
+        harness.graph.providers.register(object : StorageProvider by source, PathAddressable by source {
+            override fun pathOf(ref: NodeRef): String? = null
+            override suspend fun openRead(ref: NodeRef) = source.openRead(ref).also {
+                if (ref == document) opened.set(true)
+            }
+        })
+        harness.viewModel.refreshAccess()
+        assertTrue(harness.awaitUntil { harness.state.roots.any { it.ref.provider == source.id } })
+        compose.setContent {
+            CompositionLocalProvider(LocalThumbnails provides harness.viewModel.thumbnails) {
+                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {}
+            }
+        }
+        choose("Scanned documents")
+        compose.waitUntil(5_000) { opened.get() }
     }
 
     @Test fun `opaque destinations return the storage and complete chosen folder trail`() {

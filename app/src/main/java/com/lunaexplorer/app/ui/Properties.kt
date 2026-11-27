@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.storage.FileFacts
 import com.lunaexplorer.app.storage.formatDevice
 import com.lunaexplorer.app.storage.formatMode
@@ -32,6 +33,7 @@ import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Digest
 import com.lunaexplorer.core.EditableTag
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.core.FolderTotals
 import com.lunaexplorer.core.MetadataSection
 import java.text.DateFormat
@@ -41,6 +43,8 @@ import kotlin.math.abs
 @Composable
 fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
     val single = entries.singleOrNull()
+    val vaultContent = entries.any { it.ref.isVaultEntry }
+    val screenshots = LocalVaultScreenshots.current
     val measurable = entries.any { it.directory }
     var totals by remember(entries) { mutableStateOf<FolderTotals?>(null) }
     var measuring by remember(entries) { mutableStateOf(measurable) }
@@ -55,7 +59,9 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
         try { viewModel.files.measure(entries.map { it.ref }).collect { totals = it } } finally { measuring = false }
     }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false,
+        securePolicy = if (entries.any { screenshots.blocks(it.ref) }) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit),
+        content = vaultDialogContent(vaultContent) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -82,7 +88,7 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
                 Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
-    }
+    })
 }
 
 @Composable
@@ -265,6 +271,7 @@ private fun TimestampDialog(initial: Long, onDismiss: () -> Unit, onConfirm: (Lo
     var text by remember { mutableStateOf(formatTimestamp(initial)) }
     val parsed = remember(text) { parseTimestamp(text) }
     AlertDialog(
+        properties = vaultDialogProperties(),
         onDismissRequest = onDismiss,
         title = { Text("Modification time") },
         text = {

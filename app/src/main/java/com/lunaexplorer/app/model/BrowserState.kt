@@ -45,6 +45,8 @@ data class DeleteCheck(
     val threshold: Long? = null,
     /** Every entry is on storage that keeps old versions, so the delete is a hide or a purge and the bin does not apply. */
     val versioned: Boolean = false,
+    val overwriteRequested: Boolean = false,
+    val viewer: Boolean = false,
 ) {
     val bytes: Long get() = entries.sumOf { if (it.directory) 0L else it.size ?: 0L } + (totals?.bytes ?: 0L)
     val files: Long get() = entries.count { !it.directory } + (totals?.files ?: 0L)
@@ -88,6 +90,8 @@ data class BrowserState(
     val searching: Boolean = false,
     val openingArchive: ArchiveOpening? = null,
     val deleteCheck: DeleteCheck? = null,
+    val vaultShare: Entry? = null,
+    val saveIncoming: Entry? = null,
     val operations: List<QueueItem> = emptyList(),
 ) {
     val tab: BrowserTab? get() = tabs.find { it.id == activeTabId }

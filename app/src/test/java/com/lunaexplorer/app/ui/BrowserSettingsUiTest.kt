@@ -20,6 +20,83 @@ import org.robolectric.shadows.ShadowDialog
 class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
 
     @Test
+    fun settingsCanEditAndRemoveAThumbnailOverrideForAClosedVault() {
+        awaitListing()
+        val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        val id = "gocryptfs:" + "ab".repeat(32)
+        compose.runOnUiThread {
+            vm.setPreferences(vm.state.value.preferences.copy(vaultThumbnailsMaxMb = 8, vaultThumbnailOverrides = mapOf(id to 0)))
+        }
+        openSettingsPage("Vaults")
+        val row = compose.onNodeWithText(vaultSettingsLabel(id))
+        row.performScrollTo().performClick()
+        compose.onNodeWithText("Custom").performScrollTo().performClick()
+        compose.onNodeWithText("Limit (MB)").performTextReplacement("24")
+        compose.onNodeWithText("Save").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(24L shl 20, vm.state.value.preferences.vaultThumbnailBytes(id)) }
+        row.performScrollTo().performClick()
+        compose.onNodeWithText("Use global setting (8 MB)").performScrollTo().performClick()
+        compose.onNodeWithText("Save").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertTrue(id !in vm.state.value.preferences.vaultThumbnailOverrides)
+            assertEquals(8L shl 20, vm.state.value.preferences.vaultThumbnailBytes(id))
+        }
+    }
+    @Test
+    fun settingsSearchReturnsToTheResultsAndThenToTheStartingPage() {
+        awaitListing()
+        openSettingsPage("Terminal")
+        compose.onNodeWithContentDescription("Search settings").performClick()
+        val query = compose.onNodeWithTag("settingsSearchQuery")
+        query.performTextReplacement("no-such-setting")
+        compose.onNodeWithText("No matching settings").assertExists()
+        query.performTextReplacement("B2 thumbnails")
+        compose.onNodeWithText("Network thumbnails").performClick()
+        compose.onNodeWithText("Add a B2 account").assertExists()
+        val dialog = ShadowDialog.getLatestDialog() as OnBackPressedDispatcherOwner
+        compose.runOnUiThread { dialog.onBackPressedDispatcher.onBackPressed() }
+        query.assertTextContains("B2 thumbnails")
+        query.performTextReplacement("optional thumbnails")
+        compose.onNodeWithText("Vault thumbnails").performClick()
+        compose.onNodeWithText("Background vault lock timeout (minutes)").assertExists()
+        val back = compose.onNode(hasContentDescription("Back") and hasAnyAncestor(isDialog()))
+        back.performClick()
+        query.assertTextContains("optional thumbnails")
+        back.performClick()
+        compose.onNodeWithText("Disable keyboard suggestions").assertExists()
+        compose.onNodeWithContentDescription("Search settings").performClick()
+        compose.onNodeWithText("Appearance").assertExists()
+    }
+
+    @Test
+    fun searchingForCredentialExportOpensItsCategory() {
+        awaitListing()
+        openSettingsPage("Vaults")
+        compose.onNodeWithContentDescription("Search settings").performClick()
+        compose.onNodeWithTag("settingsSearchQuery").performTextReplacement("export vault credentials")
+        compose.onNodeWithText("Saved vault passwords").performClick()
+        compose.onNodeWithText("Vault thumbnail file size (MB)").assertExists()
+        compose.onNodeWithText("Background vault lock timeout (minutes)").assertExists()
+    }
+
+    @Test
+    fun vaultSettingsEditTheBackgroundTimeoutAndThumbnailLimit() {
+        awaitListing()
+        val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        openSettingsPage("Vaults")
+        compose.onNodeWithText("Background vault lock timeout (minutes)").performTextReplacement("7")
+        compose.onNodeWithText("Vault thumbnails").performClick()
+        compose.onNodeWithText("Maximum vault file size (MB)").performTextReplacement("23")
+        compose.runOnIdle {
+            assertEquals(7, vm.state.value.preferences.vaultLockTimeoutMinutes)
+            assertEquals(23, vm.state.value.preferences.vaultThumbnailsMaxMb)
+        }
+        compose.onNodeWithText("Vault thumbnails").performClick()
+        compose.onNodeWithText("Maximum vault file size (MB)").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(0, vm.state.value.preferences.vaultThumbnailsMaxMb) }
+    }
+
+    @Test
     @Config(qualifiers = "w393dp-h852dp-xhdpi")
     fun settingsListsTheFoldersThatKeepAViewOfTheirOwnAndCanForgetOne() {
         awaitListing()

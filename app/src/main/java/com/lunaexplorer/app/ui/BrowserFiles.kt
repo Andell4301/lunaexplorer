@@ -90,12 +90,14 @@ class BrowserFiles internal constructor(
         }
     }
 
-    suspend fun saveClip(file: File, destination: NodeRef, name: String): String = withContext(Dispatchers.IO) {
+    suspend fun saveClip(file: File, destination: NodeRef, name: String, vaultConfirmed: Boolean = false): String = withContext(Dispatchers.IO) {
         validateName(name)
+        require(!destination.isVaultEntry || vaultConfirmed) { "Confirm the transfer into the vault" }
         requireNotNull(folderForSaving(destination)) { "This folder is read-only" }
         ensureActive()
         val (queuedFile, source) = graph.clipFiles.take(file)
-        val request = OperationRequest(type = OperationType.MOVE, sources = listOf(source), destination = destination, name = name)
+        val request = OperationRequest(type = OperationType.MOVE, sources = listOf(source), destination = destination, name = name,
+            vaultConfirmed = vaultConfirmed)
         withContext(NonCancellable) {
             try {
                 graph.queue.enqueue(request, "Save clip $name")
@@ -112,15 +114,18 @@ class BrowserFiles internal constructor(
         request.id
     }
 
-    suspend fun foldersIn(ref: NodeRef, hidden: Boolean): List<Entry> = withContext(Dispatchers.IO) {
+    internal suspend fun chooserEntries(ref: NodeRef, hidden: Boolean, includeFiles: Boolean): List<Entry> = withContext(Dispatchers.IO) {
         val found = ArrayList<Entry>()
-        graph.providers.provider(ref).list(ref).collect { batch -> batch.filterTo(found) { it.directory && (hidden || !it.hidden) } }
+        graph.providers.provider(ref).list(ref).collect { batch ->
+            batch.filterTo(found) { (includeFiles || it.directory) && (hidden || !it.hidden) }
+        }
         found.sortedWith(NaturalOrder)
     }
 
     suspend fun shownPathOf(ref: NodeRef): String? = withContext(Dispatchers.IO) { resolver.shownPathOf(ref) }
 
     private fun clipboardUri(ref: NodeRef): Uri? {
+        if (ref.isVaultEntry) return null
         val provider = graph.providers.provider(ref)
         (provider as? PathAddressable)?.pathOf(ref)?.let { path ->
             return FileProvider.getUriForFile(application, "${application.packageName}.files", File(path))
@@ -134,6 +139,8 @@ class BrowserFiles internal constructor(
 
     /** Null where this storage only streams [entry]. The caller closes the channel. */
     suspend fun openChannel(entry: Entry): SeekableByteChannel? = graph.providers.provider(entry.ref).openChannel(entry.ref)
+
+    internal suspend fun vaultPdf(entry: Entry) = ViewerFiles.vaultPdf(graph.providers.provider(entry.ref), entry)
 
     fun overNetwork(entry: Entry): Boolean = Feature.NETWORK in graph.providers.provider(entry.ref).features
 
@@ -174,6 +181,7 @@ class BrowserFiles internal constructor(
         scope.launch {
             val result = try {
                 val saved = withContext(Dispatchers.IO) {
+                    graph.providers.protectVaultBacking(entry.ref)
                     val provider = graph.providers.provider(entry.ref)
                     val parent = provider.parentOf(entry.ref)
                         ?: throw StorageException(StorageError.UNSUPPORTED, "This storage does not expose the containing folder")
@@ -207,6 +215,7 @@ class BrowserFiles internal constructor(
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
+                    graph.providers.protectVaultBacking(destination)
                     val provider = graph.providers.provider(destination)
                     val created = provider.create(destination, name, directory = false,
                         mimeType = "text/plain")
@@ -242,6 +251,7 @@ class BrowserFiles internal constructor(
     fun setModified(entry: Entry, epochMillis: Long, onResult: (String) -> Unit) {
         scope.launch {
             try {
+                withContext(Dispatchers.IO) { graph.providers.protectVaultBacking(entry.ref) }
                 val stored = graph.inspector.setModified(entry.ref, epochMillis)
                 onResult(if (stored == epochMillis) "Modification time updated"
                     else "Stored as ${DateFormat.getDateTimeInstance().format(Date(stored))}; " +
@@ -269,9 +279,10 @@ class BrowserFiles internal constructor(
 
     fun absolutePathOf(entry: Entry): String? = resolver.pathOf(entry.ref)
 
-    suspend fun openSqliteForEditing(browser: SqliteBrowser, path: String): SqliteBrowser.Handle {
+    suspend fun openSqliteForEditing(browser: SqliteBrowser, entry: Entry, path: String): SqliteBrowser.Handle {
         var opened: SqliteBrowser.Handle? = null
         try {
+            withContext(Dispatchers.IO) { graph.providers.protectVaultBacking(entry.ref) }
             return sqliteMutation(mayWrite = true) {
                 browser.open(path, forWriting = true).also { opened = it }
             }

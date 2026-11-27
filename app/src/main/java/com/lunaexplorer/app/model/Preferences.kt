@@ -42,6 +42,9 @@ enum class PdfPageLayout(val label: String) {
 /** Capped below 100 so a hidden item can never vanish entirely. */
 val HIDDEN_FADE_PERCENT = 0..90
 
+internal fun vaultSettingsLabel(id: String): String =
+    "${id.substringBefore(':')} · ${id.substringAfter(':').take(12)}"
+
 enum class SyntaxScheme(val label: String) {
     DARCULA("Darcula"), GITHUB("GitHub"), ONE("One"),
     SOLARIZED("Solarized"), GRUVBOX("Gruvbox"),
@@ -78,6 +81,10 @@ data class Preferences(
     val showHidden: Boolean = false,
     val theme: ThemeMode = ThemeMode.SYSTEM,
     val thumbnails: Boolean = true,
+    val vaultThumbnailsMaxMb: Int = 0,
+    val vaultThumbnailOverrides: Map<String, Int> = emptyMap(),
+    val vaultLockTimeoutMinutes: Int = 5,
+    val blockVaultScreenshots: Boolean = true,
     val networkThumbnails: Map<String, NetworkThumbnails> = emptyMap(),
     val showDeviceRoot: Boolean = false,
     val shizuku: Boolean = false,
@@ -126,10 +133,15 @@ data class Preferences(
     val renameIncludesExtension: Boolean = false,
     /** [ViewerAdvertising] kind keys. */
     val openWithLuna: Set<String> = ViewerAdvertising.allKeys,
+    val offerSaveFiles: Boolean = true,
+    val offerSoundPicker: Boolean = true,
     val documentsProvider: Boolean = false,
     val servedFolders: List<ServedFolder> = emptyList(),
 ) {
     fun thumbnailsOn(provider: String): NetworkThumbnails = networkThumbnails.on(provider)
+
+    fun vaultThumbnailBytes(vaultId: String): Long =
+        (vaultThumbnailOverrides[vaultId] ?: vaultThumbnailsMaxMb).coerceAtLeast(0).toLong() shl 20
 
     fun inFolder(own: FolderView?): Preferences =
         if (own == null) this else copy(view = own.view, sort = own.sort, descending = own.descending)
@@ -141,6 +153,9 @@ data class SessionChoices(
     val recycleBin: Boolean? = null,
     val dropAction: DropAction? = null,
     val versionedDelete: VersionedDelete? = null,
+    val skipVaultTransferWarning: Boolean = false,
+    val skipVaultDeleteWarning: Boolean = false,
+    val skipVaultShareWarning: Boolean = false,
 )
 
 enum class DropAction(val label: String) { ASK("Ask every time"), COPY("Always copy"), MOVE("Always move") }

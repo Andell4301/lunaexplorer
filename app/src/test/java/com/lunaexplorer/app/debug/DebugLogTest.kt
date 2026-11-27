@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.debug
 
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +32,21 @@ class DebugLogTest {
 
         assertFalse(log.enabled)
         assertEquals("", log.snapshot().text)
+    }
+
+    @Test fun `SDK threads cannot record vault operations and recording resumes after failure`() = runBlocking {
+        val log = recording()
+        try {
+            DebugLog.duringVaultOperation {
+                Thread { log.log(DebugLog.Level.DEBUG, "SDK", "private-object") }.apply { start(); join() }
+                throw IOException("private-object")
+            }
+        } catch (_: IOException) { }
+        log.log(DebugLog.Level.INFO, "SDK", "ordinary operation")
+        log.flush()
+        val persisted = temporary.root.resolve("luna.log").readText()
+        assertFalse(persisted.contains("private-object"))
+        assertTrue(persisted.contains("ordinary operation"))
     }
 
     @Test fun `a line says when, how serious, who, on which thread, and what`() {

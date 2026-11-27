@@ -7,9 +7,11 @@ import com.lunaexplorer.app.model.ExtractPlan
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.VersionedDelete
+import com.lunaexplorer.app.model.View
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import java.io.File
 import java.util.UUID
 
 class BrowserOperations internal constructor(
@@ -19,6 +21,65 @@ class BrowserOperations internal constructor(
     private val resolver: PathResolver,
     private val showMessage: (String) -> Unit,
 ) {
+    internal class VaultPrompt(
+        val request: OperationRequest,
+        val title: String,
+        val secret: String,
+        val onQueued: (OperationRequest) -> Unit,
+        val importOptions: Boolean,
+        val chooseImportMode: Boolean,
+    )
+
+    private val pendingVault = MutableStateFlow<VaultPrompt?>(null)
+    internal val vaultPrompt = pendingVault.asStateFlow()
+
+    internal fun canOverwrite(refs: List<NodeRef>): Boolean = refs.isNotEmpty() &&
+        refs.all { runCatching { graph.providers.provider(it) is OverwriteDeletion }.getOrDefault(false) }
+
+    internal fun canOverwriteEntries(entries: List<Entry>): Boolean =
+        canOverwrite(entries.map { it.ref }) && entries.all { !it.link && Capability.DELETE in it.capabilities }
+
+    internal suspend fun canOverwriteFiles(refs: List<NodeRef>): Boolean {
+        if (!canOverwrite(refs)) return false
+        return try {
+            withContext(Dispatchers.IO) {
+                if (refs.any(::isLiveDatabase)) return@withContext false
+                val entries = refs.map { graph.providers.provider(it).stat(it) }
+                canOverwriteEntries(entries) && entries.all { it.directory || Capability.WRITE in it.capabilities }
+            }
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            false
+        }
+    }
+
+    private fun isLiveDatabase(ref: NodeRef) = resolver.pathOf(ref)?.let(graph.database::isLiveDatabase) == true
+
+    fun closeVault(providerId: String) {
+        val prompt = pendingVault.value ?: return
+        if (prompt.request.destination?.provider == providerId || prompt.request.sources.any { it.provider == providerId }) {
+            pendingVault.compareAndSet(prompt, null)
+        }
+    }
+
+    internal fun cancelVaultPrompt() { pendingVault.value = null }
+
+    internal fun confirmVaultPrompt(prompt: VaultPrompt, move: Boolean, overwrite: Boolean,
+        skipTransfer: Boolean, skipDelete: Boolean) {
+        if (!pendingVault.compareAndSet(prompt, null)) return
+        _state.update { state -> state.copy(session = state.session.copy(
+            skipVaultTransferWarning = state.session.skipVaultTransferWarning || skipTransfer,
+            skipVaultDeleteWarning = state.session.skipVaultDeleteWarning || skipDelete,
+        )) }
+        val request = if (prompt.importOptions || prompt.chooseImportMode) {
+            val removeOriginals = prompt.importOptions && move
+            prompt.request.copy(type = if (removeOriginals) OperationType.MOVE else OperationType.COPY,
+                overwriteSource = removeOriginals && overwrite && canOverwrite(prompt.request.sources), vaultConfirmed = true)
+        } else prompt.request.copy(vaultConfirmed = true)
+        enqueue(request, prompt.title, prompt.secret, prompt.onQueued,
+            snapshotCopies = prompt.chooseImportMode && request.type == OperationType.COPY)
+    }
+
     fun copySelection(move: Boolean) {
         val entries = _state.value.selectedEntries
         if (entries.isEmpty()) return
@@ -59,15 +120,15 @@ class BrowserOperations internal constructor(
                     archive = ArchiveSpec(needsPassword = unpacking.password.isNotEmpty()),
                     deleteAfterArchive = unpacking.deleteAfter, archiveKeepBoth = unpacking.keepBoth),
                 "Extract ${archive.name} to ${_state.value.location?.title}", unpacking.password,
+                onQueued = { if (_state.value.clipboard === clipboard) clearClipboard() },
             )
-            clearClipboard()
             return
         }
         scope.launch {
             // Luna's own databases are live and use a write-ahead log; copy a consistent snapshot instead.
             val sources = try {
                 clipboard.entries.map { entry ->
-                    if (!clipboard.move) snapshotOfLiveDatabase(entry) ?: entry.ref else entry.ref
+                    if (!clipboard.move) snapshotOfLiveDatabase(entry.ref, entry.name) ?: entry.ref else entry.ref
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -78,14 +139,38 @@ class BrowserOperations internal constructor(
             }
             submit(OperationRequest(type = if (clipboard.move) OperationType.MOVE else OperationType.COPY,
                 sources = sources, destination = destination),
-                "${if (clipboard.move) "Move" else "Copy"} ${clipboard.entries.size} item(s) to ${_state.value.location?.title}")
-            if (clipboard.move || !keep) clearClipboard()
+                "${if (clipboard.move) "Move" else "Copy"} ${clipboard.entries.size} item(s) to ${_state.value.location?.title}",
+                allowImportOptions = sources == clipboard.entries.map { it.ref },
+                onQueued = { queued -> if (_state.value.clipboard === clipboard && (queued.type == OperationType.MOVE || !keep)) clearClipboard() })
         }
     }
 
-    private suspend fun snapshotOfLiveDatabase(entry: Entry): NodeRef? {
-        val path = resolver.pathOf(entry.ref) ?: return null
-        val copy = graph.database.snapshot(path, entry.name) ?: return null
+    internal fun importIntoVault(destination: NodeRef, entries: List<Entry>) {
+        if (!destination.isVaultEntry || entries.isEmpty() || entries.any { it.ref.provider == destination.provider }) return
+        val request = OperationRequest(type = OperationType.COPY, sources = entries.map { it.ref }, destination = destination)
+        scope.launch {
+            try {
+                val canMove = withContext(Dispatchers.IO) {
+                    if (entries.any { it.directory && resolver.pathOf(it.ref)?.let(graph.database::containsLiveDatabase) == true }) {
+                        return@withContext null
+                    }
+                    entries.all { Capability.DELETE in it.capabilities && !isLiveDatabase(it.ref) }
+                }
+                val state = _state.value
+                if (state.screen != Screen.BROWSER || (state.view as? View.Folder)?.ref != destination ||
+                    !graph.fileVaults.unlocked.value.containsAll(request.vaultProviders)) return@launch
+                if (canMove == null) {
+                    showMessage("Select Luna’s live databases individually to copy a consistent snapshot.")
+                    return@launch
+                }
+                submit(request, "Vault import", allowImportOptions = canMove, chooseImportMode = true)
+            } catch (error: Exception) { ensureActive(); showMessage("Could not prepare the vault import") }
+        }
+    }
+
+    private suspend fun snapshotOfLiveDatabase(ref: NodeRef, name: String? = null): NodeRef? {
+        val path = resolver.pathOf(ref) ?: return null
+        val copy = graph.database.snapshot(path, name ?: File(path).name) ?: return null
         return resolver.refFor(copy.absolutePath) ?: run {
             withContext(Dispatchers.IO) { copy.parentFile?.deleteRecursively() }
             throw StorageException(StorageError.IO, "Could not access the database snapshot for copying")
@@ -138,15 +223,22 @@ class BrowserOperations internal constructor(
     }
 
     /** With [toBin], entries move to a bin on their own storage, so recycling is a rename rather than a copy. */
-    internal fun deleteEntries(entries: List<Entry>, toBin: Boolean, keepVersions: Boolean = false) {
+    internal fun deleteEntries(entries: List<Entry>, toBin: Boolean, keepVersions: Boolean = false,
+        overwrite: Boolean = false, vaultConfirmed: Boolean = false) {
         if (entries.isEmpty()) return
+        if (entries.any { it.ref.isVaultEntry }) {
+            val (vault, others) = entries.partition { it.ref.isVaultEntry }
+            submit(OperationRequest(type = OperationType.DELETE, sources = vault.map { it.ref }, vaultConfirmed = vaultConfirmed),
+                "Delete ${vault.size} vault item(s)", onQueued = { deleteEntries(others, toBin, keepVersions, overwrite) })
+            return
+        }
         // Archives have no recycle bin: deleting members is always permanent.
         val insideArchive = entries.all { it.ref.provider == graph.insideArchives.id }
         // Nor does versioned storage: hiding is its recoverable delete, and a bin there would be a copy of every file.
         val versioned = keepsVersions(entries)
-        if (!toBin || insideArchive || versioned) {
+        if (overwrite || !toBin || insideArchive || versioned) {
             val hide = versioned && keepVersions
-            submit(OperationRequest(type = OperationType.DELETE, sources = entries.map { it.ref }, keepVersions = hide),
+            submit(OperationRequest(type = OperationType.DELETE, sources = entries.map { it.ref }, keepVersions = hide, overwriteSource = overwrite),
                 "${if (hide) "Hide" else "Delete"} ${entries.size} item(s)")
             return
         }
@@ -212,9 +304,9 @@ class BrowserOperations internal constructor(
         }
     }
 
-    fun emptyBin(items: List<TrashedItem>) {
+    fun emptyBin(items: List<TrashedItem>, overwrite: Boolean = false) {
         if (items.isEmpty()) return
-        submit(OperationRequest(type = OperationType.DELETE, sources = items.map { it.ref }),
+        submit(OperationRequest(type = OperationType.DELETE, sources = items.map { it.ref }, overwriteSource = overwrite),
             "Empty recycle bin (${items.size})")
     }
 
@@ -237,15 +329,42 @@ class BrowserOperations internal constructor(
         }
     }
 
-    internal fun submit(request: OperationRequest, title: String, secret: String = "") {
+    internal fun submit(request: OperationRequest, title: String, secret: String = "",
+        allowImportOptions: Boolean = true, chooseImportMode: Boolean = false, onQueued: (OperationRequest) -> Unit = {}) {
+        if (request.destination?.provider == graph.insideArchives.id && request.sources.any { it.isVaultEntry } &&
+            request.type in setOf(OperationType.COPY, OperationType.MOVE, OperationType.CREATE_ARCHIVE, OperationType.EXTRACT_ARCHIVE)) {
+            showMessage("Editing this archive requires a plaintext temporary file. Create a new archive instead.")
+            return
+        }
+        val session = _state.value.session
+        val importOptions = allowImportOptions && request.destination?.isVaultEntry == true &&
+            request.type in setOf(OperationType.COPY, OperationType.MOVE) &&
+            (chooseImportMode || (request.crossesVault && request.sources.none { it.isVaultEntry }))
+        val ask = chooseImportMode || (request.crossesVault && !session.skipVaultTransferWarning) ||
+            (request.deletesVaultItems && !session.skipVaultDeleteWarning) ||
+            (importOptions && request.type == OperationType.MOVE)
+        if (!request.vaultConfirmed && ask) {
+            pendingVault.value = VaultPrompt(request, title, secret, onQueued, importOptions, chooseImportMode)
+            return
+        }
+        enqueue(if (request.involvesVault) request.copy(vaultConfirmed = true) else request, title, secret, onQueued)
+    }
+
+    private fun enqueue(request: OperationRequest, title: String, secret: String, onQueued: (OperationRequest) -> Unit,
+        snapshotCopies: Boolean = false) {
         _state.update { it.copy(selected = emptySet()) }
         // A delete was answered for in its dialog. A move or rename is not asked about, so its old name
         // loses its versions only under a standing choice to delete them.
         val asked = if (request.type == OperationType.DELETE) request
             else request.copy(keepVersions = _state.value.versionedDelete != VersionedDelete.PURGE)
         scope.launch {
-            try { graph.queue.enqueue(asked, title, secret) }
-            catch (cancelled: CancellationException) { throw cancelled }
+            try {
+                val prepared = if (snapshotCopies) asked.copy(sources = withContext(Dispatchers.IO) {
+                    asked.sources.map { snapshotOfLiveDatabase(it) ?: it }
+                }) else asked
+                graph.queue.enqueue(prepared, title, secret)
+                onQueued(prepared)
+            } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { ensureActive(); showMessage("Could not queue operation: ${error.message}") }
         }
     }
@@ -271,7 +390,7 @@ class BrowserOperations internal constructor(
                     val destinations = request.destination?.let(::listOf) ?: request.sources
                     if (destinations.any { Feature.UNGUARDED_REPLACE in graph.providers.provider(it).features }) {
                         _state.update {
-                            if (it.overlay == overlay) it.copy(overlay = Overlay.Overwrite(id, policy)) else it
+                            if (it.overlay == overlay) it.copy(overlay = Overlay.Overwrite(id, policy, inVault = destinations.any { ref -> ref.isVaultEntry })) else it
                         }
                         return@launch
                     }

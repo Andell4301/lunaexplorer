@@ -8,6 +8,9 @@ import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.ViewerKind
+import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.NodeRef
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -107,6 +110,21 @@ class HexViewerUiTest : RobolectricBrowserUiTest() {
         tap("sample.bin")
         awaitRows()
         compose.onAllNodesWithText("Always for .bin files").assertCountEquals(0)
+    }
+
+    @Test fun aVaultFilenameCannotBecomeAnExportableOpenDefault() {
+        awaitListing()
+        val entry = Entry(NodeRef("vault-test", "id"), ".private-suffix", directory = false)
+        val model = viewModel
+        compose.runOnUiThread { model.showOverlay(Overlay.Opening(entry)) }
+        awaitText("Open as")
+        compose.onAllNodesWithText("Always for", substring = true).assertCountEquals(0)
+        compose.runOnUiThread {
+            model.openWith.remember(entry, "hex", entry.mimeType, "Hex")
+            model.openWith.remember(entry.copy(ref = NodeRef("local", "public"), name = "public.bin"), "hex", entry.mimeType, "Hex")
+        }
+        awaitCondition("Public choice saved", 10_000) { runBlocking { model.openWith.defaults().any { it.key == "ext:bin" } } }
+        assertTrue(runBlocking { model.openWith.defaults().none { it.key == "ext:private-suffix" } })
     }
 
     @Test fun anArchiveMemberIsCopiedOutAndTheCopyGoesWithTheViewer() {

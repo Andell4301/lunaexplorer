@@ -58,7 +58,7 @@ fun StorageScreen(
         row.entry?.let { viewModel.revealEntry(it) } ?: row.path?.let { viewModel.reveal(it) }
     }
     val deleteRows: (List<AnalysisRow>) -> Unit = { chosen ->
-        viewModel.tools.deleteEntries(chosen.mapNotNull { it.entry })
+        viewModel.requestDelete(chosen.mapNotNull { it.entry })
     }
 
     LaunchedEffect(Unit) {

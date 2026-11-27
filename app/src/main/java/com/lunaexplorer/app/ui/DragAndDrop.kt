@@ -63,6 +63,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.delay
 
 /** Drag payload, carried as the drag's localState. The ClipData holds only a label. */
@@ -85,7 +86,15 @@ internal var liftDrag: DragLift = platformDrag
 
 internal class DragVisual(val painter: Painter?, val tint: Color?, val photo: Boolean)
 
-internal class DragPickup(val entries: List<Entry>, val visual: DragVisual)
+internal class DragPickup(val entries: List<Entry>, sourceVisual: DragVisual) {
+    private val privateDrag = entries.any { it.ref.isVaultEntry }
+    val visual = if (privateDrag) DragVisual(null, null, false) else sourceVisual
+    val clipLabel = when {
+        privateDrag -> "Vault items"
+        entries.size == 1 -> entries.first().name
+        else -> "${entries.size} items"
+    }
+}
 
 internal data class DragColours(val tile: Int, val second: Int, val third: Int, val badge: Int, val badgeInk: Int)
 
@@ -139,8 +148,7 @@ internal fun Modifier.lunaDragSource(
                 (moved.position - anchor).getDistance() >= travel
             ) {
                 dragging = true
-                val label = if (picked.entries.size == 1) picked.entries.first().name else "${picked.entries.size} items"
-                liftDrag(view, ClipData.newPlainText("Luna", label),
+                liftDrag(view, ClipData.newPlainText("Luna", picked.clipLabel),
                     DragTile(view, scale, direction, picked.visual, picked.entries.size, colours),
                     LunaDrag(picked.entries))
             }
@@ -308,6 +316,7 @@ internal fun DropDialog(
 ) {
     var keep by rememberSaveable { mutableStateOf(false) }
     AlertDialog(
+        properties = vaultDialogProperties(),
         onDismissRequest = onDismiss,
         title = { Text(if (count == 1) "Drop into $destination" else "Drop $count items into $destination") },
         text = {

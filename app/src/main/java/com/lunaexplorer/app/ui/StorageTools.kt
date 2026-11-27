@@ -77,12 +77,13 @@ class StorageTools(
         if (entries.isEmpty()) message("Nothing to remove") else delete(entries)
     }
 
-    fun deleteFiles(paths: List<String>) {
+    fun deleteFiles(paths: List<String>, confirm: ((List<Entry>) -> Unit)? = null) {
         scope.launch {
-            deleteEntries(paths.mapNotNull { path ->
+            val entries = paths.mapNotNull { path ->
                 val ref = resolver.refFor(path) ?: return@mapNotNull null
                 runCatching { graph.providers.provider(ref).stat(ref) }.getOrNull()
-            })
+            }
+            if (confirm != null && entries.isNotEmpty()) confirm(entries) else deleteEntries(entries)
         }
     }
 

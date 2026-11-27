@@ -20,6 +20,104 @@ class OperationEngineTest {
     private fun request(source: NodeRef, type: OperationType = OperationType.COPY, policy: ConflictPolicy = ConflictPolicy.ASK) =
         OperationRequest(type = type, sources = listOf(source), destination = destination, conflictPolicy = policy)
 
+    @Test fun `vault transfers require a decision before either side changes`() = runBlocking {
+        val vault = MemoryStorageProvider("${VAULT_PROVIDER_PREFIX}test")
+        val source = storage.file(sourceFolder, "note", "secret")
+        val engine = OperationEngine(ProviderRegistry(listOf(storage, vault)))
+        val move = request(source, OperationType.MOVE).copy(destination = vault.root)
+        try {
+            engine.run(move)
+            fail("An unconfirmed move reached the vault")
+        } catch (failure: StorageException) {
+            assertEquals(StorageError.PERMISSION, failure.reason)
+        }
+        assertTrue(storage.exists(source))
+        assertNull(vault.childRef(vault.root, "note"))
+        assertTrue(engine.run(move.copy(vaultConfirmed = true)).successful)
+    }
+
+    @Test fun `vault import overwrites sources only after the verified file is published`() = runBlocking {
+        val vault = MemoryStorageProvider("${VAULT_PROVIDER_PREFIX}test")
+        val source = storage.file(sourceFolder, "original", "contents")
+        val eraser = object : StorageProvider by storage, OverwriteDeletion {
+            override suspend fun checkOverwrite(entry: Entry) = Unit
+            override suspend fun overwriteAndDelete(entry: Entry, expectedDigest: ByteArray?, active: () -> Boolean) {
+                assertNotNull(expectedDigest)
+                assertEquals("contents", vault.text(requireNotNull(vault.childRef(vault.root, "original"))))
+                storage.delete(entry.ref)
+            }
+        }
+        val engine = OperationEngine(ProviderRegistry(listOf(eraser, vault)))
+        val move = request(source, OperationType.MOVE).copy(destination = vault.root, vaultConfirmed = true, overwriteSource = true)
+        vault.commitFailure = StorageError.IO
+        assertFalse(engine.run(move).successful)
+        assertTrue(storage.exists(source))
+        vault.commitFailure = null
+        assertTrue(engine.run(move).successful)
+        assertFalse(storage.exists(source))
+    }
+
+    @Test fun `a vault locking after publication keeps the source`() = runBlocking {
+        val vault = MemoryStorageProvider("${VAULT_PROVIDER_PREFIX}test")
+        val source = storage.file(sourceFolder, "note", "content")
+        var locked = false
+        val checked = object : StorageProvider by vault {
+            override suspend fun stat(ref: NodeRef): Entry {
+                if (locked) throw StorageException(StorageError.AUTH, "Vault locked")
+                return vault.stat(ref)
+            }
+        }
+        val engine = OperationEngine(ProviderRegistry(listOf(storage, checked)))
+        val result = engine.run(request(source, OperationType.MOVE).copy(destination = vault.root, vaultConfirmed = true)) {
+            if (it is OperationEvent.Journal && it.phase == JournalPhase.DELETING_SOURCE) locked = true
+        }
+        assertFalse(result.successful)
+        assertEquals("content", vault.text(requireNotNull(vault.childRef(vault.root, "note"))))
+        assertEquals("content", storage.text(source))
+    }
+
+    @Test fun `a changed published vault child keeps the original child on a move`() = runBlocking {
+        val vault = MemoryStorageProvider("${VAULT_PROVIDER_PREFIX}test")
+        val folder = storage.folder(sourceFolder, "folder")
+        val original = storage.file(folder, "note", "content")
+        val engine = OperationEngine(ProviderRegistry(listOf(storage, vault)))
+        val result = engine.run(request(folder, OperationType.MOVE).copy(destination = vault.root, vaultConfirmed = true)) {
+            if (it is OperationEvent.Journal && it.phase == JournalPhase.DELETING_SOURCE && it.source == original) {
+                val published = requireNotNull(vault.childRef(vault.root, "folder"))
+                vault.openWrite(requireNotNull(vault.childRef(published, "note"))).use { output -> output.write(33) }
+            }
+        }
+        assertFalse(result.successful)
+        assertEquals("content", storage.text(original))
+    }
+
+    @Test fun `a vault cannot import a folder containing its own backing through another storage alias`() = runBlocking {
+        val vault = MemoryStorageProvider("${VAULT_PROVIDER_PREFIX}test")
+        val folder = storage.folder(sourceFolder, "download")
+        val local = object : StorageProvider by storage, LocalPathComparison {
+            override fun localPathForComparison(ref: NodeRef) = java.io.File("/storage/download")
+        }
+        val volume = object : StorageProvider by vault, LocalVaultBacking {
+            override val backingDirectory = java.io.File("/storage/download/locked")
+        }
+        val engine = OperationEngine(ProviderRegistry(listOf(local, volume)))
+        try {
+            engine.run(request(folder, OperationType.MOVE).copy(destination = vault.root, vaultConfirmed = true))
+            fail("The engine would recurse through the changing ciphertext directory")
+        } catch (failure: StorageException) {
+            assertEquals(StorageError.UNSUPPORTED, failure.reason)
+        }
+        assertNull(vault.childRef(vault.root, "download"))
+        assertTrue(storage.exists(folder))
+    }
+
+    @Test fun `overwrite requested on unsupported storage retains the original`() = runBlocking {
+        val source = storage.file(sourceFolder, "note", "secret")
+        val result = engine.run(OperationRequest(type = OperationType.DELETE, sources = listOf(source), overwriteSource = true))
+        assertEquals(StorageError.UNSUPPORTED, result.outcomes.single().error)
+        assertEquals("secret", storage.text(source))
+    }
+
     @Test fun copyVerifiesBytesAndKeepsSource() = runBlocking {
         val source = storage.file(sourceFolder, "notes.txt", "trustworthy data")
         val events = mutableListOf<OperationEvent>()

@@ -1,5 +1,7 @@
 package com.lunaexplorer.app.ui
 
+import com.lunaexplorer.app.playback.VaultMediaDiagnostics
+import com.lunaexplorer.app.playback.MAX_SUBTITLE_BYTES
 import android.net.Uri
 import android.media.AudioManager
 import android.os.PowerManager
@@ -113,10 +115,10 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.lunaexplorer.app.storage.formatDuration
 import com.lunaexplorer.app.model.VideoExitBehavior
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.media3.ui.PlayerView
@@ -137,7 +139,8 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
     val video = entry.mimeType.startsWith("video/")
     val activity = LocalActivity.current
     val pip = LocalPictureInPicture.current
-    val pipOn = video && pip?.supported == true
+    val privateMedia = entry.ref.isVaultEntry
+    val pipOn = !privateMedia && video && pip?.supported == true
     val inPip = pip?.active == true
     var manualBackground by rememberSaveable(entry.ref) { mutableStateOf(false) }
     val videoExit = browserState.preferences.videoExitBehavior
@@ -159,39 +162,45 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
     var seekPosition by remember(entry.ref) { mutableLongStateOf(0L) }
     val nearby = remember(entry.ref) {
         viewModel.siblingsOf(entry) { it.ref == entry.ref || isSubtitleFile(it.name) }
-            .filter { it.ref != entry.ref && isSubtitleFile(it.name) }
+            .filter {
+                it.ref != entry.ref && isSubtitleFile(it.name) && if (privateMedia) {
+                    it.ref.provider == entry.ref.provider && (it.size ?: -1L) in 1..MAX_SUBTITLE_BYTES
+                } else !it.ref.isVaultEntry
+            }
     }
 
     LaunchedEffect(entry.ref) {
-        var session: MediaPlayback? = null
-        val directory = File(context.cacheDir, "subtitles/${UUID.randomUUID()}")
-        try {
-            val source = withContext(Dispatchers.IO) {
-                viewModel.files.playbackSource(entry)
-            }
-            val opened = MediaPlayback(context, source, directory, entry.name)
-            session = opened
-            viewModel.takePlayback(entry.ref)?.let { opened.startAt(it) }
-            playback = opened
-            awaitCancellation()
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            failure = error.message ?: "This file could not be played"
-        } catch (error: LinkageError) {
-            failure = "The media player is unavailable on this device"
-        } finally {
-            playback = null
-            val open = session
-            if (open != null) {
-                // A recreation only: this ViewModel survives one, and the same viewer comes back.
-                if (activity?.isChangingConfigurations == true) {
-                    open.refreshPosition()
-                    viewModel.rememberPlayback(PlaybackResume(entry.ref, open.position, open.playing))
+        VaultMediaDiagnostics.protect(privateMedia) {
+            var session: MediaPlayback? = null
+            val directory = File(context.cacheDir, "subtitles/${UUID.randomUUID()}")
+            try {
+                val source = withContext(Dispatchers.IO) {
+                    viewModel.files.playbackSource(entry)
                 }
-                open.close()
-            } else withContext(NonCancellable + Dispatchers.IO) {
-                directory.deleteRecursively()
+                val opened = MediaPlayback(context, source, directory, entry.name)
+                session = opened
+                viewModel.takePlayback(entry.ref)?.let { opened.startAt(it) }
+                playback = opened
+                viewModel.awaitViewerClose(entry.ref)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                failure = error.message ?: "This file could not be played"
+            } catch (error: LinkageError) {
+                failure = "The media player is unavailable on this device"
+            } finally {
+                playback = null
+                val open = session
+                if (open != null) {
+                    // A recreation only: this ViewModel survives one, and the same viewer comes back.
+                    if (activity?.isChangingConfigurations == true) {
+                        open.refreshPosition()
+                        viewModel.rememberPlayback(PlaybackResume(entry.ref, open.position, open.playing))
+                    }
+                    open.close()
+                } else withContext(NonCancellable + Dispatchers.IO) {
+                    directory.deleteRecursively()
+                }
             }
         }
     }
@@ -417,7 +426,9 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
             contentAlignment = Alignment.Center) {
             if (player != null && video) {
                 AndroidView(
-                    factory = { PlayerView(it) },
+                    factory = { context -> PlayerView(context).apply {
+                        if (privateMedia) (videoSurfaceView as? android.view.SurfaceView)?.setSecure(true)
+                    } },
                     modifier = Modifier.fillMaxSize().testTag("playerSurface"),
                     update = { view ->
                         player.attach(view)
@@ -593,7 +604,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                             ViewerBar(entry.name, onDismiss, entry = entry, viewModel = viewModel,
                                 onOverlayVisibilityChange = { overflowOpen = it },
                                 menuItems = { dismissMenu ->
-                                    DropdownMenuItem(text = { Text("Cut video") },
+                                    if (!privateMedia) DropdownMenuItem(text = { Text("Cut video") },
                                         leadingIcon = { Icon(Icons.Outlined.ContentCut, null) },
                                         enabled = player != null && player.seekable && player.duration > 0 &&
                                             !player.buffering && player.failure == null,
@@ -678,6 +689,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
     if (player != null && trackDialog && !inPip) {
         AlertDialog(
             onDismissRequest = { trackDialog = false },
+            properties = vaultDialogProperties(),
             title = { Text(if (video) "Audio and subtitles" else "Audio track") },
             text = {
                 Column(Modifier.fillMaxWidth().heightIn(max = 440.dp).fastVerticalScroll(rememberScrollState()),
@@ -720,7 +732,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                         Text("Negative shows subtitles earlier; positive shows them later.", style = MaterialTheme.typography.bodySmall)
                         if (player.subtitleDelayMs != 0L) TextButton(onClick = { player.setSubtitleDelay(0L) }) { Text("Reset timing") }
                         HorizontalDivider(Modifier.padding(vertical = 8.dp))
-                        OutlinedButton(onClick = { subtitlePicker.launch(arrayOf("*/*")) }, enabled = !subtitleBusy) {
+                        if (!privateMedia) OutlinedButton(onClick = { subtitlePicker.launch(arrayOf("*/*")) }, enabled = !subtitleBusy) {
                             Text("Choose subtitle file")
                         }
                         Text("SRT, WebVTT, TTML and ASS/SSA", style = MaterialTheme.typography.bodySmall)
@@ -730,7 +742,9 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                             Text("Subtitle files in this folder", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall)
                             nearby.forEach { subtitle ->
                                 TextButton(onClick = {
-                                    loadSubtitle(subtitle.name) { directory ->
+                                    if (subtitle.ref.isVaultEntry) {
+                                        trackMessage = if (player.addSubtitle(subtitle)) "Loaded ${subtitle.name}" else "This subtitle file could not be loaded"
+                                    } else loadSubtitle(subtitle.name) { directory ->
                                         viewModel.files.readBytes(subtitle, MAX_SUBTITLE_BYTES).getOrThrow().inputStream()
                                             .use { copySubtitle(it, subtitle.name, directory) }
                                     }

@@ -122,7 +122,7 @@ class KeystoreVaultKeys(private val context: Context) : VaultKeys {
             if (iv == null) init(mode, key(locked)) else init(mode, key(locked), GCMParameterSpec(TAG_BITS, iv))
         }
 
-    private fun key(locked: Boolean): SecretKey {
+    @Synchronized private fun key(locked: Boolean): SecretKey {
         val alias = if (locked) LOCKED_ALIAS else OPEN_ALIAS
         (keystore().getKey(alias, null) as? SecretKey)?.let { return it }
         val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -153,7 +153,7 @@ class KeystoreVaultKeys(private val context: Context) : VaultKeys {
 
     override fun keyIsGone(error: Throwable): Boolean = error is KeyPermanentlyInvalidatedException
 
-    override fun discardLockedKey() {
+    @Synchronized override fun discardLockedKey() {
         runCatching { keystore().deleteEntry(LOCKED_ALIAS) }
     }
 

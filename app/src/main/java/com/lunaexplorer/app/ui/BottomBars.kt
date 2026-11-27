@@ -212,7 +212,23 @@ internal fun SelectionBar(
     val browsable = single != null && LocalArchives.current?.canBrowse(single) == true
     val insideArchive = viewModel.insideArchive()
     val readable = { entry: Entry -> entry.directory || Capability.READ in entry.capabilities }
+    val movable = entries.isNotEmpty() && entries.all { Capability.DELETE in it.capabilities && readable(it) }
     val shareable = single != null && !single.directory && Capability.READ in single.capabilities
+    val vaultSelection = entries.any { it.ref.isVaultEntry }
+    val sourceVault = entries.firstOrNull()?.ref?.takeIf { first ->
+        first.isVaultEntry && entries.all { it.ref.provider == first.provider }
+    }?.provider
+    var movingToVault by remember(state.selected, state.tab?.id) { mutableStateOf(false) }
+    if (movingToVault && sourceVault != null) {
+        FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = { movingToVault = false },
+            sourceVault = sourceVault) { folder, _ ->
+            movingToVault = false
+            val unlocked = viewModel.unlockedFileVaults.value
+            if (movable && sourceVault in unlocked && folder.ref.provider in unlocked && folder.ref.provider != sourceVault) {
+                viewModel.dropInto(entries, folder.ref, move = true)
+            }
+        }
+    }
     var more by remember { mutableStateOf(false) }
     Surface(color = MaterialTheme.colorScheme.secondaryContainer, tonalElevation = 3.dp) {
         Column {
@@ -242,10 +258,11 @@ internal fun SelectionBar(
                         onClick = { viewModel.operations.copySelection(false) })
                 }
                 BarAction(Icons.AutoMirrored.Outlined.DriveFileMove, "Move",
-                    enabled = entries.isNotEmpty() && entries.all { Capability.DELETE in it.capabilities && readable(it) },
+                    enabled = movable,
                     onClick = { viewModel.operations.copySelection(true) })
-                BarAction(Icons.Outlined.Share, "Share",
-                    enabled = shareable, onClick = { single?.let { actions.open(it, true) } })
+                BarAction(Icons.Outlined.Share, "Share", enabled = shareable, onClick = {
+                    single?.let { if (it.ref.isVaultEntry) viewModel.requestVaultShare(it) else actions.open(it, true) }
+                })
                 BarAction(Icons.Outlined.Edit, "Rename",
                     enabled = entries.isNotEmpty() && entries.all { Capability.RENAME in it.capabilities },
                     onClick = onRename)
@@ -260,6 +277,11 @@ internal fun SelectionBar(
         val close = { more = false }
         BottomSheet(onDismiss = close, expanded = true) {
           Column(Modifier.fastVerticalScroll(rememberScrollState())) {
+            if (sourceVault != null) {
+                SheetAction(Icons.AutoMirrored.Outlined.DriveFileMove, "Move to vault…", enabled = movable) {
+                    close(); movingToVault = true
+                }
+            }
             if (insideArchive) {
                 SheetAction(Icons.Outlined.ContentCopy, "Copy", "Take a copy somewhere else",
                     enabled = entries.isNotEmpty() && entries.all(readable)) {
@@ -268,7 +290,7 @@ internal fun SelectionBar(
             }
             SheetAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open", "Choose an app, or another type",
                 enabled = shareable) { close(); single?.let(onOpenAs) }
-            SheetAction(Icons.Outlined.ContentPaste, "Copy to clipboard", "To paste into another app",
+            if (!vaultSelection) SheetAction(Icons.Outlined.ContentPaste, "Copy to clipboard", "To paste into another app",
                 enabled = entries.isNotEmpty() && entries.all { !it.directory && Capability.READ in it.capabilities }) {
                 close(); viewModel.files.copyToClipboard(entries); viewModel.clearSelection()
             }
@@ -280,8 +302,13 @@ internal fun SelectionBar(
                 SheetAction(Icons.Outlined.Unarchive, "Extract", "Unpack it, here or somewhere you choose",
                     enabled = extractable) { close(); onExtract() }
             }
-            SheetAction(Icons.Outlined.FolderZip, "Look inside", "Browse it without unpacking it",
+            if (!vaultSelection) SheetAction(Icons.Outlined.FolderZip, "Look inside", "Browse it without unpacking it",
                 enabled = browsable) { close(); single?.let { viewModel.browseArchive(it) } }
+            if (viewModel.operations.canOverwriteEntries(entries)) {
+                SheetAction(Icons.Outlined.DeleteForever, "Overwrite then delete") {
+                    close(); viewModel.requestDelete(entries, overwrite = true)
+                }
+            }
             SheetAction(Icons.Outlined.Info, "Properties", "Size, dates and everything else known",
                 enabled = entries.isNotEmpty()) { close(); onProperties() }
             Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))

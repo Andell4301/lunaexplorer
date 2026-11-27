@@ -159,6 +159,24 @@ object DeviceStorage {
         return intent
     }
 
+    internal fun pathForExternalDocument(context: Context, uri: Uri): File? {
+        if (uri.authority != EXTERNAL_AUTHORITY) return null
+        val doc = DocumentsContract.getDocumentId(uri)
+        val delimiter = doc.indexOf(':')
+        if (delimiter < 0) return null
+        val volume = doc.substring(0, delimiter)
+        val relative = doc.substring(delimiter + 1)
+        if (relative.startsWith('/') || relative.split('/').any { it == ".." || it == "." }) return null
+        val base = when (volume) {
+            "primary" -> Environment.getExternalStorageDirectory()
+            "home" -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+            else -> volumes(context, includeDeviceRoot = false).firstOrNull {
+                it.id.equals("volume-$volume", ignoreCase = true)
+            }?.path
+        } ?: return null
+        return File(base, relative)
+    }
+
     private fun externalDocumentId(absolutePath: String?): String? {
         val primary = runCatching { Environment.getExternalStorageDirectory()?.canonicalPath }.getOrNull() ?: return null
         val raw = absolutePath ?: return "primary:"

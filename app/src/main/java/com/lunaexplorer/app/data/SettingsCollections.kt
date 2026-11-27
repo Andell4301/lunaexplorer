@@ -2,6 +2,8 @@ package com.lunaexplorer.app.data
 
 import com.lunaexplorer.app.model.*
 import com.lunaexplorer.app.storage.MediaCategory
+import com.lunaexplorer.app.storage.VaultPasswordTransfer
+import com.lunaexplorer.app.storage.vaultPasswordFolderId
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
@@ -14,6 +16,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 
 internal fun interface PathCheck {
     fun exists(path: String): Boolean
@@ -23,6 +26,76 @@ internal fun interface PathCheck {
 internal var transferPathCheck: PathCheck = PathCheck { true }
 
 private val codec = TransferCodec.json
+
+private val vaultSettingsKey = Regex("[a-z0-9-]+:[a-f0-9]{64}")
+
+private fun readThumbnailOverrides(json: JsonElement): Map<String, Int>? {
+    val values = json as? JsonObject ?: return null
+    return values.mapValues { (key, value) ->
+        if (!vaultSettingsKey.matches(key)) return null
+        (value as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull?.takeIf { it >= 0 } ?: return null
+    }
+}
+
+internal fun vaultThumbnailOverrides() = TransferUnit(
+    id = "vaults.thumbnailOverrides", page = "Vaults", label = "Per-vault thumbnail limits", claims = setOf("vaultThumbnailOverrides"),
+    read = { source -> source.preferences.vaultThumbnailOverrides.takeIf { it.isNotEmpty() }?.let { limits ->
+        JsonObject(limits.mapValues { JsonPrimitive(it.value) })
+    } },
+    items = { json, _ -> readThumbnailOverrides(json).orEmpty().map { (id, limit) ->
+        TransferItem(id, vaultSettingsLabel(id), if (limit == 0) "Off" else "$limit MB", probe = "")
+    } },
+    write = { value, source ->
+        val limits = readThumbnailOverrides(value.json)
+        if (limits == null) TransferWrite.Refused("Invalid vault thumbnail limits")
+        else TransferWrite.Applied(source.copy(preferences = source.preferences.copy(
+            vaultThumbnailOverrides = source.preferences.vaultThumbnailOverrides + limits.filterKeys(value::keeps))))
+    },
+)
+
+internal const val VAULT_PASSWORDS = "vaults.passwords"
+
+private val VaultPasswordTransfer.itemKey: String get() = "$format:$folderId"
+
+internal fun vaultPasswords() = TransferUnit(
+    id = VAULT_PASSWORDS, page = "Vaults", label = "Saved vault passwords", sensitive = true,
+    claims = setOf("fileVaultPasswords"), mayHold = { it.hasVaultPasswords },
+    read = { source -> source.vaultPasswords.takeIf { it.isNotEmpty() }?.let {
+        codec.encodeToJsonElement(ListSerializer(VaultPasswordTransfer.serializer()), it)
+    } },
+    items = { json, source ->
+        val labels = (source.bookmarks + source.homeBookmarks).mapNotNull { bookmark ->
+            val path = (bookmark.destination as? Destination.Vault)?.backingPath ?: return@mapNotNull null
+            vaultPasswordFolderId(path)?.let { it to bookmark.title }
+        }.toMap()
+        readVaultPasswords(json).orEmpty().map { record ->
+            val identity = "${record.format} · ${record.folderId.take(12)}"
+            val label = labels[record.folderId]
+            TransferItem(record.itemKey, label ?: identity, if (label == null) "" else identity, probe = "")
+        }
+    },
+    write = { value, source ->
+        val incoming = readVaultPasswords(value.json)
+        if (incoming == null) TransferWrite.Refused("Invalid saved vault credentials")
+        else {
+            val merged = (source.vaultPasswords + incoming.filter { value.keeps(it.itemKey) })
+                .associateBy { it.itemKey }.values.toList()
+            TransferWrite.Applied(source.copy(vaultPasswords = merged))
+        }
+    },
+)
+
+private fun readVaultPasswords(json: JsonElement): List<VaultPasswordTransfer>? {
+    val rows = json as? JsonArray ?: return null
+    val keys = mutableSetOf<String>()
+    return rows.map { row ->
+        fun field(name: String) = row.primitiveField(name)?.takeIf { it.isString }?.content
+        val record = VaultPasswordTransfer(field("format") ?: return null, field("folderId") ?: return null,
+            field("configDigest") ?: return null, field("password") ?: return null)
+        if (!record.valid() || !keys.add(record.itemKey)) return null
+        record
+    }
+}
 
 internal fun storedProcedures() = TransferUnit(
     id = "procedures.saved", page = "Stored procedures", label = "Stored procedures",
@@ -68,12 +141,16 @@ internal fun bookmarks(id: String, label: String, list: BookmarkList) = Transfer
     },
     items = { json, _ ->
         decode(json, Bookmark.serializer()).map { bookmark ->
-            val path = (bookmark.destination as? Destination.Place)?.path
+            val path = when (val destination = bookmark.destination) {
+                is Destination.Place -> destination.path
+                is Destination.Vault -> destination.backingPath
+                else -> null
+            }
             TransferItem(
                 key = bookmark.id,
                 label = bookmark.title,
                 detail = when (val destination = bookmark.destination) {
-                    is Destination.Place -> path.orEmpty()
+                    is Destination.Place, is Destination.Vault -> path.orEmpty()
                     is Destination.Tool -> destination.screen.title
                     is Destination.Procedure -> "Stored procedure"
                 },

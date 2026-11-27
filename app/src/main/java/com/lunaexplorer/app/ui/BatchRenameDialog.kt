@@ -18,9 +18,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.core.BatchRename
 import com.lunaexplorer.core.CaseMode
+import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.RenameStep
 
@@ -41,7 +41,8 @@ fun BatchRenameDialog(
     val blocked = preview.count { it.blocked }
     val changing = preview.count { it.changed && !it.blocked }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = onDismiss, properties = vaultDialogProperties(usePlatformDefaultWidth = false),
+        content = vaultDialogContent(entries.any { it.ref.isVaultEntry }) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
@@ -134,7 +135,7 @@ fun BatchRenameDialog(
                 Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
-    }
+    })
 }
 
 @Composable

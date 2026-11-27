@@ -47,6 +47,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.app.model.SyntaxScheme
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -69,9 +70,12 @@ internal fun TextEditorScreen(
     onScheme: (SyntaxScheme) -> Unit,
     viewModel: BrowserViewModel? = null,
     copySubject: String = "manifest",
+    vaultId: String? = session.file?.ref?.takeIf { it.isVaultEntry }?.provider,
     controls: @Composable ColumnScope.() -> Unit = {},
 ) {
     val file = session.file
+    val vaultContent = vaultId != null
+    ProtectDialogOverview(vaultContent && LocalVaultScreenshots.current.block)
     val text = session.text
     val document = session.document
     val failure = session.failure
@@ -106,9 +110,12 @@ internal fun TextEditorScreen(
     }
 
     Dialog(onDismissRequest = { if (find.open) find.hide() else requestClose() },
-        properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        properties = DialogProperties(usePlatformDefaultWidth = false,
+            securePolicy = LocalVaultScreenshots.current.dialog(vaultId))) {
+        PrivateVaultContent(vaultContent) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize()) {
+                if (vaultId != null) VaultViewerLabel(vaultId)
                 ViewerBar(session.title, ::requestClose, entry = file, viewModel = viewModel,
                     // Renaming/deleting the file while its draft is open would invalidate the save.
                     fileActionsEnabled = !changed && !saving, closeOnRename = true) {
@@ -117,7 +124,7 @@ internal fun TextEditorScreen(
                     IconButton(onClick = { if (find.open) find.hide() else find.show(anchor()) }) {
                         Icon(Icons.Outlined.Search, "Find")
                     }
-                    if (file == null && document != null) {
+                    if (file == null && document != null && !vaultContent) {
                         TextButton(onClick = {
                             scope.launch {
                                 copyStatus = try {
@@ -247,6 +254,7 @@ internal fun TextEditorScreen(
         }
         if (confirmExit) {
             AlertDialog(
+                properties = vaultDialogProperties(),
                 onDismissRequest = { if (!saving) confirmExit = false },
                 title = { Text("Save changes?") },
                 text = {
@@ -268,6 +276,7 @@ internal fun TextEditorScreen(
                     }
                 },
             )
+        }
         }
     }
 }

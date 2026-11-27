@@ -6,16 +6,27 @@ import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.BrowserState
+import com.lunaexplorer.app.model.BrowserTab
+import com.lunaexplorer.app.model.Clipboard
+import com.lunaexplorer.app.model.Crumb
+import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.Screen
+import com.lunaexplorer.app.model.View
+import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.NodeRef
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -48,6 +59,38 @@ class ToolUiRegressionTest {
         PathBar(state, harness.viewModel, wide = false, onMenu = {}, onSearch = {},
             onView = {}, onFilter = {}, onPinPath = {}, onAddBookmarkPath = onBookmark,
             onCreate = {}, onNewFile = {}, onProperties = {}, onGoToPath = {}, onSystemBrowser = {})
+    }
+
+    @Test fun `the folder header shows when a vault can be captured`() {
+        listed()
+        val local = harness.state
+        val ref = NodeRef("vault-work", "root")
+        val tab = BrowserTab(history = listOf(Location(listOf(Crumb(ref, "Work")))))
+        val vault = local.copy(tabs = listOf(tab), activeTabId = tab.id, view = View.Folder(ref, listingRef = ref))
+        var state by mutableStateOf(vault)
+        var policy by mutableStateOf(VaultScreenshots())
+        compose.setContent {
+            val window = if (policy.secureBrowser(state)) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
+            CompositionLocalProvider(LocalVaultScreenshots provides policy, LocalVaultWindowPolicy provides window) {
+                MaterialTheme { Header(state) }
+            }
+        }
+
+        val indicator = compose.onNodeWithText("Screenshots allowed", substring = true)
+        indicator.assertDoesNotExist()
+        compose.runOnIdle { policy = VaultScreenshots(allowed = ref.provider) }
+        indicator.assertIsDisplayed()
+        compose.runOnIdle {
+            state = vault.copy(clipboard = Clipboard(listOf(Entry(NodeRef("vault-other", "entry"), "Other", false)), move = false))
+        }
+        indicator.assertDoesNotExist()
+        compose.runOnIdle {
+            policy = VaultScreenshots(block = false)
+            state = vault.copy(preferences = vault.preferences.copy(blockVaultScreenshots = false))
+        }
+        indicator.assertIsDisplayed()
+        compose.runOnIdle { state = local }
+        indicator.assertDoesNotExist()
     }
 
     @Test fun `tool page menus retain bookmarks and tabs without hidden-folder actions`() {

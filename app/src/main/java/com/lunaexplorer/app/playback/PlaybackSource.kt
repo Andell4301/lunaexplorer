@@ -5,24 +5,39 @@ import android.net.Uri
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.isVaultEntry
 import java.nio.channels.SeekableByteChannel
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal class PlaybackSource(
+internal class PlaybackSource private constructor(
     val uri: Uri,
     val dataSources: DataSource.Factory,
-    val openChannel: (suspend () -> SeekableByteChannel?)? = null,
+    val openChannel: (suspend () -> SeekableByteChannel?)?,
+    private val sidecars: MutableMap<Uri, NodeRef>,
+    val vaultId: String?,
 ) {
+    constructor(uri: Uri, dataSources: DataSource.Factory, openChannel: (suspend () -> SeekableByteChannel?)? = null) :
+        this(uri, dataSources, openChannel, ConcurrentHashMap(), null)
+
+    fun subtitleUri(ref: NodeRef): Uri = Uri.Builder().scheme("luna-subtitle").authority("playback")
+        .appendPath(UUID.randomUUID().toString()).build().also { sidecars[it] = ref }
+
     companion object {
         fun create(context: Context, providers: ProviderRegistry, entry: Entry): PlaybackSource {
             val provider = providers.provider(entry.ref)
             // A content URI would route back through Luna's own kernel proxy descriptor.
-            val uri = Uri.Builder().scheme("luna-media").authority("playback").appendPath(entry.name).build()
-            val storage = DataSource.Factory { StorageDataSource(provider, entry.ref) }
-            return PlaybackSource(uri, DefaultDataSource.Factory(context.applicationContext, storage)) {
-                provider.openChannel(entry.ref)
-            }
+            val vaultId = entry.ref.provider.takeIf { entry.ref.isVaultEntry }
+            val item = if (vaultId != null) "vault" else entry.name
+            val uri = Uri.Builder().scheme("luna-media").authority("playback").appendPath(item).build()
+            val sidecars = ConcurrentHashMap<Uri, NodeRef>()
+            val storage = DataSource.Factory { StorageDataSource(provider, entry.ref, sidecars, uri.takeIf { vaultId != null }) }
+            val sources = if (vaultId != null) storage else DefaultDataSource.Factory(context.applicationContext, storage)
+            return PlaybackSource(uri, sources,
+                { provider.openChannel(entry.ref) }, sidecars, vaultId)
         }
     }
 }

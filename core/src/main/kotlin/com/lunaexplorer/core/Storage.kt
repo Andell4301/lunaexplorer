@@ -1,9 +1,13 @@
 package com.lunaexplorer.core
 
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.channels.SeekableByteChannel
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -23,6 +27,10 @@ import kotlinx.serialization.Serializable
 /** Opaque, provider-owned identity. Callers must never interpret [key] as a path. */
 @Serializable
 data class NodeRef(val provider: String, val key: String)
+
+// A reference must retain its privacy rules even after its provider is unregistered.
+const val VAULT_PROVIDER_PREFIX = "vault-"
+val NodeRef.isVaultEntry: Boolean get() = provider.startsWith(VAULT_PROVIDER_PREFIX)
 
 /**
  * [ATOMIC_REPLACE] and [REPLACE] are declared on the parent folder and describe how it can publish
@@ -113,6 +121,56 @@ interface BudgetedReads {
     suspend fun openChannel(ref: NodeRef, budget: ReadBudget): SeekableByteChannel? = null
 }
 
+interface OverwriteDeletion {
+    suspend fun checkOverwrite(entry: Entry)
+    suspend fun overwriteAndDelete(entry: Entry, expectedDigest: ByteArray?, active: () -> Boolean = { true })
+}
+
+interface LocalVaultBacking {
+    val backingDirectory: java.io.File?
+    val vaultSettingsId: String? get() = null
+    val acceptsOperations: Boolean get() = backingDirectory != null
+}
+
+interface LocalPathComparison {
+    fun localPathForComparison(ref: NodeRef): java.io.File?
+}
+
+fun ProviderRegistry.protectVaultBacking(ref: NodeRef, includesChildren: Boolean = false) {
+    val volumes = vaultBackingDirectories()
+    if (volumes.isEmpty()) return
+    val storage = provider(ref)
+    val local = when (storage) {
+        is PathAddressable -> storage.shownPathOf(ref)?.let { java.io.File(it) }
+        is LocalPathComparison -> storage.localPathForComparison(ref)
+        else -> null
+    } ?: return
+    val path = local.canonicalFile.toPath()
+    for (volume in volumes) {
+        val backing = volume.canonicalFile.toPath()
+        if (backing.containsVaultPath(path) || (includesChildren && path.containsVaultPath(backing))) {
+            throw StorageException(StorageError.UNSUPPORTED, "Close the vault before operating on its encrypted storage")
+        }
+    }
+}
+
+// Case-folded volumes and alternate mount points can keep different canonical names for the same directory.
+private fun Path.containsVaultPath(candidate: Path): Boolean {
+    if (candidate.startsWith(this)) return true
+    val key = try { Files.readAttributes(this, BasicFileAttributes::class.java).fileKey() } catch (_: IOException) { return false }
+    var ancestor: Path? = candidate
+    while (ancestor != null) {
+        try {
+            val other = Files.readAttributes(ancestor, BasicFileAttributes::class.java).fileKey()
+            if (if (key != null && other != null) key == other else Files.isSameFile(this, ancestor)) return true
+        } catch (_: IOException) {
+            // A new destination can still have an existing parent inside the vault.
+        }
+        ancestor = ancestor.parent
+    }
+    return false
+}
+
 /** A provider that can give everything under a folder for less than a walk of its folders would cost. */
 interface DeepListing {
     /**
@@ -129,10 +187,15 @@ interface CachedListings {
     suspend fun cachedBytes(): Long
 }
 
+enum class StorageCall { OPEN, STAT, LIST, CREATE, RENAME, DELETE, READ, WRITE, CLOSE }
+
+data class StorageErrno(val call: StorageCall, val number: Int)
+
 class StorageException(
     val reason: StorageError,
     message: String,
     cause: Throwable? = null,
+    val errno: StorageErrno? = null,
 ) : IOException(message, cause)
 
 // Journals backup addresses and their disposition, including before network mutations with uncertain outcomes.
@@ -226,7 +289,7 @@ interface DeferredWrites {
  * Coroutine context element identifying one run. A [DeferredWrites] provider reads it to keep each
  * run's pending writes separate. A write made outside any run is applied immediately.
  */
-class StorageRun : AbstractCoroutineContextElement(StorageRun) {
+class StorageRun(val sourcesContainVaultData: Boolean = false) : AbstractCoroutineContextElement(StorageRun) {
     companion object Key : CoroutineContext.Key<StorageRun>
 }
 
@@ -241,6 +304,7 @@ class KeepVersions : AbstractCoroutineContextElement(KeepVersions) {
 
 class ProviderRegistry(providers: List<StorageProvider>) {
     private val registered = CopyOnWriteArrayList(providers)
+    private val reservedBackings = mutableSetOf<File>()
     val all: List<StorageProvider> get() = registered.toList()
     fun provider(ref: NodeRef): StorageProvider = registered.firstOrNull { it.id == ref.provider }
         ?: throw StorageException(StorageError.DISCONNECTED, "Storage provider '${ref.provider}' is unavailable")
@@ -249,6 +313,24 @@ class ProviderRegistry(providers: List<StorageProvider>) {
         registered.removeAll { it.id == provider.id }
         registered.add(provider)
     }
+
+    fun unregister(provider: StorageProvider) { registered.remove(provider) }
+
+    internal fun vaultBackingDirectories(): Set<File> = synchronized(reservedBackings) {
+        registered.filterIsInstance<LocalVaultBacking>().mapNotNullTo(reservedBackings.toMutableSet()) { it.backingDirectory }
+    }
+
+    fun reserveVaultBacking(directory: File) = synchronized(reservedBackings) {
+        val path = directory.canonicalFile.toPath()
+        check(vaultBackingDirectories().none {
+            val other = it.canonicalFile.toPath()
+            path.containsVaultPath(other) || other.containsVaultPath(path)
+        }) { "This folder overlaps an open vault" }
+        reservedBackings.add(directory)
+        Unit
+    }
+
+    fun releaseVaultBacking(directory: File) = synchronized(reservedBackings) { reservedBackings.remove(directory) }
     /**
      * Collects roots concurrently, with a separate deadline for each provider. Results keep
      * registration order; a slow or failed provider contributes nothing.

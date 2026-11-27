@@ -9,6 +9,7 @@ import androidx.media3.datasource.TransferListener
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.StorageProvider
 import java.io.ByteArrayInputStream
 import java.io.EOFException
@@ -22,6 +23,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -32,8 +34,49 @@ class StorageDataSourceTest {
     private val uri = Uri.parse("luna-media:current")
     private val bytes = "0123456789".toByteArray()
 
+    @Test fun `a vault sidecar reads its provider without exporting a URI or opening the movie`() = kotlinx.coroutines.runBlocking {
+        val vault = MemoryStorageProvider("vault-test")
+        val movie = vault.file(vault.root, "movie.mp4", "movie")
+        val captions = vault.file(vault.root, "captions.vtt", "captions")
+        var enlarged = false
+        val provider = object : StorageProvider by vault {
+            override suspend fun stat(ref: NodeRef) = vault.stat(ref).let {
+                if (enlarged && ref == captions) it.copy(size = MAX_SUBTITLE_BYTES + 1) else it
+            }
+        }
+        val playback = PlaybackSource.create(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider)), vault.stat(movie))
+        val uri = playback.subtitleUri(captions)
+        val source = playback.dataSources.createDataSource()
+        try {
+            source.open(DataSpec(uri))
+            val buffer = ByteArray(8)
+            assertEquals(8, source.read(buffer, 0, buffer.size))
+            assertEquals("captions", buffer.decodeToString())
+        } finally {
+            source.close()
+        }
+        enlarged = true
+        assertThrows(IOException::class.java) { source.open(DataSpec(uri)) }
+        source.close()
+    }
+
     private fun spec(position: Long = 0, length: Long = C.LENGTH_UNSET.toLong()) =
         DataSpec.Builder().setUri(uri).setPosition(position).setLength(length).build()
+
+    @Test fun `a vault player rejects unregistered resources before consulting Android's URI handlers`() = kotlinx.coroutines.runBlocking {
+        val vault = MemoryStorageProvider("vault-test")
+        val movie = vault.file(vault.root, "movie.mp4", "movie")
+        val playback = PlaybackSource.create(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(vault)), vault.stat(movie))
+        val source = playback.dataSources.createDataSource()
+        try {
+            assertThrows(IOException::class.java) { source.open(DataSpec(Uri.parse("data:text/plain,outside"))) }
+            assertThrows(IOException::class.java) { source.open(DataSpec(Uri.parse("luna-subtitle://playback/unknown"))) }
+            source.open(DataSpec(playback.uri))
+            val bytes = ByteArray(5)
+            assertEquals(5, source.read(bytes, 0, bytes.size))
+            assertEquals("movie", bytes.decodeToString())
+        } finally { source.close() }
+    }
 
     private class Channel(private val bytes: ByteArray) : SeekableByteChannel {
         var offset = 0L

@@ -35,6 +35,10 @@ data class B2Auth(
 
 data class B2BucketInfo(val id: String, val name: String)
 
+class B2UploadSource(val length: Long, val sha1: String?, val open: () -> InputStream) {
+    constructor(file: File) : this(file.length(), null, { file.inputStream() })
+}
+
 // B2 keys are whole object names; delimiters produce common prefixes separately from objects.
 interface B2Bucket {
     /** One page of current versions. [after] is the previous page's [B2Page.next]. */
@@ -47,11 +51,15 @@ interface B2Bucket {
     fun open(item: B2Item, from: Long = 0): InputStream
     fun openReader(item: B2Item): B2Reader
     /** Uploads the whole of [source] as one object of at most 5 GB. */
-    fun upload(key: String, source: File, modified: Long?, contentType: String): B2Item
+    fun upload(key: String, source: File, modified: Long?, contentType: String): B2Item =
+        upload(key, B2UploadSource(source), modified, contentType)
+    fun upload(key: String, source: B2UploadSource, modified: Long?, contentType: String): B2Item
     /** Returns the large file's id, which the part calls and [finishLarge] take. */
     fun startLarge(key: String, modified: Long?, contentType: String): String
     /** Uploads the whole of [source] as part [number], counted from 1. Returns the part's SHA-1. */
-    fun uploadPart(largeFileId: String, number: Int, source: File): String
+    fun uploadPart(largeFileId: String, number: Int, source: File): String =
+        uploadPart(largeFileId, number, B2UploadSource(source))
+    fun uploadPart(largeFileId: String, number: Int, source: B2UploadSource): String
     fun finishLarge(largeFileId: String, partSha1s: List<String>): B2Item
     /** An unfinished large file is stored, and billed, until cancelled. */
     fun cancelLarge(largeFileId: String)

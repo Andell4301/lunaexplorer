@@ -103,7 +103,7 @@ fun SqliteScreen(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Uni
                 failure = "A database has to be a real file; this one is only reachable as a stream."
                 return@LaunchedEffect
             }
-            opened = if (forWriting) viewModel.files.openSqliteForEditing(browser, path) else browser.open(path)
+            opened = if (forWriting) viewModel.files.openSqliteForEditing(browser, entry, path) else browser.open(path)
             objects = browser.objects(opened)
             if (table == null) table = objects.firstOrNull { it.kind == "table" && it.name != "android_metadata" }?.name
                 ?: objects.firstOrNull { it.kind == "table" }?.name

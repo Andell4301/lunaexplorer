@@ -1,7 +1,6 @@
 package com.lunaexplorer.app.ui
 
 import android.content.ClipData
-import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
@@ -27,7 +26,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -37,7 +37,9 @@ import java.io.File
 import kotlin.math.sqrt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.sync.Mutex
@@ -53,12 +55,14 @@ internal data class PdfPageFrame(
     val textChunks: List<String>,
 )
 
-internal class PdfReadingFile(file: File, checkActive: () -> Unit = {}) : Closeable {
+internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, checkActive: () -> Unit = {}) : Closeable {
+    constructor(file: File, checkActive: () -> Unit = {}) :
+        this(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), checkActive)
     private val renderer: PdfRenderer
+    private var findBackport: PdfFindBackport? = null
     private var closed = false
     val pageSizes: List<IntSize>
     init {
-        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         renderer = try { PdfRenderer(descriptor) } catch (error: Throwable) { descriptor.close(); throw error }
         pageSizes = try {
             List(renderer.pageCount) { index ->
@@ -68,6 +72,19 @@ internal class PdfReadingFile(file: File, checkActive: () -> Unit = {}) : Closea
         } catch (error: Throwable) { renderer.close(); throw error }
     }
     val pageCount: Int get() = pageSizes.size
+    val canFindText: Boolean get() = Build.VERSION.SDK_INT >= 35 || hasPdfFindBackport
+
+    @Synchronized
+    fun findOnPage(index: Int, query: String): List<PdfFindMatch> {
+        check(!closed) { "The PDF has been closed." }
+        if (query.isBlank()) return emptyList()
+        if (Build.VERSION.SDK_INT >= 35) {
+            return renderer.openPage(index).use { findPdfText(it, index, query) }
+        }
+        if (!hasPdfFindBackport) return emptyList()
+        val backport = findBackport ?: openPdfFindBackport(descriptor).also { findBackport = it }
+        return backport.find(index, query)
+    }
 
     @Synchronized
     fun render(index: Int): PdfPageFrame {
@@ -99,7 +116,10 @@ internal class PdfReadingFile(file: File, checkActive: () -> Unit = {}) : Closea
     }
 
     @Synchronized override fun close() {
-        if (!closed) { closed = true; renderer.close() }
+        if (closed) return
+        closed = true
+        try { findBackport?.close() }
+        finally { renderer.close() }
     }
 }
 
@@ -113,11 +133,14 @@ internal fun PdfPages(
     modifier: Modifier,
     fullScreen: Boolean = false,
     onFullScreenChange: (Boolean) -> Unit = {},
+    findOpen: Boolean = false,
+    onCloseFind: () -> Unit = {},
 ) {
     var savedPage by rememberSaveable(pdf) { mutableIntStateOf(0) }
     val viewport = remember(pdf, preferences.pdfDirection, preferences.pdfPageLayout) {
         PdfViewportState(pdf.pageSizes, preferences.pdfDirection, preferences.pdfPageLayout, savedPage)
     }
+    val currentViewport by rememberUpdatedState(viewport)
     val page = viewport.page
     LaunchedEffect(page) { savedPage = page }
     val frames = remember(pdf) { mutableStateMapOf<Int, PdfPageFrame>() }
@@ -131,8 +154,11 @@ internal fun PdfPages(
     var pageText by remember(pdf) { mutableStateOf<Pair<Int, PdfPageFrame>?>(null) }
     var requestSerial by remember(pdf) { mutableLongStateOf(0L) }
     val selectionRequests = remember(pdf) { MutableStateFlow<PdfPageSelectionRequest?>(null) }
-    val context = LocalContext.current
-    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var query by remember(pdf, findOpen) { mutableStateOf("") }
+    val term = query
+    val find = remember(pdf, findOpen, term) { PdfFindResults(term.isNotBlank()) }
     fun clearSelection() {
         selectionRequests.value = null
         selection = null
@@ -143,12 +169,46 @@ internal fun PdfPages(
         clearSelection()
         viewport.goToPage(index)
     }
+    fun revealMatch(match: PdfFindMatch) {
+        clearSelection()
+        val bounds = match.bounds.firstOrNull()
+        if (bounds == null) currentViewport.goToPage(match.page)
+        else currentViewport.revealMatch(match.page, bounds)
+    }
+    LaunchedEffect(pdf, findOpen, term) {
+        if (!findOpen || !pdf.canFindText || term.isBlank()) return@LaunchedEffect
+        val start = currentViewport.page
+        delay(180)
+        try {
+            repeat(pdf.pageCount) { offset ->
+                val index = (start + offset) % pdf.pageCount
+                val matches = withContext(Dispatchers.IO) {
+                    renderLock.withLock { ensureActive(); pdf.findOnPage(index, term) }
+                }
+                if (query != term) return@LaunchedEffect
+                val first = find.current == null
+                val more = find.addPage(index, matches)
+                if (first) find.current?.let(::revealMatch)
+                if (!more) return@LaunchedEffect
+            }
+        } catch (error: Exception) {
+            ensureActive()
+            find.failed = true
+        } finally {
+            find.searching = false
+        }
+    }
     fun copyText(text: String) {
-        selectionMessage = try {
-            require(text.length <= 400_000) { "Select a smaller passage to copy." }
-            clipboard.setPrimaryClip(ClipData.newPlainText("PDF text", text))
-            "Copied"
-        } catch (error: Exception) { error.message ?: "This text could not be copied." }
+        scope.launch {
+            selectionMessage = try {
+                require(text.length <= 400_000) { "Select a smaller passage to copy." }
+                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("PDF text", text)))
+                "Copied"
+            } catch (error: Exception) {
+                ensureActive()
+                error.message ?: "This text could not be copied."
+            }
+        }
     }
     fun requestSelection(index: Int, start: PdfTextBoundary, end: PdfTextBoundary, clear: Boolean = false) {
         if (fullScreen) onFullScreenChange(false)
@@ -181,6 +241,14 @@ internal fun PdfPages(
     }
     Column(modifier.fillMaxWidth()) {
         if (!fullScreen) {
+            if (findOpen) {
+                if (pdf.canFindText) PdfFindBar(term, { query = it }, find, ::revealMatch, onCloseFind)
+                else Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("PDF search is unavailable on this Android version.", Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = onCloseFind) { Text("Close") }
+                }
+            }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { navigate(page - 1) }, enabled = page > 0) { Icon(Icons.AutoMirrored.Outlined.NavigateBefore, "Previous page") }
                 TextButton(onClick = { goTo = true }, modifier = Modifier.weight(1f)) { Text("Page ${page + 1} of ${pdf.pageCount}") }
@@ -196,7 +264,7 @@ internal fun PdfPages(
             }
             val activePage = selectionPage ?: page
             val pageFrame = frames[activePage]
-            Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            if (!findOpen) Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 if (pageFrame != null) {
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         val selected = selection
@@ -223,7 +291,7 @@ internal fun PdfPages(
                     }
                 }
             }
-            if (selection != null && selectionMessage != null) Text(selectionMessage!!,
+            if (!findOpen && selection != null && selectionMessage != null) Text(selectionMessage!!,
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
         }
         PdfViewport(viewport, preferences.pdfTapToTurn && selection == null && !selectionBusy, preferences.pdfSwipeToTurn,
@@ -249,9 +317,11 @@ internal fun PdfPages(
             val frame = frames[index]
             when {
                 frame != null -> PdfSelectablePage(frame.image, index + 1, frame.width, frame.height,
-                    textSelectable = !frame.text.isNullOrBlank(), selection = selection.takeIf { selectionPage == index },
+                    textSelectable = !findOpen && !frame.text.isNullOrBlank(),
+                    selection = selection.takeIf { !findOpen && selectionPage == index },
                     onSelect = { start, end, clear -> requestSelection(index, start, end, clear) },
-                    displayScale = viewport.zoom, modifier = Modifier.fillMaxSize())
+                    displayScale = viewport.zoom, modifier = Modifier.fillMaxSize(),
+                    findMatches = if (findOpen) find.page(index) else emptyList(), currentMatch = find.current)
                 else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     if (failure != null) Text(failure!!, color = Color.White, modifier = Modifier.padding(24.dp))
                     else CircularProgressIndicator()
@@ -260,7 +330,7 @@ internal fun PdfPages(
         }
     }
     pageText?.let { (index, frame) ->
-        AlertDialog(onDismissRequest = { pageText = null }, title = { Text("Text on page ${index + 1}") }, text = {
+        AlertDialog(properties = vaultDialogProperties(), onDismissRequest = { pageText = null }, title = { Text("Text on page ${index + 1}") }, text = vaultDialogContent {
             SelectionContainer {
                 FastLazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
                     itemsIndexed(frame.textChunks) { _, text -> Text(text, style = MaterialTheme.typography.bodyLarge) }

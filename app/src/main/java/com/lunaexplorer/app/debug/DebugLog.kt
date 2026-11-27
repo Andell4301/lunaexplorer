@@ -14,6 +14,7 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 // Nothing is redacted; callers must keep secrets out of messages and exceptions.
 class DebugLog(
@@ -57,7 +58,7 @@ class DebugLog(
     }
 
     fun log(level: Level, tag: String, message: String, error: Throwable? = null) {
-        if (!enabled) return
+        if (!enabled || privateOperations.get() != 0) return
         val entry = format(level, tag, message, error)
         synchronized(lock) {
             ensureLoadedLocked()
@@ -228,6 +229,14 @@ class DebugLog(
         const val DEFAULT_MAX_CHARS = CLIPBOARD_CHARS
         private const val FLUSH_DELAY_MS = 300L
         private val STAMP: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS")
+
+        private val privateOperations = AtomicInteger()
+
+        // Network SDK worker threads log independently of the operation's coroutine.
+        suspend fun <T> duringVaultOperation(block: suspend () -> T): T {
+            privateOperations.incrementAndGet()
+            try { return block() } finally { privateOperations.decrementAndGet() }
+        }
 
         @Volatile var installed: DebugLog? = null
 

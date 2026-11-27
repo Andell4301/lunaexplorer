@@ -33,6 +33,7 @@ import android.graphics.Canvas
 import com.lunaexplorer.app.model.on
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
@@ -45,16 +46,24 @@ internal fun rememberThumbnail(entry: Entry, sizePx: Int, folders: Boolean = fal
     val limits = LocalNetworkThumbnails.current
     val network = remember(loader, entry.ref) { loader?.networkOf(entry.ref) }
     val limit = network?.let { limits.on(it).bytes } ?: Long.MAX_VALUE
+    val vaultLimit = LocalVaultThumbnailLimits.current[entry.ref.provider] ?: 0L
+    val unlocked = LocalUnlockedVaults.current.takeIf { entry.ref.isVaultEntry }
     // Folder previews are only loaded when the caller asks; they need a tile-sized slot to be legible.
-    val supported = loader != null && (folders || !entry.directory) && loader.supports(entry, limit)
+    val supported = loader != null && (folders || !entry.directory) && loader.supports(entry, limit, vaultLimit)
     // Not keyed by sizePx: a UI zoom step changes it, and the old bitmap stays up until the new one is ready.
-    var bitmap by remember(entry.ref, entry.modified, entry.size, supported) {
+    var bitmap by remember(entry.ref, entry.modified, entry.size, supported, vaultLimit) {
         mutableStateOf(if (supported) loader?.cached(entry, sizePx)?.asImageBitmap() else null)
     }
     var shownPx by remember(entry.ref, entry.modified, entry.size, supported) { mutableIntStateOf(sizePx) }
-    LaunchedEffect(entry.ref, entry.modified, entry.size, sizePx, supported, limit) {
-        if (!supported || (bitmap != null && shownPx == sizePx)) return@LaunchedEffect
-        loader?.load(entry, sizePx, limit)?.let { bitmap = it.asImageBitmap(); shownPx = sizePx }
+    LaunchedEffect(entry.ref, entry.modified, entry.size, sizePx, supported, limit, vaultLimit, unlocked) {
+        if (!supported) return@LaunchedEffect
+        if ((bitmap == null || shownPx != sizePx) && (unlocked == null || entry.ref.provider in unlocked.value)) {
+            loader?.load(entry, sizePx, limit, vaultLimit)?.let { bitmap = it.asImageBitmap(); shownPx = sizePx }
+        }
+        if (unlocked != null) {
+            unlocked.first { entry.ref.provider !in it }
+            bitmap = null
+        }
     }
     return bitmap
 }
@@ -234,7 +243,7 @@ internal fun rememberCopyText(): (String) -> Unit {
 
 @Composable
 internal fun SwitchRow(title: String, checked: Boolean, subtitle: String? = null, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).combinedClickable(onClick = { onChange(!checked) }, role = Role.Switch),
+    Row(Modifier.fillMaxWidth().settingsSearchAnchor(title).heightIn(min = 52.dp).combinedClickable(onClick = { onChange(!checked) }, role = Role.Switch),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
@@ -264,7 +273,7 @@ internal fun SortDirectionRow(descending: Boolean, onChange: (Boolean) -> Unit) 
 @Composable
 internal fun SectionHeading(text: String) {
     Spacer(Modifier.height(22.dp))
-    Text(text.uppercase(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    Text(text.uppercase(), Modifier.settingsSearchAnchor(text), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
     Spacer(Modifier.height(6.dp))
 }
 
@@ -303,7 +312,8 @@ internal fun BottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = expanded)
     val scope = rememberCoroutineScope()
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState,
+        properties = ModalBottomSheetProperties(securePolicy = LocalVaultWindowPolicy.current)) {
         BackHandler {
             // Dismiss only if the hide animation ran to completion.
             scope.launch { sheetState.hide() }.invokeOnCompletion { if (!sheetState.isVisible) onDismiss() }

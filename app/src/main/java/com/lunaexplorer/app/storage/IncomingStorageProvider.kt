@@ -3,9 +3,12 @@ package com.lunaexplorer.app.storage
 import android.annotation.SuppressLint
 import android.content.ContentResolver
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
 import android.webkit.MimeTypeMap
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
@@ -16,27 +19,46 @@ import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLConnection
+import java.security.MessageDigest
 import java.nio.channels.SeekableByteChannel
 import java.util.concurrent.ConcurrentHashMap
+import java.util.UUID
+import kotlin.coroutines.resume
 
 // Incoming URI grants last only as long as the task, so their references must not be persisted.
 class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddressable {
     override val id = "incoming"
     override val features = setOf(Feature.RANGE_READ)
     private val resolver = context.applicationContext.contentResolver
+    private val application = context.applicationContext
+    private val streamAuthority = "${application.packageName}.stream"
+    private val ownAuthorities by lazy {
+        application.packageManager.getPackageInfo(application.packageName, PackageManager.GET_PROVIDERS or PackageManager.MATCH_DISABLED_COMPONENTS)
+            .providers.orEmpty().flatMap { it.authority.orEmpty().split(';') }.toSet()
+    }
+    private val queued = File(application.noBackupFilesDir, "incoming-saves")
+    private val copyLock = Mutex()
+    private val preparing = mutableSetOf<File>()
 
     /** MIME type declared by the delivering intent, by URI, for senders whose provider reports none. */
     private val declaredTypes = ConcurrentHashMap<String, String>()
 
     fun referenceTo(uri: Uri, declaredType: String? = null): NodeRef {
+        checkExternal(uri)
         val key = uri.toString()
         val declared = declaredType?.takeIf { specific(it) }
         if (declared == null) declaredTypes.remove(key) else declaredTypes[key] = declared
@@ -45,16 +67,141 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
 
     private fun uriOf(ref: NodeRef): Uri {
         if (ref.provider != id) fail(StorageError.NOT_FOUND, "Not a file handed over by another app")
-        return Uri.parse(ref.key)
+        return Uri.parse(ref.key).also(::checkExternal)
+    }
+
+    private fun checkExternal(uri: Uri) {
+        when (uri.scheme) {
+            ContentResolver.SCHEME_FILE -> {
+                allowedFile(uri)
+            }
+            ContentResolver.SCHEME_CONTENT -> {
+                val authority = uri.authority?.substringAfterLast('@')
+                if (authority == streamAuthority && uri.pathSegments.size == 1)
+                    fail(StorageError.UNSUPPORTED, "Open this file from its vault")
+                if (authority in ownAuthorities) {
+                    fail(StorageError.PERMISSION, "Open this file from inside Luna")
+                }
+            }
+            else -> fail(StorageError.UNSUPPORTED, "Unsupported file link")
+        }
+    }
+
+    private fun allowedFile(uri: Uri): File {
+        val supplied = File(uri.path ?: fail(StorageError.NOT_FOUND, "This file has no path"))
+        if (!supplied.isAbsolute) fail(StorageError.NOT_FOUND, "This file has no path")
+        val file = supplied.canonicalFile
+        val roots = listOf(application.dataDir, application.createDeviceProtectedStorageContext().dataDir,
+            File("/proc"), File("/data/misc"), File("/sys"), File("/dev")) + application.getExternalFilesDirs(null).mapNotNull { it?.parentFile }
+        if (roots.any { supplied.toPath().normalize().startsWith(it.toPath()) || file.toPath().startsWith(it.canonicalFile.toPath()) }) {
+            fail(StorageError.PERMISSION, "Open this file from inside Luna")
+        }
+        return file
+    }
+
+    private fun fileStream(uri: Uri): ParcelFileDescriptor.AutoCloseInputStream {
+        val file = allowedFile(uri)
+        if (!file.isFile) fail(StorageError.NOT_FOUND, "This file is no longer there")
+        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        try {
+            // Recheck the opened file's identity in case a path component changed during open.
+            val opened = Os.fstat(descriptor.fileDescriptor)
+            val named = Os.lstat(allowedFile(uri).path)
+            if (OsConstants.S_ISLNK(named.st_mode) || opened.st_dev != named.st_dev || opened.st_ino != named.st_ino)
+                fail(StorageError.PERMISSION, "The shared file changed")
+            return ParcelFileDescriptor.AutoCloseInputStream(descriptor)
+        } catch (failure: Throwable) {
+            descriptor.close()
+            throw failure
+        }
     }
 
     /** Null for file: URIs; those are shared through Luna's stream provider instead. */
-    override fun contentUri(ref: NodeRef): Uri? = uriOf(ref).takeIf { it.scheme == ContentResolver.SCHEME_CONTENT }
+    override fun contentUri(ref: NodeRef): Uri? =
+        if (queuedFile(ref) != null) null else uriOf(ref).takeIf { it.scheme == ContentResolver.SCHEME_CONTENT }
 
-    override suspend fun stat(ref: NodeRef): Entry = withContext(Dispatchers.IO) {
+    override suspend fun stat(ref: NodeRef): Entry = metadata(ref, checkReadable = true)
+
+    internal suspend fun metadata(ref: NodeRef, checkReadable: Boolean): Entry = withContext(Dispatchers.IO) {
+        queuedFile(ref)?.let { file ->
+            if (!file.isFile) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
+            return@withContext entry(ref, "Shared file", file.length(), file.lastModified(), ref.key.substringAfter('/'))
+        }
         val uri = uriOf(ref)
-        if (uri.scheme == ContentResolver.SCHEME_FILE) fileEntry(ref, uri) else contentEntry(ref, uri)
+        if (uri.scheme == ContentResolver.SCHEME_FILE) fileEntry(ref, uri) else contentEntry(ref, uri, checkReadable)
     }
+
+    private fun queuedFile(ref: NodeRef): File? {
+        if (ref.provider != id || !ref.key.startsWith(SAVED)) return null
+        val token = ref.key.substringAfter(SAVED).substringBefore('/')
+        if (!validToken(token)) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
+        return File(queued, "$FILE_PREFIX$token")
+    }
+
+    private fun validToken(token: String): Boolean = runCatching { UUID.fromString(token).toString() }.getOrNull() == token
+
+    // A sender's grant can expire while the copy is queued or waiting for a conflict decision.
+    internal suspend fun withQueuedCopy(entry: Entry, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (NodeRef) -> Unit) = withContext(Dispatchers.IO) {
+        require(!entry.directory && entry.ref.provider == id && queuedFile(entry.ref) == null)
+        val token = UUID.randomUUID().toString()
+        val file = File(queued, "$FILE_PREFIX$token")
+        copyLock.withLock {
+            check(queued.isDirectory || queued.mkdirs()) { "Could not prepare the shared file" }
+            check(file.createNewFile()) { "Could not prepare the shared file" }
+            preparing += file
+        }
+        try {
+            val expected = MessageDigest.getInstance("SHA-256")
+            openRead(entry.ref).use { input ->
+                file.outputStream().use { output -> input.digestTo(expected, output) }
+            }
+            val size = file.length()
+            check(entry.size == null || size == entry.size) { "The shared file changed size" }
+            val actual = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { it.digestTo(actual, null) }
+            check(actual.digest().contentEquals(expected.digest())) { "The saved input could not be verified" }
+            currentCoroutineContext().ensureActive()
+            val types = MimeTypeMap.getSingleton()
+            val extension = types.getExtensionFromMimeType(entry.mimeType.substringBefore(';').lowercase())
+            val mime = extension?.let(types::getMimeTypeFromExtension) ?: "application/octet-stream"
+            enqueue(NodeRef(id, "$SAVED$token/$mime"))
+        } finally {
+            withContext(NonCancellable) {
+                copyLock.withLock { preparing -= file }
+                discardFinishedCopies(pending)
+            }
+        }
+    }
+
+    private suspend fun InputStream.digestTo(digest: MessageDigest, output: OutputStream?) = suspendCancellableCoroutine { continuation ->
+        // Closing a pipe wakes a read blocked on a sender that has stopped writing.
+        continuation.invokeOnCancellation { runCatching { close() } }
+        val buffer = ByteArray(128 * 1024)
+        try {
+            while (continuation.isActive) {
+                val count = read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+                output?.write(buffer, 0, count)
+            }
+            continuation.resume(Unit)
+        } catch (error: Exception) { continuation.resumeWith(Result.failure(error)) }
+    }
+
+    internal suspend fun discardFinishedCopies(pending: suspend () -> Set<NodeRef>) = withContext(Dispatchers.IO) {
+        copyLock.withLock {
+            val candidates = queued.listFiles().orEmpty().filter {
+                it !in preparing && it.name.startsWith(FILE_PREFIX) && validToken(it.name.removePrefix(FILE_PREFIX))
+            }
+            if (candidates.isNotEmpty()) {
+                val retained = pending().mapNotNull(::queuedFile).toSet()
+                candidates.filterNot { it in retained }.forEach { it.delete() }
+            }
+        }
+    }
+
+    internal fun ownsDirectory(path: String): Boolean = File(path).canonicalFile.toPath().startsWith(queued.canonicalFile.toPath())
 
     private fun fileEntry(ref: NodeRef, uri: Uri): Entry {
         val file = File(uri.path ?: fail(StorageError.NOT_FOUND, "This file has no path"))
@@ -63,7 +210,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         return entry(ref, file.name, file.length(), file.lastModified(), mimeFor(file.name, null))
     }
 
-    private fun contentEntry(ref: NodeRef, uri: Uri): Entry {
+    private fun contentEntry(ref: NodeRef, uri: Uri, checkReadable: Boolean): Entry {
         var name: String? = null
         var size: Long? = null
         runCatching {
@@ -72,12 +219,12 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
                     val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     if (nameColumn >= 0 && !cursor.isNull(nameColumn)) name = cursor.getString(nameColumn)
                     val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn)
+                    if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) size = cursor.getLong(sizeColumn).takeIf { it >= 0 }
                 }
             }
         }
         // Open once now so a refused grant fails here, before a viewer is chosen.
-        access { resolver.openInputStream(uri)?.close() ?: fail(StorageError.DISCONNECTED, NOT_OPENED) }
+        if (checkReadable) access { resolver.openInputStream(uri)?.close() ?: fail(StorageError.DISCONNECTED, NOT_OPENED) }
         val displayName = name?.takeIf { it.isNotBlank() }
             ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
             ?: "Shared file"
@@ -107,13 +254,17 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
 
     @SuppressLint("Recycle") // The caller closes the stream.
     override suspend fun openRead(ref: NodeRef): InputStream = withContext(Dispatchers.IO) {
+        queuedFile(ref)?.let { return@withContext access { it.inputStream() } }
         val uri = uriOf(ref)
+        if (uri.scheme == ContentResolver.SCHEME_FILE) return@withContext access { fileStream(uri) }
         access { resolver.openInputStream(uri) } ?: fail(StorageError.DISCONNECTED, NOT_OPENED)
     }
 
     /** Null when the descriptor is not seekable, e.g. a sender that streams through a pipe. */
     override suspend fun openChannel(ref: NodeRef): SeekableByteChannel? = withContext(Dispatchers.IO) {
+        queuedFile(ref)?.let { return@withContext access { it.inputStream().channel } }
         val uri = uriOf(ref)
+        if (uri.scheme == ContentResolver.SCHEME_FILE) return@withContext access { fileStream(uri).channel }
         val descriptor = try {
             resolver.openFileDescriptor(uri, "r")
         } catch (_: FileNotFoundException) {
@@ -148,6 +299,8 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         throw StorageException(reason, message, cause)
 
     private companion object {
+        const val SAVED = "saved:"
+        const val FILE_PREFIX = "luna-input-"
         const val NO_GRANT = "Luna was not given access to this file"
         const val NOT_OPENED = "The app that shared this file could not open it"
     }

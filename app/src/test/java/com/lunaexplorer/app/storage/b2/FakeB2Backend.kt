@@ -2,7 +2,6 @@ package com.lunaexplorer.app.storage.b2
 
 import com.lunaexplorer.core.StorageError
 import java.io.ByteArrayInputStream
-import java.io.File
 import java.io.InputStream
 import java.util.TreeMap
 
@@ -95,18 +94,18 @@ internal class FakeB2Backend(vararg bucketNames: String = arrayOf("media")) {
                 override fun close() = Unit
             }
 
-            override fun upload(key: String, source: File, modified: Long?, contentType: String): B2Item {
-                trip(); return item(key, push(name, key, source.readBytes(), contentType, hidden = false))
+            override fun upload(key: String, source: B2UploadSource, modified: Long?, contentType: String): B2Item {
+                trip(); return item(key, push(name, key, source.open().use { it.readBytes() }, contentType, hidden = false))
             }
 
             override fun startLarge(key: String, modified: Long?, contentType: String): String {
                 trip(); return "large-${++ids}".also { largeFiles[it] = Triple(key, contentType, TreeMap()) }
             }
 
-            override fun uploadPart(largeFileId: String, number: Int, source: File): String {
+            override fun uploadPart(largeFileId: String, number: Int, source: B2UploadSource): String {
                 trip()
                 if (number >= failPartsFrom) throw B2Failure(StorageError.IO, "Part $number was refused")
-                val bytes = source.readBytes()
+                val bytes = source.open().use { it.readBytes() }
                 largeFiles.getValue(largeFileId).third[number] = bytes
                 uploadedParts += number to bytes.size
                 return "sha1-of-part-$number"

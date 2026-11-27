@@ -10,7 +10,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.storage.VaultPasswordTransfer
 import com.lunaexplorer.app.storage.smb.SmbAccount
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -28,6 +30,40 @@ class ExportTreeRowsTest {
 
     private val viewModel get() = harness.viewModel
     private val state get() = harness.state
+
+    @Test fun `vault passwords are opt in and a denied export keeps the chooser open`() {
+        assertTrue(harness.awaitUntil { state.ready })
+        val record = VaultPasswordTransfer("gocryptfs", "ab".repeat(32), "21".repeat(32), "private-password")
+        harness.graph.fileVaultPasswords.importCredentials(listOf(record))
+        var prompts = 0
+        var pickers = 0
+        val actions = LunaActions({}, { _, _ -> }, { _, _, _ -> }, {}, {}, {},
+            unlockVault = { result -> prompts++; result(false) }, saveSettings = { pickers++ })
+        try {
+            compose.setContent {
+                MaterialTheme {
+                    val current by viewModel.state.collectAsState()
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        SettingsTransferPage(current, viewModel, actions)
+                    }
+                }
+            }
+            compose.onNodeWithText("Export").performScrollTo().performClick()
+            assertTrue(harness.awaitUntil { viewModel.transfer.hasVaultPasswords.value })
+            compose.onNodeWithText("Vaults").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Saved vault passwords").assertIsOff()
+            compose.onNodeWithContentDescription("Back").performClick()
+            compose.onNodeWithText("None").performScrollTo().performClick()
+            compose.onNodeWithText("Vaults").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Saved vault passwords").performScrollTo().performClick()
+            compose.onNodeWithText("Written in cleartext").assertExists()
+            compose.onNodeWithContentDescription("Back").performClick()
+            compose.onNodeWithText("Confirm and export 1").performScrollTo().performClick()
+            compose.onNodeWithText("Confirm and export 1").assertIsEnabled()
+            assertEquals(1, prompts)
+            assertEquals(0, pickers)
+        } finally { harness.graph.fileVaultPasswords.forgetAll() }
+    }
 
     @Test fun `every setting the Network page counts is a row you can see`() {
         assertTrue(harness.awaitUntil { state.ready })

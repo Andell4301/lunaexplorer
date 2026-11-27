@@ -69,4 +69,13 @@ class DragTileTest {
         assertEquals(Color.RED, bitmap.getPixel(tilePx / 2, tilePx / 2))
         assertEquals("Cropped to the tile's rounded corner", 0, bitmap.getPixel(1, 1))
     }
+
+    @Test fun `the system drag gets no vault filename or image`() {
+        val image = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
+        val secret = com.lunaexplorer.core.Entry(com.lunaexplorer.core.NodeRef("vault-test", "opaque"), "private-photo.jpg", false)
+        val pickup = DragPickup(listOf(secret), DragVisual(BitmapPainter(image.asImageBitmap()), null, photo = true))
+        assertTrue(secret.name !in pickup.clipLabel)
+        val (bitmap, _) = render(pickup.visual, 1)
+        assertEquals(colours.tile, bitmap.getPixel(tilePx / 2, tilePx / 2))
+    }
 }

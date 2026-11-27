@@ -66,6 +66,18 @@ internal class HelperFiles(private val id: String, private val helper: IFileHelp
 
     suspend fun delete(ref: NodeRef) = asking { helper.delete(ref.key) }
 
+    suspend fun checkOverwrite(entry: Entry) = asking {
+        helper.checkOverwrite(Wire.json.encodeToString(Wire.Item.serializer(), Wire.item(entry)))
+    }
+
+    suspend fun overwriteAndDelete(entry: Entry, expectedDigest: ByteArray?, keepGoing: () -> Boolean) {
+        val caller = currentCoroutineContext()
+        val control = object : IOverwriteControl.Stub() {
+            override fun active() = caller.isActive && keepGoing()
+        }
+        asking { helper.overwriteAndDelete(Wire.json.encodeToString(Wire.Item.serializer(), Wire.item(entry)), expectedDigest, control) }
+    }
+
     suspend fun relocate(ref: NodeRef, parent: NodeRef, name: String): Entry? =
         asking { helper.relocate(ref.key, parent.key, name)?.let(::decoded) }
 

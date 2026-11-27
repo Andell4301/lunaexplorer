@@ -1,23 +1,37 @@
 package com.lunaexplorer.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.Bundle
+import android.os.Parcel
+import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInputSelection
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.text.TextRange
+import androidx.test.platform.app.InstrumentationRegistry
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -25,11 +39,13 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
+import java.util.Collections
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class)
 class RenameDialogTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     private var saved by mutableStateOf(false)
     private var confirmed: String? = null
@@ -55,6 +71,64 @@ class RenameDialogTest {
     private fun typed(): String = field().fetchSemanticsNode().config[SemanticsProperties.EditableText].text
     private fun suffixShown(suffix: String): Boolean =
         compose.onAllNodes(hasText(suffix)).fetchSemanticsNodes().isNotEmpty()
+
+    @Test fun `an edited vault filename is absent from activity and dialog saved state`() {
+        val publicMarker = "public-restore-control"
+        val privateDraft = "private-unsaved-rename"
+        val entry = Entry(NodeRef("vault-test", "1"), "original.txt", directory = false)
+        compose.setContent {
+            rememberSaveable { mutableStateOf(publicMarker) }
+            PrivateVaultContent(true) {
+                MaterialTheme { RenameDialog(entry, false, {}, {}, {}) }
+            }
+        }
+        field().performTextReplacement(privateDraft)
+        assertEquals(privateDraft, typed())
+
+        val bytes = compose.runOnIdle {
+            val activityState = Bundle()
+            InstrumentationRegistry.getInstrumentation().callActivityOnSaveInstanceState(compose.activity, activityState)
+            val parcel = Parcel.obtain()
+            try {
+                parcel.writeBundle(activityState)
+                parcel.writeBundle(ShadowDialog.getLatestDialog().onSaveInstanceState())
+                parcel.marshall()
+            } finally {
+                parcel.recycle()
+            }
+        }.asList()
+        fun contains(text: String) = listOf(Charsets.UTF_8, Charsets.UTF_16LE).any { encoding ->
+            Collections.indexOfSubList(bytes, text.toByteArray(encoding).asList()) >= 0
+        }
+        assertTrue("The activity saved the public Compose state", contains(publicMarker))
+        assertFalse("The edited vault filename was saved", contains(privateDraft))
+    }
+
+    @Test fun `copy stays inside the private rename dialog and a partial lock clears it`() {
+        val sessions = MutableStateFlow(setOf("vault-first", "vault-second"))
+        val entry = Entry(NodeRef("vault-first", "id"), "private-rename.txt", directory = false)
+        val system = compose.activity.getSystemService(ClipboardManager::class.java)
+        compose.runOnUiThread { system.setPrimaryClip(ClipData.newPlainText("", "public")) }
+        compose.setContent {
+            CompositionLocalProvider(LocalUnlockedVaults provides sessions) {
+                PrivateVaultContent(true) {
+                    MaterialTheme { RenameDialog(entry, false, {}, {}, {}) }
+                }
+            }
+        }
+        fun selectAll() = field().performTextInputSelection(TextRange(0, typed().length))
+        selectAll()
+        field().performSemanticsAction(SemanticsActions.CopyText)
+        compose.runOnIdle { assertEquals("public", system.primaryClip?.getItemAt(0)?.text) }
+        field().performTextReplacement("replace")
+        selectAll()
+        field().performSemanticsAction(SemanticsActions.PasteText)
+        assertEquals("private-rename", typed())
+        compose.runOnIdle { sessions.value = setOf("vault-second") }
+        selectAll()
+        field().performSemanticsAction(SemanticsActions.PasteText)
+        assertEquals("public", typed())
+    }
 
     @Test fun `the extension waits outside the box and rides along on confirm`() {
         show("myfile.zip")

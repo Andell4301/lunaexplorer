@@ -5,6 +5,7 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.KeepVersions
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageRun
 import com.lunaexplorer.core.StorageException
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -208,6 +209,24 @@ class B2StorageProviderTest {
 
         assertEquals(listOf(1 to 4, 2 to 4, 3 to 2), backend.uploadedParts)
         assertEquals("0123456789", backend.text("media", "big.bin"))
+    }
+
+    @Test fun `a vault upload never spools readable content and all parts reach the bucket`() = runBlocking {
+        val part = "a private vault upload part ".repeat(8)
+        backend.auth = B2Auth("account", minimumPartSize = part.length.toLong())
+        val created = provider.create(root, "export.bin", directory = false)
+        withContext(StorageRun(sourcesContainVaultData = true)) {
+            provider.openWrite(created.ref).use { out ->
+                repeat(2) {
+                    out.write(part.toByteArray())
+                    out.flush()
+                    val held = temporary.root.resolve("uploads").listFiles()!!.single()
+                    assertFalse(held.readText(Charsets.ISO_8859_1).contains("private vault"))
+                }
+            }
+        }
+        assertEquals(part.repeat(2), backend.text("media", "export.bin"))
+        assertTrue(temporary.root.resolve("uploads").listFiles()!!.isEmpty())
     }
 
     @Test fun `a stream of exactly one part stays a plain upload`() = runBlocking {

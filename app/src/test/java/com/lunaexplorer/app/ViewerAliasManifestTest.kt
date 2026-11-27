@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.media.RingtoneManager
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.lunaexplorer.app.storage.ViewerAdvertising
@@ -49,18 +50,41 @@ class ViewerAliasManifestTest {
     // so the archive alias does not claim those types.
     @Test fun `the archive alias claims only what an incoming file can be opened with`() {
         val context = ApplicationProvider.getApplicationContext<LunaApplication>()
-        fun offeredByLuna(type: String): Boolean = context.packageManager.queryIntentActivities(
+        val archive = ViewerAdvertising.componentFor(context, ViewerAdvertising.kinds.single { it.key == "archives" })
+        fun offeredByArchiveViewer(type: String): Boolean = context.packageManager.queryIntentActivities(
             Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("content://other.app.share/docs/1"), type),
             PackageManager.MATCH_DISABLED_COMPONENTS,
-        ).any { it.activityInfo.packageName == context.packageName }
+        ).any { it.activityInfo.name == archive.className }
 
         for (type in listOf("application/zip", "application/java-archive", "application/x-tar",
             "application/x-7z-compressed", "application/vnd.rar", "application/vnd.android.package-archive")) {
-            assertTrue("$type browses in place or opens the package sheet", offeredByLuna(type))
+            assertTrue("$type browses in place or opens the package sheet", offeredByArchiveViewer(type))
         }
         for (type in listOf("application/gzip", "application/x-xz", "application/x-bzip2")) {
-            assertFalse("$type is a dead end for a file handed over", offeredByLuna(type))
+            assertFalse("$type is a dead end for the archive viewer", offeredByArchiveViewer(type))
         }
+    }
+
+    @Test fun `a PDF handoff offers viewing and saving and an alarm request offers the sound picker`() {
+        val context = ApplicationProvider.getApplicationContext<LunaApplication>()
+        ViewerAdvertising.apply(context, setOf("documents"), saveFiles = true, pickSounds = true)
+        fun targets(intent: Intent) = context.packageManager.queryIntentActivities(
+            intent.setPackage(context.packageName), PackageManager.MATCH_DEFAULT_ONLY
+        ).map { it.activityInfo.name }
+        val pdf = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("content://sender/attachment.tmp"), "application/pdf")
+        val alarm = Intent(RingtoneManager.ACTION_RINGTONE_PICKER)
+            .putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM)
+        val viewer = ViewerAdvertising.componentFor(context, ViewerAdvertising.kinds.single { it.key == "documents" })
+        val save = "com.lunaexplorer.app.open.SaveAlias"
+        assertTrue(viewer.className in targets(pdf))
+        assertTrue(save in targets(pdf))
+        assertTrue("com.lunaexplorer.app.open.SoundsAlias" in targets(alarm))
+        assertTrue(requireNotNull(ViewerAdvertising.viewRequestFrom(
+            Intent(pdf).setComponent(ComponentName(context.packageName, save)))).save)
+        assertFalse(requireNotNull(ViewerAdvertising.viewRequestFrom(Intent(pdf).setComponent(viewer))).save)
+        ViewerAdvertising.apply(context, setOf("documents"), saveFiles = false, pickSounds = false)
+        assertEquals(listOf(viewer.className), targets(pdf))
+        assertTrue(targets(alarm).isEmpty())
     }
 
     @Test fun `turning the device is handled without relaunching`() {

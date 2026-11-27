@@ -107,6 +107,18 @@ internal class PdfViewportState(
         positionPage(page)
     }
 
+    fun revealMatch(index: Int, bounds: Rect) {
+        val points = pageSizes.getOrNull(index) ?: return
+        motionGeneration++
+        page = index
+        if (fitted.isEmpty()) return
+        val target = documentBounds(index)
+        val centre = bounds.center
+        scrollX = originX + (target.left + target.width * centre.x / points.width) * zoom - viewport.width / 2.0
+        scrollY = originY + (target.top + target.height * centre.y / points.height) * zoom - viewport.height / 2.0
+        boundScroll()
+    }
+
     private fun positionPage(index: Int) {
         scrollX = if (continuous && !vertical) starts.getOrElse(index) { 0.0 } * zoom else 0.0
         scrollY = if (continuous && vertical) starts.getOrElse(index) { 0.0 } * zoom else 0.0

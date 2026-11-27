@@ -18,6 +18,8 @@ import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.TagEditor
+import com.lunaexplorer.core.isVaultEntry
+import com.lunaexplorer.core.protectVaultBacking
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -142,7 +144,7 @@ class FileInspector(private val context: Context, private val registry: Provider
         stored
     }
 
-    fun canEditTags(entry: Entry) = TagEditor.supports(entry.name)
+    fun canEditTags(entry: Entry) = !entry.ref.isVaultEntry && TagEditor.supports(entry.name)
 
     suspend fun readTags(entry: Entry): List<EditableTag> = withContext(Dispatchers.IO) {
         val path = pathOf(entry.ref) ?: return@withContext emptyList()
@@ -151,7 +153,10 @@ class FileInspector(private val context: Context, private val registry: Provider
 
     suspend fun writeTags(entry: Entry, values: Map<String, String>) = withContext(Dispatchers.IO) {
         val path = pathOf(entry.ref) ?: return@withContext null
-        TagEditor.write(File(path), values).onSuccess { rescan(path) }
+        runCatching {
+            registry.protectVaultBacking(entry.ref)
+            TagEditor.write(File(path), values).getOrThrow()
+        }.onSuccess { rescan(path) }
     }
 
     private fun pathOf(ref: NodeRef): String? =

@@ -28,6 +28,8 @@ import androidx.media3.extractor.text.CueDecoder
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.text.SubtitleTranscodingExtractorOutput
 import com.lunaexplorer.app.model.SubtitleAppearance
+import com.lunaexplorer.app.playback.VaultMediaDiagnostics
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -36,11 +38,28 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class MediaSubtitleParserTest {
+    @Test fun `invalid vault subtitle lines stay out of Android diagnostics until all readers close`() = runBlocking {
+        val format = Format.Builder().setSampleMimeType(MimeTypes.APPLICATION_SUBRIP).build()
+        fun parse(line: String) {
+            OffsetSubtitleParserFactory(SubtitleOffset()).create(format)
+                .parse(line.toByteArray(), SubtitleParser.OutputOptions.allCues()) {}
+        }
+        VaultMediaDiagnostics.protect(true) {
+            VaultMediaDiagnostics.protect(true) { parse("first-private-caption") }
+            parse("second-private-caption")
+        }
+        parse("public-caption-control")
+        val warnings = ShadowLog.getLogsForTag("SubripParser").map { it.msg }
+        assertTrue(warnings.any { "public-caption-control" in it })
+        assertFalse(warnings.any { "private-caption" in it })
+    }
+
     @Test fun `ASS inline emphasis resets without applying strike to preceding text`() {
         val text = parseAss("Gyoku       {\\s1}Yi{\\s0} {\\i1\\u1}aside{\\r} plain").text as Spanned
         assertEquals("Gyoku       Yi aside plain", text.toString())

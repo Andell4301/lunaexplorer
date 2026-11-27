@@ -9,6 +9,19 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class RecycleBinTest {
+    @Test fun `a filesystem alias inside an open vault backing cannot create a trash folder`() = runBlocking {
+        val alias = MemoryStorageProvider("documents")
+        val exposed = object : StorageProvider by alias, LocalPathComparison {
+            override fun localPathForComparison(ref: NodeRef) = java.io.File("/storage/private")
+        }
+        val volume = object : StorageProvider by MemoryStorageProvider("vault-test"), LocalVaultBacking {
+            override val backingDirectory = java.io.File("/storage/private")
+        }
+        val file = alias.file(alias.root, "ciphertext", "encrypted")
+        assertNull(RecycleBin(ProviderRegistry(listOf(exposed, volume))).folderFor(file))
+        assertNull(alias.childRef(alias.root, RecycleBin.FOLDER))
+    }
+
     @Test fun `an unavailable root does not hide a usable root for the bin`() = runBlocking {
         val storage = MemoryStorageProvider("test")
         val unavailable = NodeRef(storage.id, "stale grant")

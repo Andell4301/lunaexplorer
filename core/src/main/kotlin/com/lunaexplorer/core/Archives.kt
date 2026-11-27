@@ -147,15 +147,21 @@ class ArchiveEngine(
         verify: Boolean = false,
         onSource: (suspend (Entry, ByteArray?) -> Unit)? = null,
         onVerification: ((suspend () -> Unit) -> Unit)? = null,
+        onStage: (suspend (String, NodeRef?) -> Unit)? = null,
     ): Flow<ArchiveProgress> = flow {
         validateName(name)
         if (!options.format.creatable) {
             throw StorageException(StorageError.UNSUPPORTED, "${options.format.label} archives can be opened but not created")
         }
         val target = registry.provider(parent)
-        val staged = target.create(parent, stagingName(), directory = false, mimeType = "application/octet-stream")
+        registry.protectVaultBacking(parent)
+        val stageName = stagingName()
+        onStage?.invoke(stageName, null)
+        val staged = target.create(parent, stageName, directory = false, mimeType = "application/octet-stream")
+        var commitStarted = false
         var published: Entry? = null
         try {
+            onStage?.invoke(stageName, staged.ref)
             val plan = mutableListOf<Planned>()
             for (source in sources) {
                 val provider = registry.provider(source)
@@ -221,6 +227,8 @@ class ArchiveEngine(
             }
             val expectedArchiveDigest = if (verify) digest.digest() else null
             if (expectedArchiveDigest != null) verifyBytes(target, staged.ref, expectedArchiveDigest)
+            registry.protectVaultBacking(parent)
+            commitStarted = true
             published = target.commit(staged.ref, parent, name)
             if (expectedArchiveDigest != null) {
                 val ref = published.ref
@@ -231,7 +239,8 @@ class ArchiveEngine(
         } finally {
             // NonCancellable: a cancelled run would otherwise skip the suspending delete and leave
             // the staging file behind.
-            if (published == null) withContext(NonCancellable) { runCatching { target.delete(staged.ref) } }
+            val uncertain = commitStarted && (parent.isVaultEntry || sources.any { it.isVaultEntry })
+            if (published == null && !uncertain) withContext(NonCancellable) { runCatching { target.delete(staged.ref) } }
         }
     }.flowOn(dispatcher)
 
@@ -244,12 +253,14 @@ class ArchiveEngine(
         onVerification: ((suspend () -> Unit) -> Unit)? = null,
         sourceDigest: ByteArray? = null,
         keepBoth: Boolean = false,
+        onStage: (suspend (String, NodeRef?) -> Unit)? = null,
     ): Flow<ArchiveProgress> = flow {
         val source = registry.provider(archive)
         val item = source.stat(archive)
         val verifiedSource = sourceDigest?.let { stageVerifiedSource(source, archive, it) }
         try {
             val target = registry.provider(parent)
+            registry.protectVaultBacking(parent)
             val destination = if (into == null) parent else {
                 validateName(into)
                 val name = if (keepBoth) extractionName(target, parent, into, directory = true) else into
@@ -260,7 +271,7 @@ class ArchiveEngine(
             var done = 0
             var bytes = 0L
             val verification = if (verify) ExtractionVerification() else null
-            val names = ExtractionNames(archive, keepBoth)
+            val names = ExtractionNames(archive, keepBoth, onStage)
             val onMember: suspend (String, Boolean, InputStream) -> Unit = { name, directory, stream ->
                 bytes += unpack(target, destination, name, directory, stream, verification, names)
                 done++
@@ -330,7 +341,7 @@ class ArchiveEngine(
 
     // Compressed tar listings decompress the whole file, so browsing them is limited to local sources.
     fun canBrowse(entry: Entry): Boolean {
-        if (entry.directory) return false
+        if (entry.directory || entry.ref.isVaultEntry) return false
         return when (archiveFormatOf(entry.name)) {
             ArchiveFormat.ZIP, ArchiveFormat.TAR, ArchiveFormat.SEVEN_Z, ArchiveFormat.RAR -> true
             ArchiveFormat.TAR_GZ, ArchiveFormat.TAR_XZ, ArchiveFormat.TAR_BZ2 -> overNetwork(entry.ref) == false
@@ -470,6 +481,7 @@ class ArchiveEngine(
     }
 
     private suspend fun stageVerifiedSource(provider: StorageProvider, ref: NodeRef, digest: ByteArray): File {
+        if (ref.isVaultEntry) throw StorageException(StorageError.UNSUPPORTED, "Extract without deleting the vault archive")
         val staged = File.createTempFile("luna-extract", ".verified", stagingDirectory)
         try {
             staged.outputStream().use { output -> copy(provider, ref, output) }
@@ -484,6 +496,7 @@ class ArchiveEngine(
     /** The provider's channel, or a temporary local copy that is deleted on close. */
     private suspend fun indexedSource(source: StorageProvider, archive: NodeRef, format: ArchiveFormat): SeekableByteChannel {
         source.openChannel(archive)?.let { return it }
+        if (archive.isVaultEntry) throw StorageException(StorageError.UNSUPPORTED, "This archive needs seekable vault storage")
         val staged = File.createTempFile("luna-extract", ".${format.extension}", stagingDirectory)
         try {
             source.openRead(archive).use { input ->
@@ -675,33 +688,59 @@ class ArchiveEngine(
         if (!names.keepBoth && memberPath in names.filePaths) {
             throw StorageException(StorageError.CONFLICT, "Duplicate archive member: $rawName")
         }
+        registry.protectVaultBacking(parent)
         val existing = extractionChild(target, parent, name, requireExactName = !names.keepBoth)
         if (!names.keepBoth && existing?.ref == names.archive) {
             throw StorageException(StorageError.CONFLICT, "Extraction would replace the source archive")
         }
+        val replace = existing?.takeIf { !names.keepBoth && (it.ref.isVaultEntry || names.archive.isVaultEntry) }
         if (!names.keepBoth && existing != null) {
+            registry.protectVaultBacking(existing.ref)
             if (existing.directory || existing.name != name || existing.ref in names.files) {
                 throw StorageException(StorageError.CONFLICT, "Name collision: $rawName and ${existing.name}")
             }
-            target.delete(existing.ref)
+            if (replace == null) target.delete(existing.ref)
+            else if (Capability.ATOMIC_REPLACE !in target.stat(parent).capabilities || Feature.UNGUARDED_REPLACE in target.features) {
+                throw StorageException(StorageError.UNSUPPORTED, "This storage cannot safely replace $name; rename conflicting files")
+            }
         }
         val outputName = if (names.keepBoth && existing != null) extractionName(target, parent, name, directory = false) else name
-        val created = target.create(parent, outputName, directory = false)
-        names.files += created.ref
-        names.filePaths += memberPath
-        var written = 0L
-        val digest = MessageDigest.getInstance("SHA-256")
-        target.openWrite(created.ref).use { output ->
-            val checked = if (verification != null) DigestOutputStream(output, digest) else output
-            val counting = object : OutputStream() {
-                override fun write(b: Int) { checked.write(b); written++ }
-                override fun write(b: ByteArray, off: Int, len: Int) { checked.write(b, off, len); written += len }
-                override fun flush() = checked.flush()
+        val stagedName = if (replace != null) stagingName() else outputName
+        if (replace != null) names.onStage?.invoke(stagedName, null)
+        val created = target.create(parent, stagedName, directory = false)
+        var commitStarted = false
+        try {
+            if (replace != null) names.onStage?.invoke(stagedName, created.ref)
+            var written = 0L
+            val digest = MessageDigest.getInstance("SHA-256")
+            target.openWrite(created.ref).use { output ->
+                val checked = if (verification != null || replace != null) DigestOutputStream(output, digest) else output
+                val counting = object : OutputStream() {
+                    override fun write(b: Int) { checked.write(b); written++ }
+                    override fun write(b: ByteArray, off: Int, len: Int) { checked.write(b, off, len); written += len }
+                    override fun flush() = checked.flush()
+                }
+                write(counting)
             }
-            write(counting)
+            val expected = digest.digest()
+            val result = if (replace == null) created else {
+                verifyBytes(target, created.ref, expected)
+                currentCoroutineContext().ensureActive()
+                registry.protectVaultBacking(parent)
+                registry.protectVaultBacking(replace.ref)
+                commitStarted = true
+                target.commit(created.ref, parent, outputName, replace)
+            }
+            if (replace != null) names.onStage?.invoke(stagedName, null)
+            names.files += result.ref
+            names.filePaths += memberPath
+            verification?.files?.add(result.ref to expected)
+            return written
+        } finally {
+            if (!commitStarted && replace != null) withContext(NonCancellable) {
+                try { target.delete(created.ref) } catch (_: Exception) { currentCoroutineContext().ensureActive() }
+            }
         }
-        verification?.files?.add(created.ref to digest.digest())
-        return written
     }
 
     private class ExtractionVerification {
@@ -709,7 +748,7 @@ class ArchiveEngine(
         val directories = mutableSetOf<NodeRef>()
     }
 
-    private class ExtractionNames(val archive: NodeRef, val keepBoth: Boolean) {
+    private class ExtractionNames(val archive: NodeRef, val keepBoth: Boolean, val onStage: (suspend (String, NodeRef?) -> Unit)?) {
         val folders = mutableMapOf<String, NodeRef>()
         val files = mutableSetOf<NodeRef>()
         val filePaths = mutableSetOf<String>()
@@ -736,7 +775,9 @@ class ArchiveEngine(
     }
 
     private suspend fun folder(target: StorageProvider, parent: NodeRef, name: String, path: String, names: ExtractionNames): NodeRef {
+        registry.protectVaultBacking(parent)
         names.folders[path]?.let { ref ->
+            registry.protectVaultBacking(ref)
             val entry = extractionEntry(target, ref)
             if (!entry.directory) throw StorageException(StorageError.CONFLICT, "Extracted folder changed: $path")
             return ref
@@ -747,6 +788,7 @@ class ArchiveEngine(
             if (!existing.directory || existing.name != name) {
                 throw StorageException(StorageError.CONFLICT, "Name collision: $path and ${existing.name}")
             }
+            registry.protectVaultBacking(existing.ref)
             existing.ref
         } else {
             val outputName = if (existing != null) extractionName(target, parent, name, directory = true) else name

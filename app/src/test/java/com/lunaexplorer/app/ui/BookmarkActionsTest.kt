@@ -2,8 +2,11 @@ package com.lunaexplorer.app.ui
 
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.*
+import com.lunaexplorer.core.LocalVaultBacking
+import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.RootKind
+import com.lunaexplorer.core.StorageProvider
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -34,6 +37,51 @@ class BookmarkActionsTest {
         assertTrue(harness.awaitUntil { harness.state.ready })
         viewModel.showScreen(Screen.BROWSER)
         assertTrue(harness.awaitUntil { harness.state.entries.size == 2 })
+    }
+
+    @Test fun `a bookmarked vault reuses its open root or asks to unlock its backing folder`() {
+        listed()
+        val backing = File(harness.directory, "vault folder ").apply { mkdir() }
+        backing.resolve("gocryptfs.conf").writeText("{}")
+        val memory = MemoryStorageProvider("vault-first-session")
+        val provider = object : StorageProvider by memory, LocalVaultBacking {
+            override val backingDirectory = backing
+        }
+        harness.graph.providers.register(provider)
+        viewModel.refreshAccess()
+        val root = runBlocking { provider.roots().single() }
+        assertTrue(harness.awaitUntil { root in harness.state.roots })
+        viewModel.navigateRoot(root)
+        assertTrue(harness.awaitUntil { harness.state.listingRef == root.ref })
+
+        val proposal = viewModel.bookmarks.proposal(harness.state)
+        val destination = proposal.destination as Destination.Vault
+        viewModel.bookmarks.addVault("", destination, BookmarkList.HOME)
+        val saved = harness.state.homeBookmarks.single()
+        assertEquals(backing.name, saved.title)
+        assertEquals(backing.path, destination.backingPath)
+        viewModel.navigateRoot(harness.state.roots.first { it.ref.provider == "local" })
+        viewModel.openBookmark(saved)
+        assertTrue(harness.awaitUntil { harness.state.location?.ref == root.ref })
+        assertEquals(null, harness.state.overlay)
+
+        harness.graph.providers.unregister(provider)
+        viewModel.showScreen(Screen.HOME)
+        val moved = File(harness.directory, "relocated ")
+        assertTrue(backing.renameTo(moved))
+        viewModel.bookmarks.edit(saved, saved.title, moved.path, BookmarkList.HOME)
+        val edited = harness.state.homeBookmarks.single()
+        assertEquals(saved.id, edited.id)
+        viewModel.openBookmark(edited)
+        val local = requireNotNull(harness.graph.local.refFor(moved.path))
+        assertTrue(harness.awaitUntil { (harness.state.overlay as? Overlay.OpenBookmarkedVault)?.folder?.ref == local })
+        viewModel.dismissOverlay()
+        viewModel.dismissMessage()
+        assertTrue(moved.resolve("gocryptfs.conf").delete())
+        viewModel.openBookmark(edited)
+        assertTrue(harness.awaitUntil { harness.state.message != null })
+        assertEquals(null, harness.state.overlay)
+        assertTrue(moved.listFiles().orEmpty().isEmpty())
     }
 
     @Test

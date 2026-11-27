@@ -201,6 +201,18 @@ class ArchiveMemberEditTest {
         assertFalse(Capability.RENAME in members(root).single().capabilities)
     }
 
+    @Test fun `export to an open zip with plaintext scratch files keeps the vault original`() = runBlocking {
+        val root = open("bundle.zip", zip("old" to "original"))
+        val vault = MemoryStorageProvider("vault-test")
+        registry.register(vault)
+        val note = vault.file(vault.root, "note", "private")
+        val result = OperationEngine(registry).run(OperationRequest(type = OperationType.MOVE, sources = listOf(note),
+            destination = root, vaultConfirmed = true))
+        assertEquals(StorageError.UNSUPPORTED, result.outcomes.single().error)
+        assertEquals("private", vault.text(note))
+        assertEquals(listOf("old"), onDisk())
+    }
+
     @Test fun `a file can be written into an archive`() {
         val root = open("bundle.zip", zip("one.txt" to "first"))
         val loose = loose("added.txt", "new body")

@@ -6,6 +6,10 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.storage.Secrets
 import com.lunaexplorer.app.storage.VaultLocked
 import com.lunaexplorer.app.storage.VaultUnreadable
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -82,8 +86,19 @@ class VaultAccess(
         return true
     }
 
-    fun discard() {
-        graph.vault.discard()
+    suspend fun discard() {
+        try {
+            withContext(Dispatchers.IO) {
+                synchronized(graph.fileVaultPasswords) {
+                    graph.fileVaultPasswords.forgetAll()
+                    graph.vault.discard()
+                }
+            }
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            message("Could not discard saved credentials")
+            return
+        }
         DebugLog.i(VAULT) { "Discarded" }
         state.update { it.copy(vaultLocked = false) }
         persist()

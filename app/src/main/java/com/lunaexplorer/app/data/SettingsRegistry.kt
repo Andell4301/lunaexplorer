@@ -12,7 +12,7 @@ import kotlinx.serialization.json.intOrNull
 object SettingsRegistry {
 
     val pages: List<String> = listOf(
-        "Appearance", "Where Luna opens", "Files and folders", "Media categories",
+        "Appearance", "Where Luna opens", "Files and folders", "Vaults", "Media categories",
         "Video player", "Audio player", "Subtitles", "PDF viewer", "Terminal",
         "Deleting", "Storage access", "Open with Luna", "Document provider", "Network",
         "Bookmarks", "Stored procedures", "Default apps", "Debug log",
@@ -58,6 +58,14 @@ object SettingsRegistry {
             { it.showHidden }, { p, v -> p.copy(showHidden = v) }))
         add(flag("files.thumbnails", "Files and folders", "Thumbnails",
             { it.thumbnails }, { p, v -> p.copy(thumbnails = v) }))
+        add(int("files.vaultThumbnailsMaxMb", "Vaults", "Vault thumbnail file size (MB)", 0..Int.MAX_VALUE,
+            { it.vaultThumbnailsMaxMb }, { p, v -> p.copy(vaultThumbnailsMaxMb = v) }))
+        add(vaultThumbnailOverrides())
+        add(int("files.vaultLockTimeoutMinutes", "Vaults", "Background vault lock timeout (minutes)", 0..Int.MAX_VALUE,
+            { it.vaultLockTimeoutMinutes }, { p, v -> p.copy(vaultLockTimeoutMinutes = v) }))
+        add(vaultPasswords())
+        add(flag("vaults.blockVaultScreenshots", "Vaults", "Block screenshots in vaults",
+            { it.blockVaultScreenshots }, { p, v -> p.copy(blockVaultScreenshots = v) }))
         add(int("files.gridCell", "Files and folders", "Custom tile size", 0..512,
             { it.gridCell }, { p, v -> p.copy(gridCell = v) }))
         add(choice("files.dropAction", "Files and folders", "Drag and drop", DropAction.entries,
@@ -163,6 +171,10 @@ object SettingsRegistry {
             { it.showAppData }, { p, v -> p.copy(showAppData = v) }))
 
         add(openWithLuna())
+        add(flag("openWith.offerSaveFiles", "Open with Luna", "Save with Luna",
+            { it.offerSaveFiles }, { p, v -> p.copy(offerSaveFiles = v) }))
+        add(flag("openWith.offerSoundPicker", "Open with Luna", "Sound picker",
+            { it.offerSoundPicker }, { p, v -> p.copy(offerSoundPicker = v) }))
 
         add(flag("documents.enabled", "Document provider", "Serve folders to other apps",
             { it.documentsProvider }, { p, v -> p.copy(documentsProvider = v) },

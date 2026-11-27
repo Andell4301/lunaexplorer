@@ -8,6 +8,7 @@ import com.lunaexplorer.app.storage.transfer.TransferAccount
 import com.lunaexplorer.app.storage.transfer.TransferCredentials
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
+import com.lunaexplorer.app.storage.VaultPasswordTransfer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -46,6 +47,8 @@ data class TransferSource(
     /** B2 application keys by account id, carried under the same condition. */
     val b2Keys: Map<String, String> = emptyMap(),
     val transferCredentials: Map<String, TransferCredentials> = emptyMap(),
+    val hasVaultPasswords: Boolean = false,
+    val vaultPasswords: List<VaultPasswordTransfer> = emptyList(),
 )
 
 sealed interface TransferWrite {

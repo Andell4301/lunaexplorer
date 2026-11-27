@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlin.math.roundToInt
 
 @Composable
@@ -24,27 +25,41 @@ internal fun EmbeddedSubtitleViewer(source: PlaybackSource, track: MediaTrack, o
     var metadata by remember(source, track) { mutableStateOf(false) }
     val progress = remember(source, track) { MutableStateFlow<Float?>(null) }
     val fraction by progress.collectAsState()
+    val transcript = remember(source, track) { mutableStateOf<EmbeddedSubtitleDocument?>(null) }
     val loaded = remember(source, track) {
         scope.async(start = CoroutineStart.LAZY) {
             try {
-                Result.success(readEmbeddedSubtitleDocument(source, requireNotNull(track.readableSubtitle)) { progress.value = it })
+                val text = readEmbeddedSubtitleDocument(source, requireNotNull(track.readableSubtitle)) { progress.value = it }
+                ensureActive()
+                transcript.value = text
+                Result.success(Unit)
             } catch (error: Exception) {
                 ensureActive()
                 Result.failure(error)
             }
         }
     }
-    DisposableEffect(loaded) { onDispose { loaded.cancel() } }
+    DisposableEffect(loaded) { onDispose { loaded.cancel(); transcript.value = null } }
     val session = remember(loaded, metadata) {
         val showMetadata = metadata
         TextEditorSession.forText(track to metadata, track.label, scope, "This subtitle track could not be read",
             language = CodeLanguage.PLAIN_TEXT) {
-            val document = loaded.await().getOrThrow()
+            loaded.await().getOrThrow()
+            val document = checkNotNull(transcript.value)
             if (showMetadata) document.metadata else document.text
         }
     }
     DisposableEffect(session) { onDispose { session.close() } }
-    TextEditorScreen(session, code = false, onDismiss, onScheme = {}, copySubject = "subtitle text", controls = {
+    val unlocked = LocalUnlockedVaults.current
+    LaunchedEffect(source, unlocked, session) {
+        if (source.vaultId != null && unlocked != null) {
+            unlocked.first { source.vaultId !in it }
+            loaded.cancel()
+            transcript.value = null
+            session.close()
+        }
+    }
+    TextEditorScreen(session, code = false, onDismiss, onScheme = {}, copySubject = "subtitle text", vaultId = source.vaultId, controls = {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             FilterChip(selected = metadata, onClick = { metadata = !metadata }, label = { Text("Metadata") })

@@ -33,8 +33,8 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "1.8.0"
+        versionCode = 19
+        versionName = "1.9.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true; aidl = true }
@@ -134,6 +134,34 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
+if (System.getProperty("os.name").equals("Linux", ignoreCase = true)) {
+    val sdk = androidComponents.sdkComponents.sdkDirectory.get().asFile
+    val cmake = File(sdk, "cmake/3.22.1/bin/cmake")
+    val hostDir = layout.buildDirectory.dir("native/vault-host").get().asFile
+    val hostVault = tasks.register("buildHostVault") {
+        inputs.dir("src/main/cpp")
+        outputs.files(File(hostDir, "libluna_vault.so"), File(hostDir, "libvault_go.so"))
+        val exec = project.objects.newInstance<HostNativeExec>()
+        doLast {
+            exec.ops.exec {
+                environment("JAVA_HOME", System.getProperty("java.home"))
+                commandLine(cmake, "-S", file("src/main/cpp"), "-B", hostDir, "-G", "Ninja",
+                    "-DCMAKE_MAKE_PROGRAM=${File(cmake.parentFile, "ninja")}")
+            }
+            exec.ops.exec { commandLine(cmake, "--build", hostDir, "--target", "luna_vault") }
+        }
+    }
+    tasks.withType<Test>().configureEach {
+        dependsOn(hostVault)
+        systemProperty("java.library.path", "$hostDir:${System.getProperty("java.library.path")}")
+    }
+}
+
+interface HostNativeExec {
+    @get:javax.inject.Inject
+    val ops: org.gradle.process.ExecOperations
+}
+
 tasks.withType<Test>().configureEach {
     testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     jvmArgs("--enable-native-access=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-opens=java.base/java.io=ALL-UNNAMED",
@@ -157,9 +185,11 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
             "Landroidx/work/impl/WorkDatabase_Impl;" to "()V",
             "Lcom/lunaexplorer/app/work/OperationWorker;" to "(Landroid/content/Context;Landroidx/work/WorkerParameters;)V",
             "Lcom/lunaexplorer/app/work/ProcedureScheduleWorker;" to "(Landroid/content/Context;Landroidx/work/WorkerParameters;)V",
+            "Lcom/lunaexplorer/app/work/VaultTimeoutReceiver;" to "()V",
             "Landroidx/work/WorkManagerInitializer;" to "()V",
             "Lcom/lunaexplorer/app/LunaApplication;" to "()V",
             "Lcom/lunaexplorer/app/MainActivity;" to "()V",
+            "Lcom/lunaexplorer/app/RingtonePickerActivity;" to "()V",
             "Lcom/lunaexplorer/app/playback/PlaybackService;" to "()V",
             "Lcom/lunaexplorer/app/terminal/TerminalService;" to "()V",
             "Lcom/lunaexplorer/app/ui/TerminalWorkspaceModel;" to "(Landroid/app/Application;)V",
@@ -251,6 +281,16 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         require(missingNative.isEmpty()) {
             "Release DEX is missing local terminal JNI entry points: $missingNative"
         }
+        val vaultMethods = mapOf(
+            "mount" to "([B[BZ)J", "lock" to "(J)V", "knownRename" to "(J)Z", "stat" to "(J[B[J)J",
+            "configContents" to "(J)[B", "configDigest" to "([B[B)J",
+            "openDirectory" to "(J[B)J", "readDirectory" to "(J[B)J", "create" to "(J[BZ)J", "remove" to "(J[BZ)J",
+            "rename" to "(J[B[BZ)J", "open" to "(J[BZ[J)J", "transfer" to "(J[BIIJZ)J",
+            "close" to "(JZ)J",
+        )
+        require(vaultMethods.all { (name, sig) ->
+            hasMethod("Lcom/lunaexplorer/app/storage/gocryptfs/NativeVolume;", name, sig)
+        }) { "Release DEX is missing gocryptfs JNI entry points" }
         val fields = mapOf(
             // SevenZDictionaries fits 7z dictionaries to their content through this one.
             "Lorg/apache/commons/compress/archivers/sevenz/SevenZFile;" to "archive",

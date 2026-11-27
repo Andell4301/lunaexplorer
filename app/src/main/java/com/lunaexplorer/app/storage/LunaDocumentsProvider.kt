@@ -29,6 +29,7 @@ import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.protectVaultBacking
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
@@ -113,6 +114,7 @@ class LunaDocumentsProvider : DocumentsProvider() {
         val writing = access and ParcelFileDescriptor.MODE_WRITE_ONLY != 0
         val entry = blocking(signal) { provider.stat(ref) }
         if (entry.directory) throw FileNotFoundException("${entry.name} is a folder")
+        if (writing) graph().providers.protectVaultBacking(ref)
         val path = (provider as? PathAddressable)?.pathOf(ref)
         if (path != null) {
             if (writing && Capability.WRITE !in entry.capabilities) throw FileNotFoundException("${entry.name} cannot be written")
@@ -128,6 +130,7 @@ class LunaDocumentsProvider : DocumentsProvider() {
 
     override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String = guard {
         val (provider, parent) = locate(parentDocumentId)
+        graph().providers.protectVaultBacking(parent)
         val created = runBlocking { provider.create(parent, displayName, directory = mimeType == Document.MIME_TYPE_DIR, mimeType = mimeType) }
         childrenChanged(parentDocumentId)
         idOf(created.ref)
@@ -137,6 +140,7 @@ class LunaDocumentsProvider : DocumentsProvider() {
     override fun deleteDocument(documentId: String) {
         guard {
             val (provider, ref) = locate(documentId)
+            graph().providers.protectVaultBacking(ref, includesChildren = true)
             val parent = runCatching { runBlocking { provider.parentOf(ref) } }.getOrNull()
             runBlocking { provider.delete(ref) }
             parent?.let { childrenChanged(idOf(it)) }
@@ -145,6 +149,7 @@ class LunaDocumentsProvider : DocumentsProvider() {
 
     override fun renameDocument(documentId: String, displayName: String): String? = guard {
         val (provider, ref) = locate(documentId)
+        graph().providers.protectVaultBacking(ref, includesChildren = true)
         val renamed = runBlocking { provider.rename(ref, displayName) }
         runCatching { runBlocking { provider.parentOf(renamed.ref) } }.getOrNull()?.let { childrenChanged(idOf(it)) }
         idOf(renamed.ref).takeIf { it != documentId }

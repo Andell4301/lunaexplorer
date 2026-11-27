@@ -25,6 +25,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.serialization.json.JsonElement
+import kotlinx.coroutines.isActive
 
 // Inline pages, not nested dialogs: a text field in an AlertDialog inside the settings Dialog
 // never goes idle.
@@ -33,6 +34,7 @@ internal fun SettingsTransferPage(
     state: BrowserState,
     viewModel: BrowserViewModel,
     actions: LunaActions,
+    initialExportCategory: String? = null,
 ) {
     val preview by viewModel.transfer.preview.collectAsState()
     val reading = preview
@@ -40,13 +42,13 @@ internal fun SettingsTransferPage(
     // Drop the pending import on exit; otherwise reopening the page resumes it against stale state.
     DisposableEffect(Unit) { onDispose { viewModel.transfer.dropImport() } }
 
-    var exporting by rememberSaveable { mutableStateOf(false) }
+    var exporting by rememberSaveable(initialExportCategory) { mutableStateOf(initialExportCategory != null) }
     if (reading != null) {
         ImportTree(reading, viewModel, actions, onClose = { viewModel.transfer.dropImport() })
         return
     }
     if (exporting) {
-        ExportTree(state, viewModel, actions, onClose = { exporting = false })
+        ExportTree(state, viewModel, actions, initialExportCategory, onClose = { exporting = false })
         return
     }
 
@@ -62,13 +64,17 @@ private fun ExportTree(
     state: BrowserState,
     viewModel: BrowserViewModel,
     actions: LunaActions,
+    initialCategory: String?,
     onClose: () -> Unit,
 ) {
-    val source = remember(state) { viewModel.transfer.snapshot() }
     val defaults by viewModel.transfer.openDefaults.collectAsState()
+    val hasVaultPasswords by viewModel.transfer.hasVaultPasswords.collectAsState()
+    val source = remember(state, defaults, hasVaultPasswords) { viewModel.transfer.snapshot() }
+    val scope = rememberCoroutineScope()
+    var authenticating by remember { mutableStateOf(false) }
     // Sensitive units read as null while the vault is closed, so offer them whenever there are
     // accounts and a vault that can carry their passwords.
-    val available = remember(source, defaults) {
+    val available = remember(source) {
         SettingsRegistry.units.filter {
             it.read(source) != null ||
                 (it.sensitive && it.mayHold(source) && viewModel.transfer.canCarryPasswords())
@@ -80,7 +86,7 @@ private fun ExportTree(
     var chosen by rememberSaveable {
         mutableStateOf(available.filterNot { it.sensitive }.map { it.id }.toSet())
     }
-    var page by rememberSaveable { mutableStateOf<String?>(null) }
+    var page by rememberSaveable(initialCategory) { mutableStateOf(initialCategory) }
 
     val pages = remember(available) { SettingsRegistry.pages.filter { p -> available.any { it.page == p } } }
     val open = page
@@ -111,18 +117,21 @@ private fun ExportTree(
             val carryingSecrets = chosen.any { it in secretIds }
             Button(
                 onClick = {
+                    val selection = chosen.toSet()
                     val write = { withPasswords: Boolean ->
-                        viewModel.transfer.prepareExport(chosen, withPasswords)
+                        viewModel.transfer.prepareExport(selection, withPasswords)
                         actions.saveSettings(suggestedName())
                     }
-                    // Authenticate before opening the vault or the picker, so a refusal leaves no
-                    // partial file. If the vault won't open, export without the passwords.
                     if (!carryingSecrets) write(false)
-                    else actions.unlockVault { allowed ->
-                        write(allowed && viewModel.transfer.unlockForExport())
+                    else {
+                        authenticating = true
+                        actions.unlockVault { allowed ->
+                            authenticating = false
+                            if (scope.isActive && allowed && viewModel.transfer.unlockForExport(selection)) write(true)
+                        }
                     }
                 },
-                enabled = chosen.isNotEmpty(),
+                enabled = chosen.isNotEmpty() && !authenticating,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(if (carryingSecrets) "Confirm and export ${chosen.size}" else "Export ${chosen.size}") }
             if (carryingSecrets) {
@@ -229,14 +238,14 @@ private fun ImportTree(preview: TransferPreview, viewModel: BrowserViewModel, ac
                 onClick = {
                     val selected = chosen
                     val items = kept(preview, dropped)
-                    val take = {
+                    val take = { authenticated: Boolean ->
                         if (viewModel.transfer.preview.value === preview) {
-                            viewModel.transfer.import(selected, items) { onClose() }
+                            viewModel.transfer.import(selected, items, authenticated) { onClose() }
                         }
                     }
                     if (viewModel.transfer.needsAuthentication(selected, items)) {
-                        actions.unlockVault { proved -> if (proved) take() }
-                    } else take()
+                        actions.unlockVault { proved -> if (proved) take(true) }
+                    } else take(false)
                 },
                 enabled = chosen.isNotEmpty(),
                 modifier = Modifier.fillMaxWidth(),
@@ -445,7 +454,7 @@ private fun LeafRow(
     warning: String = "",
     onCheck: (Boolean) -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
+    Row(Modifier.fillMaxWidth().settingsSearchAnchor(label).heightIn(min = 52.dp)
         .combinedClickable(onClick = { onCheck(!checked) }, role = Role.Checkbox),
         verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked = checked, onCheckedChange = onCheck,

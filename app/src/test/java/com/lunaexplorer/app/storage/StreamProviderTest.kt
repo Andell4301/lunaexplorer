@@ -15,6 +15,11 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.StorageException
+import kotlinx.coroutines.runBlocking
+import java.io.FileNotFoundException
+import android.provider.OpenableColumns
 import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -51,6 +56,78 @@ import java.util.concurrent.atomic.AtomicInteger
 class StreamProviderTest {
     @get:Rule val temporary = TemporaryFolder()
     private val bytes = ByteArray(12) { it.toByte() }
+
+    @Test
+    @Config(application = LunaApplication::class, shadows = [CapturedStreamProxy::class])
+    fun `a confirmed vault share grants one pinned read only file until revoked`(): Unit = runBlocking {
+        val context = RuntimeEnvironment.getApplication() as LunaApplication
+        val graph = context.graph
+        val provider = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-test")
+        graph.providers.register(provider)
+        val file = temporary.newFile("private.txt").apply { writeBytes(bytes) }
+        val entry = provider.stat(requireNotNull(provider.referenceTo(file.path)))
+        val uri = graph.vaultShares.create(entry)
+        val controller = Robolectric.buildContentProvider(StreamProvider::class.java)
+            .create(ProviderInfo().apply { authority = "${context.packageName}.stream" })
+        val stream = controller.get()
+        val storage = Shadow.extract<CapturedStreamProxy>(context.getSystemService(StorageManager::class.java))
+        ShadowBinder.setCallingPid(Process.myPid() + 1)
+        try {
+            assertFalse(uri.toString().contains(entry.name) || uri.toString().contains(entry.ref.provider))
+            assertNull(storageUriOrNull(context, graph.providers, entry.ref))
+            assertThrows(StorageException::class.java) { graph.incoming.referenceTo(uri) }
+            assertNull(stream.getTypeAnonymous(uri))
+            assertThrows(FileNotFoundException::class.java) { stream.openFile(StreamProvider.uriFor(context, entry.ref), "r") }
+            assertThrows(FileNotFoundException::class.java) { stream.openFile(uri, "rw") }
+            stream.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null).use {
+                assertTrue(it.moveToFirst())
+                assertEquals(entry.name, it.getString(0))
+            }
+            assertTrue(file.renameTo(File(temporary.root, "old")))
+            file.writeText("replacement")
+            stream.openFile(uri, "r").use {
+                val proxy = requireNotNull(storage.callback)
+                val actual = ByteArray(bytes.size)
+                assertEquals(bytes.size, proxy.onRead(0, bytes.size, actual))
+                assertArrayEquals(bytes, actual)
+                graph.vaultShares.revokeMount(entry.ref.provider)
+                assertThrows(ErrnoException::class.java) { proxy.onRead(0, bytes.size, actual) }
+                assertThrows(ErrnoException::class.java) { proxy.onGetSize() }
+                assertThrows(FileNotFoundException::class.java) { stream.openFile(uri, "r") }
+                assertThrows(FileNotFoundException::class.java) { stream.query(uri, null, null, null, null) }
+                assertNull(stream.getType(uri))
+            }
+        } finally {
+            storage.callback?.onRelease()
+            graph.vaultShares.revoke(uri)
+            graph.providers.unregister(provider)
+            ShadowBinder.reset()
+            controller.shutdown()
+        }
+    }
+
+    @Test fun `an unused vault share expires even if its cleanup timer slept`(): Unit = runBlocking {
+        val provider = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-test")
+        val entry = provider.stat(requireNotNull(provider.referenceTo(temporary.newFile().path)))
+        var now = 0L
+        val shares = VaultShares(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider))) { now }
+        val uri = shares.create(entry)
+        try {
+            assertEquals(entry, shares.entry(uri))
+            now += ExternalStreamLeases.HANDOFF_TIMEOUT_MS + 1
+            assertThrows(FileNotFoundException::class.java) { shares.entry(uri) }
+        } finally { shares.revoke(uri) }
+    }
+
+    @Test fun `sharing refuses a replacement at the path the user originally chose`(): Unit = runBlocking {
+        val provider = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-test")
+        val file = temporary.newFile("original").apply { writeText("first") }
+        val chosen = provider.stat(requireNotNull(provider.referenceTo(file.path)))
+        val shares = VaultShares(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider)))
+        assertTrue(file.renameTo(File(temporary.root, "moved")))
+        file.writeText("second")
+        assertThrows(FileNotFoundException::class.java) { runBlocking { shares.create(chosen) } }
+    }
 
     @Test
     @Config(application = LunaApplication::class, shadows = [CapturedStreamProxy::class])

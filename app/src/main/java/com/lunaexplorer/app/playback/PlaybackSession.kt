@@ -3,10 +3,16 @@ package com.lunaexplorer.app.playback
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import com.lunaexplorer.app.MainActivity
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 
 // The viewer owns the player; this releases only the session, whose ID must be unique while live.
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -14,17 +20,20 @@ internal class PlaybackSession(
     private val context: Context,
     private val player: Player,
     private val id: String,
+    private val privateSession: Boolean = false,
     private val onRefused: () -> Unit,
 ) {
     var session: MediaSession? = null
         private set
     private var started = false
+    private var vaultControls: VaultPlaybackControls? = null
 
     val published: Boolean get() = session != null
 
     fun open() {
         if (session != null) return
-        val built = MediaSession.Builder(context, player)
+        val controls = if (privateSession) VaultPlaybackControls(player) else null
+        val built = MediaSession.Builder(context, controls ?: player)
             .setId(id)
             .setSessionActivity(PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
@@ -36,6 +45,8 @@ internal class PlaybackSession(
             .setCallback(LunaSessionCallback)
             .build()
         session = built
+        controls?.attach()
+        vaultControls = controls
         BackgroundPlayback.publish(built, onRefused)
     }
 
@@ -45,6 +56,8 @@ internal class PlaybackSession(
         started = false
         BackgroundPlayback.withdraw(context, open)
         open.release()
+        vaultControls?.detach()
+        vaultControls = null
     }
 
     // Ask on every start because Android may have stopped the service.
@@ -62,6 +75,55 @@ internal class PlaybackSession(
 
     private fun seekButton(icon: Int, command: Int, label: String, slot: Int): CommandButton =
         CommandButton.Builder(icon).setPlayerCommand(command).setDisplayName(label).setSlots(slot).build()
+}
+
+// System media controllers get transport state only, including when embedded tags contain cover art or lyrics.
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal class VaultPlaybackControls(private val playback: Player) : SimpleBasePlayer(playback.applicationLooper) {
+    private val metadata = MediaMetadata.Builder().setTitle("Vault").build()
+    private val item = MediaItem.Builder().setMediaMetadata(metadata).build()
+    private val listener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) = invalidateState()
+    }
+
+    fun attach() = playback.addListener(listener)
+    fun detach() = playback.removeListener(listener)
+
+    override fun getState(): State {
+        val duration = playback.duration
+        val commands = Player.Commands.Builder().addAll(Player.COMMAND_GET_TIMELINE, Player.COMMAND_GET_METADATA,
+            Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
+        for (command in intArrayOf(Player.COMMAND_PLAY_PAUSE, Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD,
+            Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
+            commands.addIf(command, playback.isCommandAvailable(command))
+        }
+        return State.Builder().setAvailableCommands(commands.build())
+            .setPlaylist(listOf(MediaItemData.Builder("vault").setMediaItem(item).setMediaMetadata(metadata)
+                .setIsSeekable(playback.isCurrentMediaItemSeekable)
+                .setDurationUs(if (duration < 0) C.TIME_UNSET else duration * 1000).build()))
+            .setContentPositionMs { playback.currentPosition }
+            .setContentBufferedPositionMs { playback.bufferedPosition }
+            .setSeekBackIncrementMs(playback.seekBackIncrement)
+            .setSeekForwardIncrementMs(playback.seekForwardIncrement)
+            .setPlaybackSuppressionReason(playback.playbackSuppressionReason)
+            .setPlayWhenReady(playback.playWhenReady, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            .setPlaybackState(playback.playbackState)
+            .build()
+    }
+
+    override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+        playback.playWhenReady = playWhenReady
+        return Futures.immediateVoidFuture()
+    }
+
+    override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+        when (seekCommand) {
+            Player.COMMAND_SEEK_BACK -> playback.seekBack()
+            Player.COMMAND_SEEK_FORWARD -> playback.seekForward()
+            else -> playback.seekTo(positionMs)
+        }
+        return Futures.immediateVoidFuture()
+    }
 }
 
 // Remote controllers may seek and pause; file choice, speed and repeat belong to the viewer.

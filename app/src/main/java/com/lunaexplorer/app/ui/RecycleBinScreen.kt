@@ -97,14 +97,24 @@ fun RecycleBinScreen(viewModel: BrowserViewModel) {
     }
 
     if (confirmEmpty) {
+        var overwrite by remember(acting) { mutableStateOf(false) }
+        val eligible by produceState(false, acting) { value = viewModel.operations.canOverwriteFiles(acting.map { it.ref }) }
         AlertDialog(
             onDismissRequest = { confirmEmpty = false },
             icon = { Icon(Icons.Outlined.DeleteForever, null) },
             title = { Text("Delete ${acting.size} ${if (acting.size == 1) "item" else "items"} forever?") },
-            text = { Text("This is permanent. Nothing here can be put back afterwards.") },
+            text = {
+                Column {
+                    Text("This is permanent. Nothing here can be put back afterwards.")
+                    if (eligible) {
+                        SwitchRow("Overwrite then delete", overwrite) { overwrite = it }
+                        if (overwrite) OverwriteLimit()
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(
-                    onClick = { viewModel.operations.emptyBin(acting); selected = emptySet(); confirmEmpty = false },
+                    onClick = { viewModel.operations.emptyBin(acting, overwrite); selected = emptySet(); confirmEmpty = false },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) { Text("Delete forever") }
             },

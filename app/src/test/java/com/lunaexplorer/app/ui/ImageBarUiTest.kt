@@ -1,10 +1,12 @@
 package com.lunaexplorer.app.ui
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.ViewerKind
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -26,7 +28,7 @@ class ImageBarUiTest : RobolectricBrowserUiTest() {
 
     private fun counted(text: String) = compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
 
-    @Test fun aTapHidesTheBarAndAnotherBringsItBack() {
+    private fun openFirstPicture() {
         File(fixture.directory, "first.gif").writeBytes(picture)
         File(fixture.directory, "second.gif").writeBytes(picture)
         awaitListing()
@@ -40,6 +42,38 @@ class ImageBarUiTest : RobolectricBrowserUiTest() {
         }
         // The file list behind the viewer names the picture too; only the viewer's bar counts them.
         compose.onNodeWithText("1 of 2").assertIsDisplayed()
+    }
+
+    @Test fun theFirstPinchZoomsContinuouslyWithBothFingersDown() {
+        openFirstPicture()
+        val image = compose.onNodeWithContentDescription("first.gif")
+        val fitted = image.getUnclippedBoundsInRoot()
+        val window = compose.onNode(isDialog())
+        window.performTouchInput {
+            val start = Offset(width * .1f, 0f)
+            down(0, center - start)
+            moveBy(0, Offset(1f, 0f))
+            down(1, center + start)
+            updatePointerTo(0, center - start * 1.1f)
+            updatePointerTo(1, center + start * 1.1f)
+            move()
+        }
+        compose.waitForIdle()
+        window.performTouchInput {
+            val reach = Offset(width * .3f, 0f)
+            updatePointerTo(0, center - reach)
+            updatePointerTo(1, center + reach)
+            move()
+        }
+        val zoomed = image.getUnclippedBoundsInRoot()
+        window.performTouchInput { up(1); up(0) }
+        assertTrue("The same centred pinch should carry the left edge well beyond the viewport",
+            zoomed.left < fitted.left - (fitted.right - fitted.left) / 2)
+        compose.onNodeWithText("1 of 2").assertIsDisplayed()
+    }
+
+    @Test fun aTapHidesTheBarAndAnotherBringsItBack() {
+        openFirstPicture()
 
         compose.onNodeWithContentDescription("first.gif").performClick()
         awaitCondition("The bar left the picture", 5_000) { !counted("1 of 2") }

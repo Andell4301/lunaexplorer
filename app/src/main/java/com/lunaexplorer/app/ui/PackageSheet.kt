@@ -25,6 +25,7 @@ import com.lunaexplorer.app.storage.PackageBundle
 import com.lunaexplorer.app.storage.PackagePart
 import com.lunaexplorer.app.storage.PartKind
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 
 @Composable
 fun PackageSheet(
@@ -47,6 +48,7 @@ fun PackageSheet(
 
     BottomSheet(onDismiss) {
         Column(Modifier.padding(bottom = 24.dp)) {
+            if (entry.ref.isVaultEntry) VaultViewerLabel(entry.ref.provider)
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Android, null, Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
@@ -71,14 +73,14 @@ fun PackageSheet(
             }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
 
-            SheetAction(Icons.Outlined.GetApp, "Install", "Put this package on the device", onClick = onInstall)
+            if (!entry.ref.isVaultEntry) SheetAction(Icons.Outlined.GetApp, "Install", "Put this package on the device", onClick = onInstall)
             packageName?.let { name ->
                 if (installed != null) {
                     SheetAction(Icons.AutoMirrored.Outlined.Launch, "Open the installed app", name) { viewModel.packages.launch(name) }
                 }
                 SheetAction(Icons.Outlined.Storefront, "View in the Play Store", name) { viewModel.packages.openStore(name) }
             }
-            SheetAction(Icons.Outlined.FolderZip, "Look inside", "Browse it as an archive", onClick = onBrowse)
+            if (!entry.ref.isVaultEntry) SheetAction(Icons.Outlined.FolderZip, "Look inside", "Browse it as an archive", onClick = onBrowse)
             SheetAction(Icons.Outlined.Description, "View the manifest", "What the package declares", onClick = onManifest)
             SheetAction(Icons.Outlined.Info, "Details", "Version, certificate and everything else", onClick = onProperties)
             SheetAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open", "Choose a handler or a type", onClick = onOpenWith)

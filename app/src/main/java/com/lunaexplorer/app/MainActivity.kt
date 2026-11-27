@@ -7,10 +7,9 @@ import android.content.ComponentName
 import com.lunaexplorer.app.storage.OpenCandidate
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import androidx.biometric.BiometricManager
-import androidx.biometric.BiometricPrompt
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import com.lunaexplorer.app.storage.Shortcuts
@@ -26,9 +25,10 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.withResumed
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lunaexplorer.app.storage.DeviceStorage
 import com.lunaexplorer.app.storage.ExternalStreamService
@@ -36,6 +36,8 @@ import com.lunaexplorer.app.storage.storageUri
 import com.lunaexplorer.app.ui.ActivityPictureInPicture
 import com.lunaexplorer.app.ui.BrowserViewModel
 import com.lunaexplorer.app.ui.LocalPictureInPicture
+import com.lunaexplorer.app.ui.LocalVaultOverview
+import com.lunaexplorer.app.ui.VaultOverview
 import com.lunaexplorer.app.ui.LunaActions
 import com.lunaexplorer.app.ui.LunaApp
 import com.lunaexplorer.app.model.ThemeMode
@@ -58,6 +60,35 @@ class MainActivity : FragmentActivity() {
     private val requestedQueue = mutableStateOf(false)
     private val requestedTerminal = mutableStateOf(false)
     private lateinit var pictureInPicture: ActivityPictureInPicture
+    private lateinit var authentication: DeviceAuthentication
+    private val vaultOverview = VaultOverview(this)
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        vaultOverview.windowFocusChanged(hasFocus)
+    }
+
+    override fun onUserLeaveHint() {
+        vaultOverview.leaving(true)
+        super.onUserLeaveHint()
+    }
+
+    override fun onPause() {
+        vaultOverview.leaving(true)
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vaultOverview.leaving(false)
+    }
+
+    @androidx.annotation.RequiresApi(29)
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        vaultOverview.leaving(!isTopResumedActivity)
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+    }
+    private lateinit var vm: BrowserViewModel
 
     // App-launched activities also trigger auto-enter PiP; startActivity routes through this override.
     @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
@@ -72,21 +103,6 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    // No negative button: BiometricPrompt rejects one when DEVICE_CREDENTIAL is allowed.
-    private fun promptForVault(onDone: (Boolean) -> Unit) {
-        val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this),
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = onDone(true)
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = onDone(false)
-            })
-        prompt.authenticate(BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock Luna's credentials")
-            .setSubtitle("The passwords and keys for your accounts are kept behind this")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-            .build())
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -96,8 +112,26 @@ class MainActivity : FragmentActivity() {
         if (intent.action == TerminalService.ACTION_OPEN) requestedTerminal.value = true
     }
 
+    override fun onStart() {
+        (application as LunaApplication).graph.fileVaults.foreground()
+        super.onStart()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) {
+            (application as LunaApplication).graph.fileVaults.background(vm.state.value.preferences.vaultLockTimeoutMinutes)
+        }
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        vm = ViewModelProvider(this, object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                BrowserViewModel(application, (application as LunaApplication).graph) as T
+        })[BrowserViewModel::class.java]
+        authentication = DeviceAuthentication(this)
         requestedFolder.value = Shortcuts.folderFrom(intent)
         // On recreation the ViewModel already holds whatever this intent opened.
         if (savedInstanceState == null) requestedFile.value = ViewerAdvertising.viewRequestFrom(intent)
@@ -106,14 +140,15 @@ class MainActivity : FragmentActivity() {
         pictureInPicture = ActivityPictureInPicture(this)
         enableEdgeToEdge()
         setContent {
-            val vm: BrowserViewModel = viewModel(factory = remember {
-                object : ViewModelProvider.Factory {
-                    @Suppress("UNCHECKED_CAST")
-                    override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                        BrowserViewModel(application, (application as LunaApplication).graph) as T
-                }
-            })
             val state by vm.state.collectAsStateWithLifecycle()
+            val volumes = (application as LunaApplication).graph.fileVaults
+            val timeoutMessage by volumes.timeoutMessage.collectAsStateWithLifecycle()
+            LaunchedEffect(timeoutMessage) {
+                timeoutMessage?.let { message ->
+                    vm.showMessage(message)
+                    volumes.timeoutMessage.compareAndSet(message, null)
+                }
+            }
             val pendingQueue by requestedQueue
             LaunchedEffect(state.ready, pendingQueue) {
                 if (state.ready && pendingQueue) {
@@ -143,7 +178,7 @@ class MainActivity : FragmentActivity() {
                 val request = pendingFile
                 if (state.ready && request != null) {
                     requestedFile.value = null
-                    vm.openExternal(request.uri, request.type)
+                    vm.openExternal(request.uri, request.type, request.save)
                 }
             }
             val systemDark = isSystemInDarkTheme()
@@ -163,7 +198,10 @@ class MainActivity : FragmentActivity() {
             val settingsWriter = rememberLauncherForActivityResult(
                 ActivityResultContracts.CreateDocument("application/json"),
             ) { uri ->
-                if (uri != null) vm.transfer.onExportTarget(uri) else vm.transfer.cancelExport()
+                if (uri != null) vm.transfer.onExportTarget(uri, authenticate = {
+                    lifecycle.withResumed { }
+                    authentication.authenticate("Unlock Luna's credentials")
+                }) else vm.transfer.cancelExport()
             }
             val settingsReader = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                 if (uri != null) vm.transfer.openForImport(uri) { }
@@ -185,15 +223,17 @@ class MainActivity : FragmentActivity() {
                 else vm.showMessage("Enable notifications in Android settings to see background progress.")
             }
             val working = state.operations.any { it.status == "QUEUED" || it.status == "RUNNING" }
-            LaunchedEffect(working) {
-                if (!notificationRequested && working && Build.VERSION.SDK_INT >= 33 &&
+            val unlockedVaults by volumes.unlocked.collectAsStateWithLifecycle()
+            val needsNotifications = working || unlockedVaults.isNotEmpty()
+            LaunchedEffect(needsNotifications) {
+                if (!notificationRequested && needsNotifications && Build.VERSION.SDK_INT >= 33 &&
                     ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                     notificationRequested = true
                     notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
 
-            CompositionLocalProvider(LocalPictureInPicture provides pictureInPicture) {
+            CompositionLocalProvider(LocalPictureInPicture provides pictureInPicture, LocalVaultOverview provides vaultOverview) {
                 LunaApp(vm, LunaActions(
                     grantFolder = { path ->
                         try {
@@ -203,6 +243,7 @@ class MainActivity : FragmentActivity() {
                         }
                     },
                     open = { entry, share -> openEntry(entry, share, vm) },
+                    shareVaultFile = ::shareVaultFile,
                     openWith = { entry, candidate, type -> openEntry(entry, share = false, vm = vm, typeOverride = type, candidate = candidate) },
                     shareReport = { id -> shareReport(id, vm) },
                     requestNotifications = {
@@ -222,7 +263,11 @@ class MainActivity : FragmentActivity() {
                             vm.showMessage("This device does not expose the all-files access setting")
                         }
                     },
-                    unlockVault = { onDone -> promptForVault(onDone) },
+                    unlockVault = { onDone -> lifecycleScope.launch {
+                        onDone(authentication.authenticate("Unlock Luna's credentials",
+                            "The passwords and keys for your accounts are kept behind this"))
+                    } },
+                    authenticateFileVault = { authentication.authenticate("Vault password") },
                     saveSettings = { name ->
                         try {
                             settingsWriter.launch(name)
@@ -248,9 +293,17 @@ class MainActivity : FragmentActivity() {
                             }
                         }
                     },
-                ))
+                )) { secure, protectRecents ->
+                    vaultOverview.browser(protectRecents, secure)
+                }
             }
         }
+    }
+
+    override fun onDestroy() {
+        vaultOverview.close()
+        authentication.close()
+        super.onDestroy()
     }
 
     private inline fun launchFirst(intents: List<Intent>, launch: (Intent) -> Unit): Boolean {
@@ -287,6 +340,30 @@ class MainActivity : FragmentActivity() {
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { vm.showMessage("Could not export report: ${error.message}") }
         }
+    }
+
+    private suspend fun shareVaultFile(entry: Entry): String? {
+        val graph = (application as LunaApplication).graph
+        var pending: Uri? = null
+        return try {
+            val uri = graph.vaultShares.create(entry)
+            pending = uri
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return null
+            if (entry.ref.provider !in graph.fileVaults.unlocked.value) return "Vault locked"
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = entry.mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("Vault file", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "Share vault file"))
+            pending = null
+            null
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: ActivityNotFoundException) { "No installed app can share this file type" }
+        catch (_: java.io.FileNotFoundException) { "Vault file unavailable. Select it again." }
+        catch (_: Exception) { "Could not share the vault file" }
+        finally { pending?.let(graph.vaultShares::revoke) }
     }
 
     private fun openEntry(

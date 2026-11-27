@@ -66,6 +66,25 @@ class FolderNavigationTest {
         assertTrue(state.loading)
     }
 
+    @Test fun `leaving vault search clears private rows and the typed filter before another folder loads`() {
+        browsing()
+        val vault = MemoryStorageProvider("vault-private")
+        val secret = vault.file(vault.root, "confidential.jpg", "data")
+        harness.graph.providers.register(vault)
+        viewModel.navigate(Location(listOf(Crumb(vault.root, "Private"))))
+        arrived(vault.root)
+        viewModel.search("confidential", "FILE", null, null, null)
+        assertTrue(harness.awaitUntil { state.view is View.Search && state.entries.any { it.ref == secret } })
+        viewModel.setFilter("confidential")
+        hold(first)
+        viewModel.navigate(Location(home.crumbs + Crumb(first, "folder1")))
+        held(first)
+        assertTrue(state.entries.isEmpty())
+        assertEquals("", state.filter)
+        gates.getValue(first).complete(Unit)
+        arrived(first)
+    }
+
     @Test fun `a second tap opens a sibling using the displayed folders parent`() {
         browsing()
         hold(first)

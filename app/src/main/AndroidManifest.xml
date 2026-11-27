@@ -140,6 +140,25 @@
                 <data android:mimeType="application/x-sqlite3" />
             </intent-filter>
         </activity-alias>
+        <activity-alias android:name=".open.SaveAlias" android:targetActivity=".MainActivity"
+            android:exported="true" android:label="@string/save_with_luna">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity-alias>
+        <activity android:name=".RingtonePickerActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" />
+        <activity-alias android:name=".open.SoundsAlias" android:targetActivity=".RingtonePickerActivity"
+            android:exported="true" android:label="@string/sound_picker">
+            <intent-filter>
+                <action android:name="android.intent.action.RINGTONE_PICKER" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
         <provider android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
@@ -159,6 +178,7 @@
                 <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
             </intent-filter>
         </provider>
+        <receiver android:name=".work.VaultTimeoutReceiver" android:exported="false" />
         <service android:name=".storage.ExternalStreamService" android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
         <!-- No external session connections; Media3 registers media buttons at runtime. -->

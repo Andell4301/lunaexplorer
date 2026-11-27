@@ -49,7 +49,6 @@ import java.nio.file.StandardOpenOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.withContext
@@ -82,12 +81,13 @@ internal fun HexViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
             }
             val settle = if (staged == null && viewModel.files.overNetwork(entry)) NETWORK_SETTLE_MILLIS else 0
             session = HexSession(bytes!!, this, settle)
-            awaitCancellation()
+            viewModel.awaitViewerClose(entry.ref)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             failure = error.message ?: HexSession.UNREADABLE
         } finally {
+            session = null
             withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { bytes?.close() }
                 staged?.delete()

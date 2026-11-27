@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.ui
 
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.foundation.ScrollIndicatorState
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -106,6 +107,7 @@ internal fun FastDropdownMenu(
 ) {
     val state = rememberScrollState()
     DropdownMenu(expanded = expanded, onDismissRequest = onDismissRequest,
+        properties = PopupProperties(focusable = true, securePolicy = LocalVaultWindowPolicy.current),
         modifier = Modifier.fastScroll(state), scrollState = state, content = content)
 }
 

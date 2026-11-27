@@ -3,6 +3,8 @@ package com.lunaexplorer.app.storage
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -29,6 +31,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.FileNotFoundException
+import com.lunaexplorer.core.isVaultEntry
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
@@ -43,35 +46,54 @@ class StreamProvider : ContentProvider() {
 
     override fun onCreate(): Boolean = true
 
-    private fun registry() = (requireNotNull(context).applicationContext as LunaApplication).graph.providers
+    private val graph get() = (requireNotNull(context).applicationContext as LunaApplication).graph
 
     private fun refOf(uri: Uri): NodeRef {
         val segments = uri.pathSegments
         if (segments.size != 2) throw FileNotFoundException("Not one of Luna's files")
         val key = decodeKey(segments[1]) ?: throw FileNotFoundException("Not one of Luna's files")
-        return NodeRef(segments[0], key)
+        val ref = NodeRef(segments[0], key)
+        if (ref.isVaultEntry) throw FileNotFoundException("Vault files are private")
+        return ref
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         if (mode != "r") throw FileNotFoundException("Luna's files are opened for reading only")
-        val ref = refOf(uri)
         val caller = runCatching { callingPackage }.getOrNull() ?: "Another app"
-        val provider = runCatching { registry().provider(ref) }.getOrElse { throw FileNotFoundException(it.message) }
         val context = requireNotNull(context)
         val external = Binder.getCallingPid() != Process.myPid() && caller != context.packageName
+        if (uri.pathSegments.size == 1) {
+            if (!external) throw FileNotFoundException("Open this file from its vault")
+            return graph.vaultShares.open(uri, handler)
+        }
+        val ref = refOf(uri)
+        val provider = runCatching { graph.providers.provider(ref) }.getOrElse { throw FileNotFoundException(it.message) }
         val lease = if (external) ExternalStreamService.acquire(context, uri) else null
         return openForReading(context, provider, ref, handler, caller, allowProxy = external) { lease?.close() }
     }
 
-    override fun getType(uri: Uri): String? = runCatching {
-        val ref = refOf(uri)
-        runBlocking { registry().provider(ref).stat(ref) }.mimeType
-    }.getOrNull()
+    override fun getType(uri: Uri): String? {
+        return try {
+            if (uri.pathSegments.size == 1) {
+                if (Binder.getCallingUid() != Process.myUid() && requireNotNull(context).checkCallingUriPermission(uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) return null
+                graph.vaultShares.entry(uri).mimeType
+            } else {
+                val ref = refOf(uri)
+                runBlocking { graph.providers.provider(ref).stat(ref) }.mimeType
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+    }
+
+    override fun getTypeAnonymous(uri: Uri): String? = if (uri.pathSegments.size == 1) null else getType(uri)
 
     override fun query(uri: Uri, projection: Array<String>?, selection: String?, selectionArgs: Array<String>?, sortOrder: String?): Cursor {
-        val ref = refOf(uri)
-        val entry = runCatching { runBlocking { registry().provider(ref).stat(ref) } }
-            .getOrElse { throw FileNotFoundException(it.message) }
+        val entry = if (uri.pathSegments.size == 1) graph.vaultShares.entry(uri) else try {
+            val ref = refOf(uri)
+            runBlocking { graph.providers.provider(ref).stat(ref) }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { throw FileNotFoundException(error.message) }
         val columns = projection ?: arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
         val cursor = MatrixCursor(columns, 1)
         cursor.addRow(columns.map { column ->

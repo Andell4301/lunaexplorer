@@ -26,7 +26,11 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
     private fun ref(value: NodeRef): String = json.encodeToString(value)
     private fun nodeRef(text: String): NodeRef = json.decodeFromString(text)
     private fun refs(text: String): List<NodeRef> = json.decodeFromString(text)
-    private fun conflictRows(text: String): List<ConflictRow> = json.decodeFromString(text)
+    private val vaultRequests = mutableMapOf<String, OperationRequest>()
+    private val vaultConflicts = mutableMapOf<String, List<ConflictRow>>()
+    private val closedVaults = mutableSetOf<String>()
+
+    private fun conflictRows(id: String, text: String): List<ConflictRow> = vaultConflicts[id] ?: json.decodeFromString(text)
     private val lock = Mutex()
     private var lastPublishedAt = 0L
     private val _queue = MutableStateFlow<List<QueueItem>>(emptyList())
@@ -82,11 +86,15 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
 
     suspend fun forgetAllOpenDefaults() = io { writableDatabase.execSQL("DELETE FROM open_defaults") }
 
+    internal fun isLiveDatabase(path: String): Boolean = path.endsWith(".db") &&
+        File(path).canonicalFile.parentFile == context.getDatabasePath("luna.db").parentFile?.canonicalFile
+
+    internal fun containsLiveDatabase(folder: String): Boolean =
+        context.getDatabasePath("luna.db").canonicalFile.toPath().startsWith(File(folder).canonicalFile.toPath())
+
     // VACUUM INTO includes the WAL and requires SQLite 3.27+; never fall back to copying a live database file.
     suspend fun snapshot(path: String, name: String): File? = io {
-        val databases = context.getDatabasePath("luna.db").parentFile ?: return@io null
-        if (File(path).canonicalFile.parentFile != databases.canonicalFile) return@io null
-        if (!path.endsWith(".db")) return@io null
+        if (!isLiveDatabase(path)) return@io null
         val folder = File(context.cacheDir, "snapshot-${UUID.randomUUID()}")
         try {
             check(folder.mkdirs()) { "Could not create the snapshot folder" }
@@ -126,7 +134,7 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
                     val count = readableDatabase.rawQuery("SELECT COUNT(*) FROM operation_events WHERE operation_id=?", arrayOf(operationId)).use { c -> c.moveToFirst(); c.getLong(0) }
                     val messages = (if (count > 100) listOf("Showing the latest 100 of $count events. Share the full report to view all results.") else emptyList()) + events.map { it.first }.filter { it.isNotBlank() }
                     add(QueueItem(operationId, cursor.getString(1), cursor.getString(2), cursor.getString(3), cursor.getLong(4), cursor.getString(5),
-                        messages, events.flatMap { it.second }.distinct(), conflicts = conflictRows(cursor.getString(6))))
+                        messages, events.flatMap { it.second }.distinct(), conflicts = conflictRows(operationId, cursor.getString(6))))
                 }
             }
         }
@@ -147,11 +155,14 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         publish()
     }
     private fun insertOperation(request: OperationRequest, title: String) {
+        val vault = request.involvesVault
+        if (vault) check(request.vaultProviders.none { it in closedVaults }) { "Vault closed" }
         writableDatabase.insertOrThrow("operations", null, ContentValues().apply {
-            put("id", request.id); put("created", System.currentTimeMillis()); put("payload", encodeRequest(request))
-            put("title", title); put("status", "QUEUED")
+            put("id", request.id); put("created", System.currentTimeMillis()); put("payload", if (vault) VAULT_JOB + (if (request.overwriteSource) "overwrite/" else "") + request.id else json.encodeToString(request))
+            put("title", if (vault) "Vault operation" else title); put("status", "QUEUED")
             put("procedure_id", request.procedureId)
         })
+        if (vault) vaultRequests[request.id] = request
     }
     suspend fun enqueueProcedure(request: OperationRequest, title: String, scheduled: Boolean = false): Boolean = io {
         require(request.type == OperationType.PROCEDURE && request.procedureId != null)
@@ -174,8 +185,13 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
     suspend fun request(id: String): OperationRequest? = io {
         readableDatabase.rawQuery("SELECT payload FROM operations WHERE id=?", arrayOf(id)).use { if (it.moveToFirst()) decodeRequest(it.getString(0)) else null }
     }
-    suspend fun saveConflicts(id: String, conflicts: List<ItemOutcome>) = io {
+    suspend fun saveConflicts(id: String, conflicts: List<ItemOutcome>, vault: Boolean = false) = io {
         val rows = conflicts.map { ConflictRow(it.source, it.sourceDirectory, it.conflictName.orEmpty()) }
+        if (id in vaultRequests) {
+            if (rows.isEmpty()) vaultConflicts.remove(id) else vaultConflicts[id] = rows
+            return@io
+        }
+        if (vault) return@io
         writableDatabase.update("operations", ContentValues().apply { put("conflicts", json.encodeToString(rows)) }, "id=?", arrayOf(id))
         Unit
     }
@@ -185,7 +201,7 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         db.beginTransaction()
         try {
             val original = db.rawQuery("SELECT payload,title,conflicts FROM operations WHERE id=? AND status='CONFLICT' AND cancelled=0", arrayOf(id)).use { c ->
-                if (!c.moveToFirst()) null else Triple(decodeRequest(c.getString(0)), c.getString(1), conflictRows(c.getString(2)))
+                if (!c.moveToFirst()) null else decodeRequest(c.getString(0))?.let { Triple(it, c.getString(1), conflictRows(id, c.getString(2))) }
             }
             if (original == null) return@io false
             val rows = original.third
@@ -195,20 +211,20 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
             val replacement = original.first.copy(
                 id = UUID.randomUUID().toString(),
                 sources = retried.mapNotNull { it.ref },
+                retryVaults = original.first.vaultProviders,
                 name = name ?: original.first.name,
                 conflictPolicy = if (name == null) policy else ConflictPolicy.ASK,
             )
-            db.insertOrThrow("operations", null, ContentValues().apply {
-                put("id", replacement.id); put("created", System.currentTimeMillis()); put("payload", encodeRequest(replacement))
-                put("title", "Resolve: ${original.second}"); put("status", "QUEUED")
-            })
-            val detail = if (name == null) "Conflicted items queued with the selected policy"
+            insertOperation(replacement, "Resolve: ${original.second}")
+            val vault = replacement.involvesVault
+            if (vault) vaultConflicts[id] = remaining
+            val detail = if (name == null || vault) "Conflicted items queued with the selected policy"
                 else "Retried as $name" + if (remaining.isEmpty()) "" else "; ${remaining.size} still waiting"
             if (remaining.isEmpty()) {
                 db.execSQL("UPDATE operations SET status='RESOLVED',conflicts='[]',detail=? WHERE id=?", arrayOf(detail, id))
             } else {
                 db.execSQL("UPDATE operations SET conflicts=?,detail=? WHERE id=?",
-                    arrayOf(json.encodeToString(remaining), detail, id))
+                    arrayOf(if (vault) "[]" else json.encodeToString(remaining), detail, id))
             }
             db.setTransactionSuccessful()
             true
@@ -217,12 +233,20 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
     suspend fun hasQueued(): Boolean = io {
         readableDatabase.rawQuery("SELECT 1 FROM operations WHERE status='QUEUED' LIMIT 1", null).use { it.moveToFirst() }
     }
+    internal suspend fun pendingSources(): Set<NodeRef> = io {
+        readableDatabase.rawQuery("SELECT payload FROM operations WHERE status IN ('QUEUED','RUNNING','CONFLICT')",
+            null).use { cursor ->
+            buildSet { while (cursor.moveToNext()) decodeRequest(cursor.getString(0))?.let { addAll(it.sources) } }
+        }
+    }
     /** Call only while holding the queue's execution mutex: every RUNNING row is then stale. */
     suspend fun recoverInterrupted() = io {
         val interrupted = readableDatabase.rawQuery("SELECT payload FROM operations WHERE status='RUNNING'", null).use { cursor ->
-            buildList { while (cursor.moveToNext()) add(decodeRequest(cursor.getString(0))) }
+            buildList { while (cursor.moveToNext()) decodeRequest(cursor.getString(0))?.let { add(it) } }
         }
-        writableDatabase.execSQL("UPDATE operations SET status='INTERRUPTED',detail='Execution was interrupted. Inspect the recorded results and staging objects before starting a new operation. Sources may remain alongside completed copies.' WHERE status='RUNNING'")
+        interruptMissingVaultRequests()
+        writableDatabase.execSQL("UPDATE operations SET status='INTERRUPTED',detail=? WHERE status='RUNNING' AND (payload LIKE ? OR payload LIKE ?)", arrayOf(INTERRUPTED_OVERWRITE, "${VAULT_JOB}overwrite/%", "%\"overwriteSource\":true%"))
+        writableDatabase.execSQL("UPDATE operations SET status='INTERRUPTED',detail=? WHERE status='RUNNING'", arrayOf(INTERRUPTED_RUNNING))
         publish()
         interrupted
     }
@@ -251,7 +275,7 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         publish()
     }
     suspend fun progress(id: String, bytes: Long, name: String, detail: String) = io {
-        writableDatabase.update("operations", ContentValues().apply { put("bytes", bytes); put("current_name", name); put("detail", detail) }, "id=?", arrayOf(id))
+        writableDatabase.update("operations", ContentValues().apply { put("bytes", bytes); put("current_name", name); put("detail", detail) }, "id=? AND status!='INTERRUPTED'", arrayOf(id))
         publish(force = false)
     }
     suspend fun journal(id: String, detail: String, artifacts: List<NodeRef>, result: String? = null, source: NodeRef? = null, destination: NodeRef? = null) = io {
@@ -263,13 +287,13 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
                 put("artifacts", json.encodeToString(artifacts.distinct()))
                 put("source", source?.let { ref(it) }); put("destination", destination?.let { ref(it) })
             })
-            db.update("operations", ContentValues().apply { put("detail", detail) }, "id=?", arrayOf(id))
+            db.update("operations", ContentValues().apply { put("detail", detail) }, "id=? AND status!='INTERRUPTED'", arrayOf(id))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         publish(force = false)
     }
     suspend fun finish(id: String, status: String, detail: String) = io {
-        writableDatabase.execSQL("UPDATE operations SET status=CASE WHEN cancelled=1 AND ?='CONFLICT' THEN 'CANCELLED' ELSE ? END,detail=? WHERE id=?", arrayOf(status, status, detail, id))
+        writableDatabase.execSQL("UPDATE operations SET status=CASE WHEN cancelled=1 AND ?='CONFLICT' THEN 'CANCELLED' ELSE ? END,detail=? WHERE id=? AND status!='INTERRUPTED'", arrayOf(status, status, detail, id))
         publish()
     }
     suspend fun exportReport(id: String, file: File) = io {
@@ -374,10 +398,52 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         }
     }
 
-    private fun encodeRequest(r: OperationRequest): String = json.encodeToString(r)
-    private fun decodeRequest(raw: String): OperationRequest = json.decodeFromString(raw)
+    suspend fun closeVault(providerId: String): List<String> = io {
+        closedVaults += providerId
+        val orphaned = interruptMissingVaultRequests()
+        val ids = vaultRequests.values.filter { job ->
+            providerId in job.vaultProviders
+        }.map { it.id }
+        val active = _queue.value.filter { it.id in ids && it.status in setOf("QUEUED", "RUNNING") }.map { it.id }
+        for (id in ids) {
+            val detail = if (vaultRequests[id]?.overwriteSource == true && _queue.value.any { it.id == id && it.status == "RUNNING" }) {
+                "Vault closed. Originals may be partially overwritten; inspect any published copy."
+            } else "Vault closed; inspect completed changes and staging objects"
+            writableDatabase.execSQL("UPDATE operations SET cancelled=1,status='INTERRUPTED',detail=? WHERE id=? AND status IN ('QUEUED','CONFLICT','RUNNING')", arrayOf(detail, id))
+            vaultRequests.remove(id)
+            vaultConflicts.remove(id)
+        }
+        publish()
+        active + orphaned
+    }
+
+    private fun interruptMissingVaultRequests(): List<String> {
+        val active = mutableListOf<String>()
+        readableDatabase.rawQuery("SELECT id,status,payload FROM operations WHERE status IN ('QUEUED','CONFLICT','RUNNING') AND payload LIKE ?",
+            arrayOf("$VAULT_JOB%")).use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0)
+                if (id in vaultRequests) continue
+                val status = cursor.getString(1)
+                if (status != "CONFLICT") active += id
+                val detail = when {
+                    status != "RUNNING" -> "Vault session ended"
+                    cursor.getString(2).startsWith("${VAULT_JOB}overwrite/") -> INTERRUPTED_OVERWRITE
+                    else -> INTERRUPTED_RUNNING
+                }
+                writableDatabase.execSQL("UPDATE operations SET status='INTERRUPTED',detail=? WHERE id=?", arrayOf(detail, id))
+            }
+        }
+        return active
+    }
+
+    private fun decodeRequest(raw: String): OperationRequest? =
+        if (raw.startsWith(VAULT_JOB)) vaultRequests[raw.substringAfterLast('/')] else json.decodeFromString<OperationRequest>(raw)
 
     private companion object {
+        const val VAULT_JOB = "vault-session/"
+        const val INTERRUPTED_OVERWRITE = "Overwrite interrupted. Originals may be partially overwritten; inspect any published copy."
+        const val INTERRUPTED_RUNNING = "Execution was interrupted. Inspect the recorded results and staging objects before starting a new operation. Sources may remain alongside completed copies."
         /** Keys are `ext:<extension>` or `mime:<type>/<subtype>`. */
         const val OPEN_DEFAULTS_TABLE = "CREATE TABLE open_defaults (" +
             "\"key\" TEXT PRIMARY KEY, target TEXT NOT NULL, mime TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '')"

@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.ui
 
+import com.lunaexplorer.app.playback.MAX_SUBTITLE_BYTES
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas

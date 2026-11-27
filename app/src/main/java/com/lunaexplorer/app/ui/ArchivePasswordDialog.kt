@@ -15,6 +15,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -23,6 +24,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 
 @Composable
 fun ArchivePasswordDialog(
@@ -32,13 +35,15 @@ fun ArchivePasswordDialog(
     onUnlock: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var password by rememberSaveable { mutableStateOf("") }
+    ProtectDialogOverview(true)
+    var password by remember { mutableStateOf("") }
     var reveal by rememberSaveable { mutableStateOf(false) }
     val ready = password.isNotEmpty() && !verifying
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(title) },
-        text = {
+        text = vaultDialogContent(true) {
             Column {
                 OutlinedTextField(password, { password = it }, label = { Text("Password") },
                     singleLine = true, modifier = Modifier.fillMaxWidth(),

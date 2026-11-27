@@ -1,10 +1,10 @@
 package com.lunaexplorer.app.ui
 
+import com.lunaexplorer.app.playback.MAX_SUBTITLE_BYTES
 import java.io.File
 import java.io.InputStream
 import java.util.Locale
 
-internal const val MAX_SUBTITLE_BYTES = 24L * 1024 * 1024
 private val SUBTITLE_MIME_TYPES = mapOf(
     "srt" to "application/x-subrip", "ass" to "text/x-ssa", "ssa" to "text/x-ssa",
     "vtt" to "text/vtt", "ttml" to "application/ttml+xml", "dfxp" to "application/ttml+xml",

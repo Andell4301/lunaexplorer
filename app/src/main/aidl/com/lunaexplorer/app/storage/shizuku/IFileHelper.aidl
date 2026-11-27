@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.storage.shizuku;
 
 import android.os.ParcelFileDescriptor;
+import com.lunaexplorer.app.storage.shizuku.IOverwriteControl;
 
 // Entries and roots travel as JSON. A failure is an IllegalStateException whose message is the
 // StorageError name, a newline, then the text: binder carries few exception types, and that is one.
@@ -39,4 +40,6 @@ interface IFileHelper {
     byte[] readAt(long handle, long offset, int length) = 19;
     void append(long handle, in byte[] bytes) = 20;
     void close(long handle, boolean sync) = 21;
+    void checkOverwrite(String item) = 22;
+    void overwriteAndDelete(String item, in byte[] expectedDigest, IOverwriteControl control) = 23;
 }
