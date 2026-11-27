@@ -21,7 +21,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-class LunaDatabase(private val context: Context, databaseName: String = "luna.db") : SQLiteOpenHelper(context, databaseName, null, 2) {
+class LunaDatabase(private val context: Context, databaseName: String = "luna.db") : SQLiteOpenHelper(context, databaseName, null, 3) {
     private val json = SessionCodec.json
     private fun ref(value: NodeRef): String = json.encodeToString(value)
     private fun nodeRef(text: String): NodeRef = json.decodeFromString(text)
@@ -42,7 +42,7 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
     override fun onConfigure(db: SQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE session (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE operations (id TEXT PRIMARY KEY, created INTEGER NOT NULL, payload TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0, current_name TEXT NOT NULL DEFAULT '', conflicts TEXT NOT NULL DEFAULT '[]', cancelled INTEGER NOT NULL DEFAULT 0, procedure_id TEXT)")
+        db.execSQL("CREATE TABLE operations (id TEXT PRIMARY KEY, created INTEGER NOT NULL, payload TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0, current_name TEXT NOT NULL DEFAULT '', conflicts TEXT NOT NULL DEFAULT '[]', cancelled INTEGER NOT NULL DEFAULT 0, procedure_id TEXT, interruption_dismissed INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE INDEX operation_order ON operations(status, created)")
         db.execSQL("CREATE INDEX procedure_order ON operations(procedure_id, created)")
         db.execSQL("CREATE TABLE operation_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL REFERENCES operations(id), message TEXT NOT NULL, artifacts TEXT NOT NULL DEFAULT '[]', source TEXT, destination TEXT)")
@@ -51,11 +51,14 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         db.execSQL(OPEN_DEFAULTS_TABLE)
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion != 1 || newVersion != 2) {
+        if (oldVersion !in 1..2 || newVersion != 3) {
             throw SQLiteException("Unsupported Luna database schema: $oldVersion (expected $newVersion)")
         }
-        db.execSQL("ALTER TABLE operations ADD COLUMN procedure_id TEXT")
-        db.execSQL("CREATE INDEX procedure_order ON operations(procedure_id, created)")
+        if (oldVersion == 1) {
+            db.execSQL("ALTER TABLE operations ADD COLUMN procedure_id TEXT")
+            db.execSQL("CREATE INDEX procedure_order ON operations(procedure_id, created)")
+        }
+        db.execSQL("ALTER TABLE operations ADD COLUMN interruption_dismissed INTEGER NOT NULL DEFAULT 0")
     }
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { lock.withLock { block() } }
 
@@ -124,7 +127,21 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         val now = System.nanoTime()
         if (!force && now - lastPublishedAt < 150_000_000L) return
         lastPublishedAt = now
-        _queue.value = readableDatabase.rawQuery("SELECT id,title,status,detail,bytes,current_name,conflicts FROM operations WHERE status IN ('RUNNING','QUEUED','CONFLICT','INTERRUPTED') OR id IN (SELECT id FROM operations WHERE status NOT IN ('RUNNING','QUEUED','CONFLICT','INTERRUPTED') ORDER BY created DESC,rowid DESC LIMIT 100) ORDER BY CASE status WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 WHEN 'CONFLICT' THEN 2 WHEN 'INTERRUPTED' THEN 3 ELSE 4 END,created DESC,rowid DESC", null).use { cursor ->
+        _queue.value = readableDatabase.rawQuery(
+            """
+                SELECT id,title,status,detail,bytes,current_name,conflicts,interruption_dismissed FROM operations
+                WHERE status IN ('RUNNING','QUEUED','CONFLICT','INTERRUPTED')
+                    OR id IN (SELECT id FROM operations WHERE status NOT IN ('RUNNING','QUEUED','CONFLICT','INTERRUPTED')
+                        ORDER BY created DESC,rowid DESC LIMIT 100)
+                ORDER BY CASE
+                    WHEN status='RUNNING' THEN 0
+                    WHEN status='QUEUED' THEN 1
+                    WHEN status='CONFLICT' THEN 2
+                    WHEN status='INTERRUPTED' AND interruption_dismissed=0 THEN 3
+                    ELSE 4
+                END,created DESC,rowid DESC
+            """.trimIndent(), null,
+        ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
                     val operationId = cursor.getString(0)
@@ -134,7 +151,8 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
                     val count = readableDatabase.rawQuery("SELECT COUNT(*) FROM operation_events WHERE operation_id=?", arrayOf(operationId)).use { c -> c.moveToFirst(); c.getLong(0) }
                     val messages = (if (count > 100) listOf("Showing the latest 100 of $count events. Share the full report to view all results.") else emptyList()) + events.map { it.first }.filter { it.isNotBlank() }
                     add(QueueItem(operationId, cursor.getString(1), cursor.getString(2), cursor.getString(3), cursor.getLong(4), cursor.getString(5),
-                        messages, events.flatMap { it.second }.distinct(), conflicts = conflictRows(operationId, cursor.getString(6))))
+                        messages, events.flatMap { it.second }.distinct(), conflicts = conflictRows(operationId, cursor.getString(6)),
+                        interruptionDismissed = cursor.getInt(7) != 0))
                 }
             }
         }
@@ -265,6 +283,10 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
     }
     suspend fun cancel(id: String) = io {
         writableDatabase.execSQL("UPDATE operations SET cancelled=1,status=CASE WHEN status IN ('QUEUED','CONFLICT') THEN 'CANCELLED' ELSE status END WHERE id=?", arrayOf(id))
+        publish()
+    }
+    internal suspend fun dismissInterruption(id: String) = io {
+        writableDatabase.execSQL("UPDATE operations SET interruption_dismissed=1 WHERE id=? AND status='INTERRUPTED'", arrayOf(id))
         publish()
     }
     suspend fun isCancelled(id: String): Boolean = io {

@@ -14,7 +14,12 @@ import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.isVaultEntry
 
-internal data class VaultScreenshots(val block: Boolean = true, val allowed: String? = null, val visible: String? = allowed) {
+internal data class VaultScreenshots(
+    val block: Boolean = true,
+    val allowed: String? = null,
+    val visible: String? = allowed,
+    val unlockedVaults: Set<String> = emptySet(),
+) {
     fun blocks(ref: NodeRef?): Boolean = ref?.isVaultEntry == true && block && ref.provider != allowed
 
     fun concealedTitle(location: Location?, roots: List<StorageRoot>): String? {
@@ -50,7 +55,8 @@ internal data class VaultScreenshots(val block: Boolean = true, val allowed: Str
             is Overlay.Properties -> overlay.entries.any { blocks(it.ref) }
             is Overlay.Terminal -> blocks(overlay.directory) || overlay.entries.any { blocks(it.ref) }
             Overlay.Queue -> state.operations.any { job ->
-                job.conflicts.any { blocks(it.ref) } || job.artifacts.any(::blocks)
+                // An expired vault reference in the journal is only an opaque session ID.
+                job.conflicts.any { blocks(it.ref) } || job.artifacts.any { it.provider in unlockedVaults && blocks(it) }
             }
             is Overlay.Overwrite -> overlay.inVault
             is Overlay.Drop -> blocks(overlay.destination) || overlay.entries.any { blocks(it.ref) }

@@ -90,38 +90,47 @@ internal fun ArchiveOpeningStrip(opening: ArchiveOpening, onCancel: () -> Unit) 
 }
 
 @Composable
-internal fun OperationsStrip(operation: QueueItem, active: Int, onQueue: () -> Unit) {
+internal fun OperationsStrip(operation: QueueItem, active: Int, onQueue: () -> Unit, onDismiss: (String) -> Unit) {
     val status = operation.status.uppercase()
-    val waiting = status == "CONFLICT" || status == "INTERRUPTED"
+    val interrupted = status == "INTERRUPTED"
+    val waiting = status == "CONFLICT" || interrupted
     val colors = MaterialTheme.colorScheme
     val accent = if (waiting) colors.onErrorContainer else colors.primary
     val muted = if (waiting) colors.onErrorContainer else colors.onSurfaceVariant
     Surface(color = if (waiting) colors.errorContainer else colors.surfaceContainerHigh) {
-        Row(
-            Modifier.fillMaxWidth()
-                .clickable(onClickLabel = "Open operations", role = Role.Button, onClick = onQueue)
-                .heightIn(min = 48.dp).padding(start = 14.dp, end = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (waiting) Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = accent)
-            else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                Text(operation.title, style = MaterialTheme.typography.bodyLarge,
-                    color = if (waiting) colors.onErrorContainer else colors.onSurface,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    if (waiting) status.lowercase().replaceFirstChar { it.uppercase() }
-                    else listOfNotNull("$active running", operation.bytes.takeIf { it > 0 }?.let { formatBytes(it) })
-                        .joinToString("  ·  "),
-                    style = MaterialTheme.typography.bodySmall, color = muted,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.weight(1f)
+                    .clickable(onClickLabel = "Open operations", role = Role.Button, onClick = onQueue)
+                    .heightIn(min = 48.dp).padding(start = 14.dp, end = if (interrupted) 0.dp else 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (waiting) Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = accent)
+                else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                    Text(operation.title, style = MaterialTheme.typography.bodyLarge,
+                        color = if (waiting) colors.onErrorContainer else colors.onSurface,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        if (waiting) status.lowercase().replaceFirstChar { it.uppercase() }
+                        else listOfNotNull("$active running", operation.bytes.takeIf { it > 0 }?.let { formatBytes(it) })
+                            .joinToString("  ·  "),
+                        style = MaterialTheme.typography.bodySmall, color = muted,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(when {
+                    interrupted -> "Details"
+                    waiting -> "Resolve"
+                    else -> "Operations"
+                }, style = MaterialTheme.typography.labelLarge, color = accent)
+                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp), tint = accent)
             }
-            Spacer(Modifier.width(8.dp))
-            Text(if (waiting) "Resolve" else "Operations",
-                style = MaterialTheme.typography.labelLarge, color = accent)
-            Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp), tint = accent)
+            if (interrupted) IconButton(onClick = { onDismiss(operation.id) }) {
+                Icon(Icons.Outlined.Close, "Dismiss interrupted operation", tint = accent)
+            }
         }
     }
 }

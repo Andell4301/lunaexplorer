@@ -371,6 +371,13 @@ class BrowserOperations internal constructor(
 
     fun cancelOperation(id: String) { scope.launch { graph.queue.cancel(id) } }
 
+    internal fun dismissInterruption(id: String) {
+        scope.launch {
+            try { graph.database.dismissInterruption(id) }
+            catch (_: Exception) { ensureActive(); showMessage("Could not dismiss the interrupted operation") }
+        }
+    }
+
     fun resolveConflict(id: String, policy: ConflictPolicy, name: String? = null) {
         resolveConflict(id, policy, name, confirmed = false)
     }

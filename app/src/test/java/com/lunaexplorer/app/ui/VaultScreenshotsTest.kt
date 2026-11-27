@@ -45,4 +45,21 @@ class VaultScreenshotsTest {
         assertTrue(VaultScreenshots().secureBrowser(state))
         assertFalse(VaultScreenshots(block = false).secureBrowser(state.copy(clipboard = clipboard)))
     }
+
+    @Test fun `an interrupted vault report can be captured after its vault locks`() {
+        val report = QueueItem("transfer", "Vault operation", "INTERRUPTED", artifacts = listOf(first))
+        val state = BrowserState(overlay = Overlay.Queue, operations = listOf(report))
+        assertTrue(VaultScreenshots(unlockedVaults = setOf(first.provider)).secureBrowser(state))
+        assertFalse(VaultScreenshots().secureBrowser(state))
+        val closed = VaultScreenshots(unlockedVaults = setOf(second.provider))
+        assertFalse(closed.secureBrowser(state))
+        assertFalse(closed.protectRecents(state))
+    }
+
+    @Test fun `a vault conflict that still displays a filename stays protected`() {
+        val report = QueueItem("transfer", "Vault operation", "CONFLICT", conflicts = listOf(ConflictRow(first, name = "private.pdf")))
+        val state = BrowserState(overlay = Overlay.Queue, operations = listOf(report))
+        assertTrue(VaultScreenshots().secureBrowser(state))
+        assertTrue(VaultScreenshots().protectRecents(state))
+    }
 }

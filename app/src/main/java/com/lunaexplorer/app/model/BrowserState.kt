@@ -27,6 +27,7 @@ data class QueueItem(
     val results: List<String> = emptyList(), val artifacts: List<NodeRef> = emptyList(),
     /** Items awaiting a decision, in retry order. A typed name renames the first. */
     val conflicts: List<ConflictRow> = emptyList(),
+    val interruptionDismissed: Boolean = false,
 ) {
     val conflictFolders: Boolean get() = conflicts.any { it.directory }
     val conflictFiles: Boolean get() = conflicts.any { !it.directory }
@@ -128,10 +129,11 @@ data class BrowserState(
     val recycleBin: Boolean get() = session.recycleBin ?: preferences.recycleBin
     val dropAction: DropAction get() = session.dropAction ?: preferences.dropAction
     val versionedDelete: VersionedDelete get() = session.versionedDelete ?: preferences.versionedDelete
-    val activeOperations: Int get() = operations.count { it.status.uppercase() in ACTIVE_OPERATIONS }
-    val leadOperation: QueueItem? get() = operations.firstOrNull { it.status.uppercase() in WAITING_OPERATIONS }
-        ?: operations.firstOrNull { it.status.uppercase() in ACTIVE_OPERATIONS }
+    val activeOperations: Int get() = operations.count { !it.interruptionDismissed && it.status.uppercase() in ACTIVE_OPERATIONS }
+    val leadOperation: QueueItem? get() = operations.firstOrNull { !it.interruptionDismissed && it.status.uppercase() in WAITING_OPERATIONS }
+        ?: operations.firstOrNull { it.status.uppercase() in RUNNING_OPERATIONS }
 }
 
-private val ACTIVE_OPERATIONS = setOf("QUEUED", "RUNNING", "CONFLICT", "INTERRUPTED")
+private val RUNNING_OPERATIONS = setOf("QUEUED", "RUNNING")
 private val WAITING_OPERATIONS = setOf("CONFLICT", "INTERRUPTED")
+private val ACTIVE_OPERATIONS = RUNNING_OPERATIONS + WAITING_OPERATIONS

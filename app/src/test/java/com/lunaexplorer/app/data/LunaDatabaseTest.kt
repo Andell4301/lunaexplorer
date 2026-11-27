@@ -132,7 +132,7 @@ class LunaDatabaseTest {
     @Test fun anUnsupportedDatabaseSchemaIsRefusedWithoutDeletingItsContents() = runBlocking {
         val request = operation()
         database.enqueue(request, "Queued copy")
-        database.writableDatabase.version = 3
+        database.writableDatabase.version = 4
         database.close()
         database = LunaDatabase(context, databaseName)
 
@@ -143,7 +143,7 @@ class LunaDatabaseTest {
                 assertTrue(it.moveToFirst())
                 assertEquals(request.id, it.getString(0))
             }
-            assertEquals(3, saved.version)
+            assertEquals(4, saved.version)
         }
     }
 
@@ -305,6 +305,28 @@ class LunaDatabaseTest {
         assertNull(database.claimNext())
         database.recoverInterrupted()
         assertNull(database.claimNext())
+    }
+
+    @Test fun `dismissing an interrupted operation survives reopening and keeps its report`() = runBlocking {
+        val vault = NodeRef("vault-test", "root")
+        val request = operation().copy(destination = vault, vaultConfirmed = true)
+        database.enqueue(request, "Private copy")
+        val artifact = NodeRef("local", "staging-ref")
+        database.journal(request.id, "Copying", listOf(artifact), "Staging recorded")
+        database.closeVault(vault.provider)
+        assertEquals(request.id, BrowserState(operations = database.queue.value).leadOperation?.id)
+
+        database.dismissInterruption(request.id)
+        reopen()
+        database.refreshQueue()
+        val state = BrowserState(operations = database.queue.value)
+        assertNull(state.leadOperation)
+        assertEquals(0, state.activeOperations)
+        val saved = state.operations.single()
+        assertEquals(request.id, saved.id)
+        assertEquals("INTERRUPTED", saved.status)
+        assertEquals(listOf(artifact), saved.artifacts)
+        assertEquals(listOf("Staging recorded"), saved.results)
     }
 
     @Test fun queuedCancellationPersistsAndPreventsClaim() = runBlocking {

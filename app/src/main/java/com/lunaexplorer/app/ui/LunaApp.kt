@@ -78,7 +78,7 @@ fun LunaApp(viewModel: BrowserViewModel, actions: LunaActions,
     val exceptions by viewModel.vaultScreenshotExceptions.collectAsState()
     val privateContent = unlocked.isNotEmpty() || state.roots.any { it.ref.isVaultEntry }
     val screenshots = VaultScreenshots(state.preferences.blockVaultScreenshots,
-        state.screenshotVault?.takeIf { it in unlocked && it in exceptions }, state.screenshotVault)
+        state.screenshotVault?.takeIf { it in unlocked && it in exceptions }, state.screenshotVault, unlockedVaults = unlocked)
     val secureWindow = screenshots.secureBrowser(state)
     val protectRecents = secureWindow || screenshots.allowed != null && screenshots.protectRecents(state)
     SideEffect { onScreenshotProtection(secureWindow, protectRecents) }
@@ -273,7 +273,8 @@ private fun LunaScaffold(
                                 exit = shrinkVertically() + fadeOut(),
                             ) {
                                 shownOperation[0]?.let { (operation, active) ->
-                                    OperationsStrip(operation, active, onQueue = { show(Overlay.Queue) })
+                                    OperationsStrip(operation, active, onQueue = { show(Overlay.Queue) },
+                                        onDismiss = viewModel.operations::dismissInterruption)
                                 }
                             }
                             Box(Modifier.fillMaxWidth().height(2.dp)) {
