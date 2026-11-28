@@ -98,12 +98,13 @@ data class BrowserState(
     val tab: BrowserTab? get() = tabs.find { it.id == activeTabId }
     val inBrowserHistory: Boolean get() = screen == Screen.BROWSER && tab?.let { it.index > it.floor } == true
     val location: Location? get() = tab?.location
-    val searchActive: Boolean get() = view is View.Search || view is View.Category
-    val searchSummary: String get() = when (val v = view) { is View.Search -> v.summary; is View.Category -> v.summary; else -> "" }
-    val searchNote: String get() = when (val v = view) { is View.Search -> v.note; is View.Category -> v.note; else -> "" }
+    val searchActive: Boolean get() = view is View.Results
+    val searchSummary: String get() = (view as? View.Results)?.summary.orEmpty()
+    val searchNote: String get() = (view as? View.Results)?.note.orEmpty()
     val directory: Entry? get() = (view as? View.Folder)?.directory
     val directoryPath: String? get() = (view as? View.Folder)?.path
     val folderKey: String? get() = (view as? View.Folder)?.folderKey
+    val folderPreferences: Preferences get() = preferences.inFolder(folderViews[folderKey])
     val listingRef: NodeRef? get() = (view as? View.Folder)?.listingRef
     // Visible rows can still belong to the previous folder while the next listing loads.
     val dropHere: Entry? get() = (view as? View.Folder)

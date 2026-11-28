@@ -430,7 +430,7 @@ private fun LunaScaffold(
             viewModel.search(query, type, min, max, after, regex, matchCase, text); dismiss()
         }
         Overlay.ViewOptions -> ViewOptionsSheet(
-            preferences = state.preferences.inFolder(state.folderViews[state.folderKey]),
+            preferences = state.folderPreferences,
             scopable = state.folderKey != null,
             startScoped = viewModel.folderHasOwnView(),
             onChange = viewModel::setViewOptions,

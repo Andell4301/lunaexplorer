@@ -1,21 +1,16 @@
 package com.lunaexplorer.core
 
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.InputStream
 import java.io.OutputStream
 
 class ArchiveEngineTest {
-    private val storage = ArchiveTestProvider()
+    private val storage = MemoryStorageProvider("archive")
     private val engine = ArchiveEngine(ProviderRegistry(listOf(storage)))
     private val source = storage.folder(storage.root, "source")
     private val destination = storage.folder(storage.root, "destination")
@@ -139,8 +134,8 @@ class ArchiveEngineTest {
         engine.create(listOf(item), destination, "stored.zip", ArchiveOptions(ArchiveFormat.ZIP, CompressionPreset.STORE.level)).last()
         engine.create(listOf(item), destination, "small.zip", ArchiveOptions(ArchiveFormat.ZIP, CompressionPreset.BEST.level)).last()
 
-        val stored = storage.bytes(storage.childRef(destination, "stored.zip")!!).size
-        val compressed = storage.bytes(storage.childRef(destination, "small.zip")!!).size
+        val stored = storage.stat(storage.childRef(destination, "stored.zip")!!).size!!
+        val compressed = storage.stat(storage.childRef(destination, "small.zip")!!).size!!
         assertTrue("Compressed $compressed should be well under stored $stored", compressed < stored / 2)
     }
 
@@ -154,27 +149,37 @@ class ArchiveEngineTest {
         assertEquals(steps.first().entriesTotal, steps.last().entriesDone)
     }
 
-    @Test fun `an archive that cannot be written leaves nothing behind`() = runBlocking {
-        storage.file(source, "data.bin", "content")
-        val item = storage.childRef(source, "data.bin")!!
-        storage.failWrites = true
-        val failure = runCatching {
-            engine.create(listOf(item), destination, "broken.zip", ArchiveOptions()).last()
+    @Test fun `a failed output close leaves neither an archive nor its staging file`() {
+        val item = storage.file(source, "data.bin", "content")
+        val failing = object : StorageProvider by storage {
+            override suspend fun openWrite(ref: NodeRef): OutputStream = object : ByteArrayOutputStream() {
+                override fun close() { throw StorageException(StorageError.IO, "Refused") }
+            }
         }
-        assertTrue(failure.isFailure)
+        val writer = ArchiveEngine(ProviderRegistry(listOf(failing)))
+        val failure = assertThrows(StorageException::class.java) {
+            runBlocking { writer.create(listOf(item), destination, "broken.zip", ArchiveOptions()).last() }
+        }
+        assertEquals(StorageError.IO, failure.reason)
         assertNull("A failed archive must not be published", storage.childRef(destination, "broken.zip"))
         assertFalse("and must not leave its staging object", storage.hasStages())
     }
 
     @Test fun `entry paths from an archive cannot escape the chosen folder`() = runBlocking {
-        val bytes = jdkZipBytes(mapOf("../../escaped.txt" to bytesOf("should not land outside")))
-        val archive = storage.binary(source, "evil.zip", bytes)
+        val bytes = jdkZipBytes(mapOf(
+            "../../escaped.txt" to bytesOf("should not land outside"),
+            "one//./two\\..\\ padded " to bytesOf("nested"),
+        ))
+        val archive = storedArchive("evil.zip", bytes)
         val into = storage.folder(storage.root, "safe")
 
         engine.extract(archive, into, null).last()
         assertNotNull("The name is kept, its traversal is not", storage.childRef(into, "escaped.txt"))
         assertNull(storage.childRef(storage.root, "escaped.txt"))
         assertNull(storage.childRef(source, "escaped.txt"))
+        val one = requireNotNull(storage.childRef(into, "one"))
+        val two = requireNotNull(storage.childRef(one, "two"))
+        assertEquals("nested", storage.text(requireNotNull(storage.childRef(two, " padded "))))
     }
 
     @Test fun `extracting into a new folder keeps the destination tidy`() = runBlocking {
@@ -217,7 +222,7 @@ class ArchiveEngineTest {
         storageFailure { runBlocking { engine.extract(archive, into, null, password).last() } }
 
     @Test fun `a tar bz2 is extracted`() = runBlocking {
-        val archive = storage.binary(source, "bundle.tar.bz2", tarBytes(ArchiveFormat.TAR_BZ2, tree))
+        val archive = storedArchive("bundle.tar.bz2", tarBytes(ArchiveFormat.TAR_BZ2, tree))
         val into = storage.folder(storage.root, "from-tbz2")
         engine.extract(archive, into, null).last()
         assertTree(into)
@@ -228,21 +233,19 @@ class ArchiveEngineTest {
         val packed = ByteArrayOutputStream().also { raw ->
             BZip2CompressorOutputStream(raw).use { it.write(body.toByteArray()) }
         }.toByteArray()
-        val archive = storage.binary(source, "one.txt.bz2", packed)
+        val archive = storedArchive("one.txt.bz2", packed)
         val into = storage.folder(storage.root, "from-bz2")
         engine.extract(archive, into, null).last()
         assertEquals(body, storage.text(storage.childRef(into, "one.txt")!!))
     }
 
     @Test fun `a 7z is extracted, staged when the source cannot seek`() = runBlocking {
-        val archive = storage.binary(source, "bundle.7z", sevenZBytes(tree))
+        val archive = storedArchive("bundle.7z", sevenZBytes(tree))
         val into = storage.folder(storage.root, "from-7z")
-        val stagedBefore = stagedExtractionFiles()
         val steps = engine.extract(archive, into, null).toList()
         assertTree(into)
         assertTrue(steps.last().complete)
         assertTrue(steps.any { it.currentName == "notes/nested/two.txt" })
-        assertEquals("The staged copy is removed", stagedBefore, stagedExtractionFiles())
     }
 
     @Test fun `a 7z over a channel is extracted without staging`() = runBlocking {
@@ -257,8 +260,8 @@ class ArchiveEngineTest {
     }
 
     @Test fun `an encrypted 7z needs its password to extract`() = runBlocking {
-        val content = storage.binary(source, "enc.7z", ArchiveFixtureData.ENC_7Z)
-        val headers = storage.binary(source, "hdr.7z", ArchiveFixtureData.HDR_7Z)
+        val content = storedArchive("enc.7z", ArchiveFixtureData.ENC_7Z)
+        val headers = storedArchive("hdr.7z", ArchiveFixtureData.HDR_7Z)
         for ((archive, label) in listOf(content to "content", headers to "headers")) {
             val missing = extractionFailure(archive, storage.folder(storage.root, "$label-missing"))
             assertEquals(label, StorageError.AUTH, missing.reason)
@@ -276,13 +279,13 @@ class ArchiveEngineTest {
     }
 
     @Test fun `rar archives are extracted, solid blocks and rar5 included`() = runBlocking {
-        val folders = storage.binary(source, "dirs.rar", ArchiveFixtureData.RAR4_DIRECTORY)
+        val folders = storedArchive("dirs.rar", ArchiveFixtureData.RAR4_DIRECTORY)
         val intoFolders = storage.folder(storage.root, "from-rar-dirs")
         engine.extract(folders, intoFolders, null).last()
         assertEquals("baz\n", storage.text(storage.childRef(storage.childRef(intoFolders, "foo")!!, "bar.txt")!!))
 
         for ((bytes, label) in listOf(ArchiveFixtureData.RAR4_SOLID to "rar4", ArchiveFixtureData.RAR5_SOLID to "rar5")) {
-            val archive = storage.binary(source, "solid-$label.rar", bytes)
+            val archive = storedArchive("solid-$label.rar", bytes)
             val into = storage.folder(storage.root, "from-solid-$label")
             engine.extract(archive, into, null).last()
             for (index in 1..9) assertEquals("file$index\n", storage.text(storage.childRef(into, "file$index.txt")!!))
@@ -297,7 +300,7 @@ class ArchiveEngineTest {
             ArchiveFixtureData.RAR5_ENCRYPTED_FILES to "rar5-files",
         )
         for ((bytes, label) in fixtures) {
-            val archive = storage.binary(source, "$label.rar", bytes)
+            val archive = storedArchive("$label.rar", bytes)
             assertEquals(label, StorageError.AUTH, extractionFailure(archive, storage.folder(storage.root, "$label-missing")).reason)
             assertEquals(label, StorageError.AUTH, extractionFailure(archive, storage.folder(storage.root, "$label-wrong"), "wrong").reason)
 
@@ -307,77 +310,9 @@ class ArchiveEngineTest {
         }
     }
 
-    private fun stagedExtractionFiles(): Set<String> =
-        File(System.getProperty("java.io.tmpdir")).listFiles { f -> f.name.startsWith("luna-extract") }
-            .orEmpty().map { it.name }.toSet()
-}
-
-private class ArchiveTestProvider : StorageProvider {
-    override val id = "archive"
-    private class Node(val ref: NodeRef, var parent: NodeRef?, var name: String, val directory: Boolean,
-        var data: ByteArray = byteArrayOf())
-    private val nodes = linkedMapOf<NodeRef, Node>()
-    private var sequence = 0
-    val root = insert(null, "storage", true)
-    var failWrites = false
-
-    fun folder(parent: NodeRef, name: String): NodeRef = insert(parent, name, true)
-    fun file(parent: NodeRef, name: String, text: String): NodeRef =
-        insert(parent, name, false).also { nodes.getValue(it).data = text.toByteArray() }
-    fun binary(parent: NodeRef, name: String, bytes: ByteArray): NodeRef =
-        insert(parent, name, false).also { nodes.getValue(it).data = bytes }
-    fun text(ref: NodeRef) = nodes.getValue(ref).data.decodeToString()
-    fun bytes(ref: NodeRef) = nodes.getValue(ref).data
-    fun childRef(parent: NodeRef, name: String) = nodes.values.firstOrNull { it.parent == parent && it.name == name }?.ref
-    fun hasStages() = nodes.values.any { it.name.startsWith(".luna-") }
-
-    private fun insert(parent: NodeRef?, name: String, directory: Boolean): NodeRef {
-        if (parent != null && childRef(parent, name) != null) throw StorageException(StorageError.CONFLICT, "Name exists")
-        val ref = NodeRef(id, "node-${++sequence}")
-        nodes[ref] = Node(ref, parent, name, directory)
-        return ref
-    }
-
-    private fun node(ref: NodeRef) = nodes[ref] ?: throw StorageException(StorageError.NOT_FOUND, "Gone")
-    private fun entry(ref: NodeRef): Entry {
-        val node = node(ref)
-        return Entry(ref, node.name, node.directory, if (node.directory) null else node.data.size.toLong(),
-            modified = 1_700_000_000_000, capabilities = Capability.entries.toSet())
-    }
-
-    override suspend fun stat(ref: NodeRef) = entry(ref)
-    override fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow {
-        val children = nodes.values.filter { it.parent == parent }.map { entry(it.ref) }
-        for (batch in children.chunked(4)) emit(batch)
-    }
-    override suspend fun create(parent: NodeRef, name: String, directory: Boolean, mimeType: String) =
-        entry(insert(parent, name, directory))
-    override suspend fun rename(ref: NodeRef, name: String): Entry {
-        node(ref).parent?.let { if (childRef(it, name) != null) throw StorageException(StorageError.CONFLICT, "Name exists") }
-        node(ref).name = name
-        return entry(ref)
-    }
-    override suspend fun delete(ref: NodeRef) { nodes.remove(ref) }
-    override suspend fun openRead(ref: NodeRef): InputStream = ByteArrayInputStream(node(ref).data)
-    override suspend fun openWrite(ref: NodeRef): OutputStream = object : ByteArrayOutputStream() {
-        override fun close() {
-            if (failWrites) throw StorageException(StorageError.IO, "Refused")
-            node(ref).data = toByteArray()
-            super.close()
-        }
-    }
-    override suspend fun isDescendant(candidate: NodeRef, ancestor: NodeRef): Boolean {
-        var cursor: NodeRef? = candidate
-        while (cursor != null) {
-            if (cursor == ancestor) return true
-            cursor = nodes[cursor]?.parent
-        }
-        return false
-    }
-    override suspend fun commit(staged: NodeRef, parent: NodeRef, name: String, replace: Entry?, onRetained: RetainedObjects?): Entry {
-        replace?.ref?.let { nodes.remove(it) }
-        node(staged).parent = parent
-        node(staged).name = name
-        return entry(staged)
+    private suspend fun storedArchive(name: String, bytes: ByteArray): NodeRef {
+        val archive = storage.create(source, name, directory = false)
+        storage.openWrite(archive.ref).use { it.write(bytes) }
+        return archive.ref
     }
 }

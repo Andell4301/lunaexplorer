@@ -6,6 +6,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class ShellTextTest {
+    @Test fun `quoted paths preserve spaces quotes newlines and shell expressions as literal text`() {
+        val value = "  /a'b/\n\$(printf injected); `printf injected` \" *  "
+        val process = ProcessBuilder("/bin/sh", "-c", "printf '%s' ${shellQuote(value)}").start()
+        assertEquals(value, process.inputStream.readBytes().decodeToString())
+        assertEquals(0, process.waitFor())
+    }
+
     @Test fun `inserted file arguments survive shell parsing without terminal control bytes`() {
         org.junit.Assume.assumeTrue(java.io.File("/bin/bash").isFile)
         val paths = listOf(" /tmp/a 'quote' ", "/tmp/\$(printf wrong);`false`", "/tmp/名\\tab\tline\n\r\u001b[31m\n")

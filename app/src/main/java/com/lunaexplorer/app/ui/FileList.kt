@@ -90,7 +90,7 @@ internal fun BrowserContent(
                 gridState.firstVisibleItemIndex, gridState.firstVisibleItemScrollOffset)
         }
     }
-    val laidOut = state.preferences.inFolder(state.folderViews[state.folderKey])
+    val laidOut = state.folderPreferences
 
     // Compose registers drop targets only at drag start, so rows composed mid-drag (after a tab or folder
     // change) never receive it. This area-wide target hit-tests the rows itself and also covers empty folders.

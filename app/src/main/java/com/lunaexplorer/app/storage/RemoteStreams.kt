@@ -4,6 +4,12 @@ import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.ReadBudgetExceeded
 import com.lunaexplorer.core.StorageError
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -13,6 +19,18 @@ import java.nio.channels.NonWritableChannelException
 import java.nio.channels.SeekableByteChannel
 
 private const val SLOW_READ_MS = 1_000L
+
+// The caller can leave while open is blocking, before it has received the handle to close.
+internal suspend fun <T : Closeable> openRemoteHandle(open: suspend () -> T): T {
+    val caller = currentCoroutineContext()
+    caller.ensureActive()
+    val opened = withContext(NonCancellable) { open() }
+    if (!caller.isActive) {
+        withContext(NonCancellable + Dispatchers.IO) { runCatching { opened.close() } }
+        caller.ensureActive()
+    }
+    return opened
+}
 
 interface RemoteReader : Closeable {
     /** Returns -1 at EOF. */

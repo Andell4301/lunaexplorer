@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Instructions for AI coding agents working on Luna Explorer, an Android file manager in Kotlin and Jetpack Compose (local storage, SAF folders, SMB shares, Backblaze B2 buckets, archives, built-in viewers). Human contributors should start with [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+Instructions for AI coding agents working on Luna Explorer, an Android file manager in Kotlin and Jetpack Compose. Human contributors should start with [README.md](README.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Ground rules
 
@@ -32,16 +32,18 @@ Needs JDK 21 or 25, Android SDK Platform 37, Build Tools 36.0.0, NDK 30.0.162483
 
 ## Layout
 
-| Path | What lives there |
+| Path | What lives t,here |
 | --- | --- |
-| `core/` | Pure Kotlin/JVM, no Android. Storage contracts (`Storage.kt`), the copy/move/delete engine (`Operations.kt`), archives (`Archives.kt`, `ArchiveProvider.kt`, `ArchiveReaders.kt`, `ArchiveRewrite.kt`), batch rename, search, sizing, digests, metadata, `ReadBudget`, the hex viewer's rows, blocks and search (`Hex.kt`). |
+| `core/` | Pure Kotlin/JVM. Storage contracts, operation verification and publication, archive readers and rewrites, procedure planning and execution, batch rename, search, sizing, digests, metadata, read budgets and hex data. |
 | `core/src/testFixtures/` | `MemoryStorageProvider` and `StorageProviderContract`, shared with the app's tests. |
 | `app/.../AppGraph.kt` | All dependency wiring, by hand. `LunaApplication` owns the one graph. |
-| `app/.../storage/` | Android adapters: `LocalStorageProvider`, `SafStorageProvider`, `smb/`, `b2/`, `shizuku/` (the helper that reaches Android/data), thumbnails, media index, APK install, stream and documents providers, credential vault. |
+| `app/.../storage/` | Local, SAF, SMB, B2 and FTP/SFTP adapters, the Shizuku helper, thumbnails, media index, APK install, stream and documents providers. `CredentialVault` protects secrets. `FileVaults` registers and locks open gocryptfs volumes. |
 | `app/.../data/` | SQLite (`LunaDatabase`: session, operation queue and journal, trash, open-with defaults), `SessionCodec`, settings export/import (`SettingsRegistry`, `SettingsTransfer`). |
 | `app/.../model/` | State types with no Compose dependency: `BrowserState`, `Preferences`, navigation, overlays. |
-| `app/.../work/` | `OperationQueue` and `OperationWorker` (WorkManager, foreground). |
+| `app/.../work/` | `OperationQueue` persists and schedules requests. `OperationWorker` claims them, records engine events and reports outcomes. `ProcedureScheduleWorker` enqueues due procedures. |
 | `app/.../playback/` | Background play: `BackgroundPlayback` (the published session), `PlaybackSession` (the viewer's half) and `PlaybackService` (`MediaSessionService`, foreground). |
+| `app/.../terminal/` | Local PTY and SSH connections and their foreground service. The activity-scoped `TerminalWorkspaceModel` in `ui/` keeps the session and terminal surface alive while browsing. |
+| `app/src/main/cpp/` | PTY process handling, gocryptfs volume operations in Go, and both JNI bridges. CMake builds the Android libraries and the Linux host targets. |
 | `app/.../ui/` | Everything Compose, in one package so screens share `internal` pieces. `BrowserViewModel` owns navigation, listings, search and the exposed `StateFlow`; its collaborators (`BrowserFiles`, `BrowserOperations`, `Bookmarks`, `StorageTools`, `SettingsTransfer`, …) each own one job and share its scope. |
 
 `core` must not depend on `app` or on Android. Its tests run with `--limit-modules`, so `java.awt`, `javax.imageio` and other desktop-only APIs fail there on purpose.

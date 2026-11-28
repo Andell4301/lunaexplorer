@@ -95,11 +95,11 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private var dragOrigin: NodeRef? = null
 
     /** A tab's search or category query. Its job is separate from [browseJob], so it runs on under a folder or another tab. */
-    private class FlatSession(val tabId: String, val view: View, val presorted: Boolean) {
+    private class FlatSession(val tabId: String, val view: View.Results) {
         var raw: List<Entry> = emptyList()
         var visible: List<Entry> = emptyList()
         var sections: List<SectionRun> = emptyList()
-        var summary: String = (view as? View.Search)?.summary ?: (view as? View.Category)?.summary.orEmpty()
+        var summary: String = view.summary
         var running: Boolean = true
         var job: Job? = null
         var showing: Boolean = true
@@ -107,7 +107,6 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         var error: String? = null
         var publishes = 0L
     }
-    /** By tab id. Only the front tab's session publishes. */
     private val flats = HashMap<String, FlatSession>()
     private val flat: FlatSession? get() = flats[_state.value.activeTabId]
 
@@ -177,7 +176,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         }
     }
 
-    private fun startFlat(view: View, presorted: Boolean = false, work: suspend CoroutineScope.(FlatSession) -> Unit) {
+    private fun startFlat(view: View.Results, work: suspend CoroutineScope.(FlatSession) -> Unit) {
         clearCrossingVault((view as? View.Search)?.root)
         browseJob?.cancel()
         val tabId = _state.value.activeTabId
@@ -189,17 +188,15 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             val requeried = when (view) {
                 is View.Category -> (it.view as? View.Category)?.category == view.category
                 is View.Search -> (it.view as? View.Search)?.root == view.root
-                else -> false
             }
             val origin = it.screen.takeIf { screen -> screen != Screen.BROWSER }
-                ?: it.view?.openedFrom.takeIf { requeried }
+                ?: (it.view as? View.Results)?.from.takeIf { requeried }
             when (view) {
                 is View.Category -> view.copy(from = origin)
                 is View.Search -> view.copy(from = origin)
-                else -> view
             }
         }
-        val session = FlatSession(tabId, opened, presorted)
+        val session = FlatSession(tabId, opened)
         flats[tabId] = session
         _state.update {
             it.copy(view = opened, searching = true, loading = false, entries = emptyList(),
@@ -228,7 +225,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private suspend fun publishFlat(session: FlatSession) {
         val raw = session.raw
         val mine = ++session.publishes
-        val (visible, runs) = orderedRows(raw, session.presorted) {
+        val (visible, runs) = orderedRows(raw, presorted = session.view is View.Category) {
             mine == session.publishes && liveIsFlat(session)
         } ?: return
         // A newer publish has these rows or more; one whose tab was left sorted by the other tab's options.
@@ -977,16 +974,6 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         refresh()
     }
 
-    private fun sameListing(before: List<Entry>, after: List<Entry>): Boolean {
-        if (before.size != after.size) return false
-        for (index in before.indices) {
-            val a = before[index]
-            val b = after[index]
-            if (a.ref != b.ref || a.name != b.name || a.size != b.size || a.modified != b.modified) return false
-        }
-        return true
-    }
-
     private fun clearCrossingVault(next: NodeRef?) {
         val previous = when (val view = _state.value.view) {
             is View.Search -> view.root
@@ -1060,7 +1047,6 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 // Folder overrides are keyed by path, or by ref where the provider declares STABLE_KEYS.
                 val key = if (ref.isVaultEntry) null else path ?: ref.takeIf { Feature.STABLE_KEYS in provider.features }?.let { "${it.provider}:${it.key}" }
                 if (token == generation) _state.update { it.copy(view = folderView(it, ref).copy(directory = folder, path = path, folderKey = key, closedToApps = closed)) }
-                var published = false
                 val accumulated = ArrayList<Entry>(1024)
                 var lastPublished = 0L
                 var lastPublishedSize = 0
@@ -1072,13 +1058,11 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                     if (cached == null && System.nanoTime() - lastPublished > 150_000_000L &&
                         accumulated.size >= lastPublishedSize + (lastPublishedSize / 2).coerceAtLeast(256)) {
                         publishEntries(accumulated, location, token)
-                        published = true
                         lastPublished = System.nanoTime()
                         lastPublishedSize = accumulated.size
                     }
                 }
-                val unchanged = cached != null && sameListing(cached.entries, accumulated)
-                if (!unchanged || !published) publishEntries(accumulated, location, token)
+                publishEntries(accumulated, location, token)
                 if (token == generation) cacheListing(ref, folder, path, key, accumulated.toList(), closed)
                 if (!ref.isVaultEntry) DebugLog.i(BROWSE) { "Listed $where: ${accumulated.size} items in ${DebugLog.millisSince(started)} ms" }
                 if (token == generation) _state.update { it.copy(loading = false, refreshing = false) }
@@ -1124,26 +1108,6 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private fun Set<NodeRef>.keptIn(entries: List<Entry>): Set<NodeRef> =
         if (isEmpty()) this else intersect(entries.mapTo(HashSet(entries.size * 2)) { it.ref })
 
-    private fun sortEntries(entries: List<Entry>, state: BrowserState): List<Entry> {
-        val p = state.preferences.inFolder(state.folderViews[state.folderKey])
-        val comparator = when (p.sort) {
-            SortOrder.NAME -> compareBy<Entry, String>(String.CASE_INSENSITIVE_ORDER) { it.name }
-            SortOrder.SIZE -> compareBy<Entry> { it.size ?: -1L }
-            SortOrder.MODIFIED -> compareBy<Entry> { it.modified ?: -1L }
-            SortOrder.TYPE -> compareBy<Entry> { it.mimeType }
-            SortOrder.EXTENSION -> compareBy<Entry, String>(String.CASE_INSENSITIVE_ORDER) {
-                it.name.substringAfterLast('.', "")
-            }
-            SortOrder.NATURAL -> NaturalOrder
-        }.thenBy { it.name }.let { if (p.descending) it.reversed() else it }
-        val filter = state.filter.trim()
-        return entries.asSequence()
-            .filter { p.showHidden || !it.hidden }
-            .filter { filter.isEmpty() || it.name.contains(filter, ignoreCase = true) }
-            .filter { state.extensions.isEmpty() || it.name.substringAfterLast('.', "").lowercase() in state.extensions }
-            .sortedWith(compareByDescending<Entry> { it.directory }.then(comparator)).toList()
-    }
-
     fun toggleExtension(extension: String) {
         val current = _state.value.extensions
         setExtensions(if (extension in current) current - extension else current + extension)
@@ -1178,15 +1142,6 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         }
     }
 
-    /** Category results keep the media index's DATE_MODIFIED DESC order, so they are always sectioned by date. */
-    private fun sectionsFor(entries: List<Entry>, state: BrowserState): List<SectionRun> {
-        val own = state.preferences.inFolder(state.folderViews[state.folderKey])
-        if (!own.sections || entries.isEmpty()) return emptyList()
-        return sectionsOf(entries, if (state.view is View.Category) SortOrder.MODIFIED else own.sort)
-    }
-
-    private fun Preferences.sortKey() = listOf(sort, descending, showHidden, sections)
-
     private suspend fun orderedRows(
         entries: List<Entry>,
         presorted: Boolean = false,
@@ -1194,20 +1149,14 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     ): Pair<List<Entry>, List<SectionRun>>? {
         while (current()) {
             val state = _state.value
+            val order = state.entryOrdering
             val ordered = withContext(Dispatchers.Default) {
-                val rows = if (presorted) entries else sortEntries(entries, state)
-                rows to sectionsFor(rows, state)
+                order.rows(entries, presorted, category = state.view is View.Category)
             }
             if (!current()) return null
-            if (sameOrdering(state)) return ordered
+            if (order == _state.value.entryOrdering) return ordered
         }
         return null
-    }
-
-    private fun sameOrdering(before: BrowserState): Boolean = _state.value.let { now ->
-        before.preferences.inFolder(before.folderViews[before.folderKey]).sortKey() ==
-            now.preferences.inFolder(now.folderViews[now.folderKey]).sortKey() &&
-            before.filter == now.filter && before.extensions == now.extensions
     }
 
     fun setViewOptions(updated: Preferences, thisFolderOnly: Boolean) {
@@ -1366,7 +1315,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         if (previous.showHidden != preferences.showHidden && _state.value.searchActive) {
             _state.update { s -> s.copy(view = (s.view as? View.Search)?.let { it.copy(filter = it.filter.copy(includeHidden = preferences.showHidden)) } ?: s.view) }
             reload()
-        } else if (previous.sortKey() != preferences.sortKey()) {
+        } else if (previous.entryOrdering() != preferences.entryOrdering()) {
             resort()
         }
     }
@@ -1652,7 +1601,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     fun showCategory(category: MediaCategory) {
         val view = View.Category(category, "Reading ${category.label.lowercase()}", graph.media.coverageNote())
-        startFlat(view, presorted = true) { session ->
+        startFlat(view) { session ->
             val found = ArrayList<Entry>(4096)
             var lastPublished = 0
             graph.media.query(category).collect { batch ->
@@ -1935,7 +1884,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
      * the user, closes the results.
      */
     fun closeSearch(toOrigin: Boolean = true) {
-        val origin = _state.value.view?.openedFrom
+        val origin = (_state.value.view as? View.Results)?.from
         endFlat(_state.value.activeTabId)
         loadDirectory()
         if (toOrigin && origin != null) {
@@ -2023,9 +1972,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             }
             val initial = restored ?: BrowserState()
             // Accounts must be in place before their roots are enumerated.
-            graph.smbAccounts = initial.smbAccounts
-            graph.b2Accounts = initial.b2Accounts
-            graph.transferAccounts = initial.transferAccounts
+            graph.restoreAccounts(initial)
             val roots = try { loadRoots(initial.preferences) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {

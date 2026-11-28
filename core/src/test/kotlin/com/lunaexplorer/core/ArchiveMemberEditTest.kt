@@ -416,8 +416,6 @@ class ArchiveMemberEditTest {
     }
 
     @Test fun `a rename made outside any run lands without anyone flushing it`() {
-        // Batch rename calls the provider directly, outside any run, so nothing will flush: the write
-        // must apply immediately.
         val root = open("bundle.zip", zip("one.txt" to "first", "two.txt" to "second"))
 
         runBlocking { archives.rename(refIn(root, "one.txt"), "renamed.txt") }

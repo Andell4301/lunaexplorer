@@ -168,13 +168,6 @@ class SshTerminalConnectorTest {
         }
     }
 
-    @Test fun `quoted paths preserve spaces quotes newlines and shell expressions as literal text`() {
-        val value = "  /a'b/\n\$(printf injected); `printf injected` \" *  "
-        val process = ProcessBuilder("/bin/sh", "-c", "printf '%s' ${shellQuote(value)}").start()
-        assertEquals(value, process.inputStream.readBytes().decodeToString())
-        assertEquals(0, process.waitFor())
-    }
-
     private class QueuedDispatcher : CoroutineDispatcher() {
         private val tasks = LinkedBlockingQueue<Runnable>()
         override fun dispatch(context: CoroutineContext, block: Runnable) { tasks.put(block) }

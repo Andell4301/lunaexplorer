@@ -1,6 +1,5 @@
-package com.lunaexplorer.app.work
+package com.lunaexplorer.core
 
-import com.lunaexplorer.core.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -8,7 +7,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.time.LocalDateTime
 
-internal data class ProcedureExecutionResult(
+data class ProcedureExecutionResult(
     val operation: OperationResult,
     val steps: List<ProcedureStepResult>,
     val stoppedAt: Int? = null,
@@ -32,7 +31,7 @@ internal data class ProcedureExecutionResult(
     }.joinToString(" · ")
 }
 
-internal class ProcedureExecution(
+class ProcedureExecution(
     private val planner: ProcedurePlanner,
     private val engine: OperationEngine,
     private val now: () -> LocalDateTime = LocalDateTime::now,

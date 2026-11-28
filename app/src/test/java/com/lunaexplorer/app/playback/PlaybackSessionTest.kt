@@ -9,6 +9,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,8 +62,8 @@ class PlaybackSessionTest {
         val playback = playbackSession("open")
         playback.open()
         assertTrue(playback.published)
-        assertEquals(playback.session, BackgroundPlayback.session)
-        playback.start()
+        assertSame(playback.session, BackgroundPlayback.session)
+        assertTrue(playback.start())
         assertEquals(PlaybackService::class.java.name,
             shadowOf(context).nextStartedService.component!!.className)
 
@@ -79,6 +80,9 @@ class PlaybackSessionTest {
         val playback = playbackSession("owner")
         playback.open()
         playback.close()
+        assertNull(BackgroundPlayback.session)
+        assertEquals(PlaybackService::class.java.name,
+            shadowOf(context).nextStoppedService.component!!.className)
         val player = players.first()
         player.play()
         assertTrue("The viewer still owns the player after its session goes", player.playWhenReady)

@@ -87,8 +87,6 @@ class SshTerminalConnector internal constructor(private val newClient: () -> SSH
     }
 }
 
-internal fun shellQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
-
 private class ConnectedShell(private val owner: SshOwner, private val shell: Session.Shell) : TerminalConnection {
     private val closed = AtomicBoolean()
     override val input: InputStream = shell.inputStream.safeRead()

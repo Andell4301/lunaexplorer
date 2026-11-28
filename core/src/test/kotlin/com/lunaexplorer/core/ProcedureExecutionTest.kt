@@ -1,6 +1,5 @@
-package com.lunaexplorer.app.work
+package com.lunaexplorer.core
 
-import com.lunaexplorer.core.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*

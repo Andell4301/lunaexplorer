@@ -43,7 +43,7 @@ data class ArchiveReading(val bytesRead: Long, val total: Long?, val fromStart: 
 class ArchiveProvider(
     private val registry: () -> ProviderRegistry,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    /** Where stream-only 7z and RAR sources are staged; null uses the JVM's temporary directory. */
+    // Readers that need to seek can stage streams here. Null uses the JVM temporary directory.
     private val stagingDirectory: File? = null,
 ) : StorageProvider, BudgetedReads, DeferredWrites {
     override val id = "archive"
@@ -284,7 +284,6 @@ class ArchiveProvider(
         encrypted = encrypted,
     )
 
-    /** Unknown names are tried as zip. */
     private suspend fun readMembers(
         archive: NodeRef,
         label: String,
@@ -1148,7 +1147,6 @@ class ArchiveProvider(
         val rewriter = ArchiveRewriter(registry(), dispatcher, stagingDirectory)
             .unlockedWith(archive.password)
         var produced: NodeRef? = null
-        // A failed rewrite changes nothing on disk, so the failure propagates and the index stays.
         rewriter.rewrite(archive.source, edits).collect { step ->
             step.produced?.let { produced = it }
         }

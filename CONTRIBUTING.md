@@ -22,6 +22,16 @@ The app targets Java 17 bytecode. The `app` module uses Android Gradle Plugin's 
 
 ## Testing
 
+### Choosing a test boundary
+
+For a storage rule, start with a portable provider fixture. Procedure conditions, step order and file outcomes run in `:core` against the same planner and engine the Android worker calls. Use the app tests when the question involves claiming a database row, recovering after process death, delivering a notification or determining when scheduled work is due. WorkManager can reschedule a worker after a restart. Luna's journal determines which mutations need inspection. [WorkManager scheduling](https://developer.android.com/develop/background-work/background-tasks/persistent)
+
+For browser state, the ViewModel harness supplies a graph with test providers. A search belongs to its tab and can finish while another tab is visible. The screen collects the published state with its lifecycle. A viewer's player and a dialog's listeners have shorter lifetimes, so their cleanup belongs with the composition that creates them. Exercise opening, replacing and closing these owners when changing an effect. [Android architecture](https://developer.android.com/topic/architecture/recommendations) · [State hoisting](https://developer.android.com/develop/ui/compose/state-hoisting) · [Compose effects](https://developer.android.com/develop/ui/compose/side-effects)
+
+When testing cancellation during a blocking open, check who closes the handle if the caller leaves before the dispatcher delivers it. The SMB and B2 tests use fake connectors so the handoff can be exercised independently of Android networking. [Android coroutines](https://developer.android.com/kotlin/coroutines/coroutines-best-practices)
+
+### Running checks
+
 Run checks for the affected area during development:
 
 ```sh

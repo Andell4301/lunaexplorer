@@ -195,7 +195,7 @@ class ArchiveRewriter(
             verifyRewrite(before, readMembers(scratch), edits, plan, original.name)
 
             val target = registry.provider(parent)
-            staged = target.create(parent, stagingName(), directory = false, mimeType = "application/zip")
+            staged = target.create(parent, archiveStagingName(), directory = false, mimeType = "application/zip")
             withContext(dispatcher) {
                 // Flush instead of closing: closing the buffer would close the provider's stream
                 // before use() does.
@@ -366,8 +366,6 @@ class ArchiveRewriter(
         }
         if (from == to) throw StorageException(StorageError.UNSUPPORTED, "That is already its name")
     }
-
-    private fun stagingName(): String = ".luna-archive-${UUID.randomUUID()}.partial"
 
     private companion object {
         const val COPY_BUFFER = 128 * 1024

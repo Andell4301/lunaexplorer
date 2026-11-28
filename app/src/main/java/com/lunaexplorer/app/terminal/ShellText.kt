@@ -1,5 +1,7 @@
 package com.lunaexplorer.app.terminal
 
+internal fun shellQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
+
 internal fun shellInputQuote(value: String): String {
     if (value.none { it.code < 32 || it.code == 127 }) return shellQuote(value)
     // Terminal input interprets control bytes before the shell can parse ordinary quotes.

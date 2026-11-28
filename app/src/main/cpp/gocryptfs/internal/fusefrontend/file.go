@@ -122,9 +122,6 @@ func (f *File) createHeader() (fileID []byte, err error) {
 //
 // doRead reads the corresponding ciphertext blocks from disk, decrypts them and
 // returns the requested part of the plaintext.
-//
-// Called by Read() for normal reading,
-// by Write() and Truncate() via doWrite() for Read-Modify-Write.
 func (f *File) doRead(dst []byte, off uint64, length uint64) ([]byte, error) {
 	// Get the file ID, either from the open file table, or from disk.
 	var fileID []byte
@@ -219,9 +216,6 @@ func (f *File) Read(buf []byte, off uint64) (out []byte, err error) {
 //
 // Arguments do not have to be block-aligned, read-modify-write is
 // performed internally as necessary
-//
-// Called by Write() for normal writing,
-// and by Truncate() to rewrite the last file block.
 //
 // Empty writes do nothing and are allowed.
 func (f *File) doWrite(data []byte, off int64) (uint32, error) {

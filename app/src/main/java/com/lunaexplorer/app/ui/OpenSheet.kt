@@ -269,3 +269,21 @@ private fun suits(entry: Entry, kind: ViewerKind, declared: String): Boolean {
 /** By extension only; the SQLite header decides when the file is opened. */
 internal fun looksLikeDatabase(entry: Entry): Boolean =
     entry.name.substringAfterLast('.', "").lowercase() in setOf("db", "sqlite", "sqlite3", "db3")
+
+private val OPEN_AS_TYPES = listOf(
+    "text/plain" to "Text",
+    "text/html" to "Web page",
+    "application/json" to "JSON",
+    "application/xml" to "XML",
+    "image/*" to "Image",
+    "image/jpeg" to "JPEG image",
+    "image/png" to "PNG image",
+    "audio/*" to "Audio",
+    "video/*" to "Video",
+    "application/pdf" to "PDF",
+    "application/zip" to "Zip archive",
+    "application/vnd.android.package-archive" to "App installer",
+    "application/epub+zip" to "EPUB book",
+    "application/octet-stream" to "Raw data",
+    "*/*" to "Anything",
+)

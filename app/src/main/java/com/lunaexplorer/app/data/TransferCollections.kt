@@ -24,8 +24,7 @@ internal fun transferAccounts() = TransferUnit(
             invalid != null -> TransferWrite.Refused(invalid)
             incoming.distinctBy { it.id }.size != incoming.size -> TransferWrite.Refused("Duplicate server ID")
             else -> {
-                val merged = source.transferAccounts.map { held -> incoming.firstOrNull { it.id == held.id } ?: held } +
-                    incoming.filterNot { arriving -> source.transferAccounts.any { it.id == arriving.id } }
+                val merged = source.transferAccounts.mergeImported(incoming) { it.id }
                 TransferWrite.Applied(source.copy(transferAccounts = merged))
             }
         }

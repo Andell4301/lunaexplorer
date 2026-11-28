@@ -82,6 +82,8 @@ fun archiveFormatOf(name: String): ArchiveFormat? {
 
 private val STAGING_PREFIXES = listOf("luna-archive", "luna-extract", "luna-rewrite", "luna-member")
 
+internal fun archiveStagingName(): String = ".luna-archive-${UUID.randomUUID()}.partial"
+
 fun sweepArchiveStaging(directory: File) {
     directory.listFiles { file -> STAGING_PREFIXES.any { file.name.startsWith(it) } }?.forEach { it.delete() }
 }
@@ -155,7 +157,7 @@ class ArchiveEngine(
         }
         val target = registry.provider(parent)
         registry.protectVaultBacking(parent)
-        val stageName = stagingName()
+        val stageName = archiveStagingName()
         onStage?.invoke(stageName, null)
         val staged = target.create(parent, stageName, directory = false, mimeType = "application/octet-stream")
         var commitStarted = false
@@ -334,7 +336,6 @@ class ArchiveEngine(
         }
     }.flowOn(dispatcher)
 
-    /** Unknown names are treated as zip. */
     fun formatOf(name: String): ArchiveFormat = archiveFormatOf(name) ?: ArchiveFormat.ZIP
 
     fun canExtract(entry: Entry): Boolean = !entry.directory && archiveFormatOf(entry.name) != null
@@ -664,9 +665,7 @@ class ArchiveEngine(
         names: ExtractionNames,
         write: suspend (OutputStream) -> Unit,
     ): Long {
-        // "." and ".." segments are dropped so a member cannot escape the destination; existing
-        // links are refused in extractionChild.
-        val segments = rawName.split('/', '\\').filter { it.isNotEmpty() && it != "." && it != ".." }
+        val segments = archivePathSegments(rawName)
         if (segments.isEmpty()) {
             if (verification != null) throw StorageException(StorageError.UNSUPPORTED, "Archive contains an unnamed member")
             return 0
@@ -705,7 +704,7 @@ class ArchiveEngine(
             }
         }
         val outputName = if (names.keepBoth && existing != null) extractionName(target, parent, name, directory = false) else name
-        val stagedName = if (replace != null) stagingName() else outputName
+        val stagedName = if (replace != null) archiveStagingName() else outputName
         if (replace != null) names.onStage?.invoke(stagedName, null)
         val created = target.create(parent, stagedName, directory = false)
         var commitStarted = false
@@ -849,8 +848,6 @@ class ArchiveEngine(
     }
 
     private fun xzOptions(level: Int) = LZMA2Options(level.coerceIn(0, 9))
-
-    private fun stagingName(): String = ".luna-archive-${UUID.randomUUID()}.partial"
 }
 
 /** Flushes on close without closing the caller-owned stream. */

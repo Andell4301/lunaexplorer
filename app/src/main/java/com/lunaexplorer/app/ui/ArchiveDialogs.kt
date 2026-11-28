@@ -156,9 +156,8 @@ fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, onExtract: (String?, St
     var reveal by rememberSaveable { mutableStateOf(false) }
     var deleteAfter by rememberSaveable { mutableStateOf(false) }
     val canDelete = !archive.ref.isVaultEntry && Capability.DELETE in archive.capabilities
-    val engine = LocalArchives.current
-    val encryptable = remember(archive, engine) {
-        (engine?.formatOf(archive.name) ?: archiveFormatOf(archive.name) ?: ArchiveFormat.ZIP) in ENCRYPTABLE
+    val encryptable = remember(archive) {
+        (archiveFormatOf(archive.name) ?: ArchiveFormat.ZIP) in ENCRYPTABLE
     }
 
     val screenshots = LocalVaultScreenshots.current
@@ -222,21 +221,3 @@ private fun ArchiveOption(label: String, checked: Boolean, enabled: Boolean, onC
 }
 
 private val ENCRYPTABLE = setOf(ArchiveFormat.ZIP, ArchiveFormat.SEVEN_Z, ArchiveFormat.RAR)
-
-internal val OPEN_AS_TYPES = listOf(
-    "text/plain" to "Text",
-    "text/html" to "Web page",
-    "application/json" to "JSON",
-    "application/xml" to "XML",
-    "image/*" to "Image",
-    "image/jpeg" to "JPEG image",
-    "image/png" to "PNG image",
-    "audio/*" to "Audio",
-    "video/*" to "Video",
-    "application/pdf" to "PDF",
-    "application/zip" to "Zip archive",
-    "application/vnd.android.package-archive" to "App installer",
-    "application/epub+zip" to "EPUB book",
-    "application/octet-stream" to "Raw data",
-    "*/*" to "Anything",
-)

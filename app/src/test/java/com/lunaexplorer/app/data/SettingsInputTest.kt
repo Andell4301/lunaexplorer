@@ -8,6 +8,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsInputTest {
+    @Test fun `an import replaces existing defaults in place and appends new entries in file order`() {
+        val id = "defaults.apps"
+        val kept = OpenDefault("ext:md", "reader", "", "")
+        val old = OpenDefault("ext:txt", "old", "", "")
+        val replacement = old.copy(target = "first")
+        val added = OpenDefault("ext:log", "viewer", "", "")
+        val another = added.copy(target = "editor")
+        val current = TransferSource(openDefaults = listOf(kept, old))
+        val incoming = TransferSource(openDefaults = listOf(added, replacement, old.copy(target = "second"), another))
+        val document = TransferCodec.export(incoming, setOf(id), "test", 0)
+
+        val preview = SettingsPreviewer.of(document, current)
+        val result = SettingsPreviewer.apply(preview, current, setOf(id))
+
+        assertEquals(listOf(kept, replacement, added, another), result.source.openDefaults)
+    }
+
     @Test fun `a malformed scalar setting does not prevent other settings from importing`() {
         val source = TransferSource()
         val document = TransferDocument(luna = TRANSFER_FORMAT, values = mapOf(

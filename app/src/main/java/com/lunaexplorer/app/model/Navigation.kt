@@ -66,25 +66,24 @@ sealed interface View {
         /** Android closes this folder to file managers, so an empty listing may not mean an empty folder. */
         val closedToApps: Boolean = false,
     ) : View
+    sealed interface Results : View {
+        val summary: String
+        val note: String
+        // Back returns to this screen when the results were opened outside the browser.
+        val from: Screen?
+    }
+
     data class Search(
         val root: NodeRef,
         val filter: SearchFilter,
-        val summary: String = "Searching",
-        val note: String = "",
+        override val summary: String = "Searching",
+        override val note: String = "",
         override val from: Screen? = null,
-    ) : View, OpenedFrom
+    ) : Results
     data class Category(
         val category: MediaCategory,
-        val summary: String,
-        val note: String,
+        override val summary: String,
+        override val note: String,
         override val from: Screen? = null,
-    ) : View, OpenedFrom
+    ) : Results
 }
-
-/** A view opened from another screen; leaving it returns to [from] instead of the folder underneath. */
-sealed interface OpenedFrom {
-    val from: Screen?
-}
-
-/** Null when the view was opened from the browser itself. */
-val View.openedFrom: Screen? get() = (this as? OpenedFrom)?.from

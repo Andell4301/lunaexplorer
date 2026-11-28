@@ -27,9 +27,10 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.withResumed
-import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.lunaexplorer.app.storage.DeviceStorage
 import com.lunaexplorer.app.storage.ExternalStreamService
 import com.lunaexplorer.app.storage.storageUri
@@ -55,6 +56,8 @@ import java.io.File
 import java.util.UUID
 
 class MainActivity : FragmentActivity() {
+    private val graph get() = (application as LunaApplication).graph
+    private lateinit var vm: BrowserViewModel
     private val requestedFolder = mutableStateOf<String?>(null)
     private val requestedFile = mutableStateOf<ViewerAdvertising.ViewRequest?>(null)
     private val requestedQueue = mutableStateOf(false)
@@ -88,7 +91,6 @@ class MainActivity : FragmentActivity() {
         vaultOverview.leaving(!isTopResumedActivity)
         super.onTopResumedActivityChanged(isTopResumedActivity)
     }
-    private lateinit var vm: BrowserViewModel
 
     // App-launched activities also trigger auto-enter PiP; startActivity routes through this override.
     @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
@@ -113,23 +115,21 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStart() {
-        (application as LunaApplication).graph.fileVaults.foreground()
+        graph.fileVaults.foreground()
         super.onStart()
     }
 
     override fun onStop() {
         if (!isChangingConfigurations) {
-            (application as LunaApplication).graph.fileVaults.background(vm.state.value.preferences.vaultLockTimeoutMinutes)
+            graph.fileVaults.background(vm.state.value.preferences.vaultLockTimeoutMinutes)
         }
         super.onStop()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        vm = ViewModelProvider(this, object : ViewModelProvider.Factory {
-            @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                BrowserViewModel(application, (application as LunaApplication).graph) as T
+        vm = ViewModelProvider(this, viewModelFactory {
+            initializer { BrowserViewModel(application, graph) }
         })[BrowserViewModel::class.java]
         authentication = DeviceAuthentication(this)
         requestedFolder.value = Shortcuts.folderFrom(intent)
@@ -141,7 +141,7 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()
-            val volumes = (application as LunaApplication).graph.fileVaults
+            val volumes = graph.fileVaults
             val timeoutMessage by volumes.timeoutMessage.collectAsStateWithLifecycle()
             LaunchedEffect(timeoutMessage) {
                 timeoutMessage?.let { message ->
@@ -327,7 +327,7 @@ class MainActivity : FragmentActivity() {
                     val directory = File(cacheDir, "reports").apply { mkdirs() }
                     directory.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 86_400_000L }?.forEach { it.delete() }
                     File(directory, "luna-operation-${UUID.randomUUID()}.txt").also {
-                        (application as LunaApplication).graph.database.exportReport(id, it)
+                        graph.database.exportReport(id, it)
                     }
                 }
                 val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.files", report)
@@ -343,7 +343,6 @@ class MainActivity : FragmentActivity() {
     }
 
     private suspend fun shareVaultFile(entry: Entry): String? {
-        val graph = (application as LunaApplication).graph
         var pending: Uri? = null
         return try {
             val uri = graph.vaultShares.create(entry)
@@ -376,7 +375,6 @@ class MainActivity : FragmentActivity() {
         lifecycleScope.launch {
             var handoff: Closeable? = null
             try {
-                val graph = (application as LunaApplication).graph
                 val current = withContext(Dispatchers.IO) { graph.providers.provider(entry.ref).stat(entry.ref) }
                 require(!current.directory && Capability.READ in current.capabilities) { "Choose a readable file to open or share" }
                 val uri = storageUri(this@MainActivity, graph.providers, current.ref)

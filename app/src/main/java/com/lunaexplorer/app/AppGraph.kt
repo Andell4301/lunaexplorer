@@ -5,6 +5,7 @@ import android.os.Build
 import com.lunaexplorer.app.data.LunaDatabase
 import com.lunaexplorer.app.data.ProcedureStore
 import com.lunaexplorer.app.debug.DebugLog
+import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.storage.ApkInstaller
 import com.lunaexplorer.app.storage.AppInventory
 import com.lunaexplorer.app.storage.CredentialVault
@@ -95,11 +96,10 @@ class AppGraph(
     val insideArchives: ArchiveProvider = ArchiveProvider({ providers }, stagingDirectory = archiveStaging)
     val vault = CredentialVault(File(application.filesDir, "vault/credentials"), vaultKeys)
     internal val fileVaultPasswords = FileVaultPasswords(File(application.noBackupFilesDir, "vault-passwords"), vaultKeys)
-    /** Kept in sync with the session by the ViewModel. */
     @Volatile var smbAccounts: List<SmbAccount> = emptyList()
     val smb = SmbStorageProvider(
         accounts = { smbAccounts },
-            withPassword = { account -> vault.secrets.value?.let { account.copy(password = it.smbPasswords[account.id].orEmpty()) } },
+        withPassword = { account -> vault.secrets.value?.let { account.copy(password = it.smbPasswords[account.id].orEmpty()) } },
         connector = smbConnector,
     )
     @Volatile var b2Accounts: List<B2Account> = emptyList()
@@ -176,6 +176,12 @@ class AppGraph(
 
     fun hasFullAccess(): Boolean = DeviceStorage.hasFullAccess(application)
 
+    internal fun restoreAccounts(session: BrowserState) {
+        smbAccounts = session.smbAccounts
+        b2Accounts = session.b2Accounts
+        transferAccounts = session.transferAccounts
+    }
+
     private val storageInitialization = Mutex()
     @Volatile private var storageInitialized = false
 
@@ -184,9 +190,7 @@ class AppGraph(
         val saved = database.loadSession()
         withContext(Dispatchers.IO) {
             if (saved != null) {
-                smbAccounts = saved.smbAccounts
-                b2Accounts = saved.b2Accounts
-                transferAccounts = saved.transferAccounts
+                restoreAccounts(saved)
                 appDataVisible = saved.preferences.showAppData
                 refreshRoots(saved.preferences.showDeviceRoot)
                 shizuku.setEnabled(saved.preferences.shizuku && Build.VERSION.SDK_INT >= 30)

@@ -18,19 +18,12 @@ import java.io.File
 @Config(sdk = [35], application = LunaApplication::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ImageBarUiTest : RobolectricBrowserUiTest() {
-    /** Two frames, red then blue: a still decode is not implemented on the JVM, an animated one is. */
-    private val picture = byteArrayOf(
-        71, 73, 70, 56, 57, 97, 2, 0, 2, 0, -16, 0, 0, -1, 0, 0, 0, 0, -1, 33, -1, 11, 78, 69, 84,
-        83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, -7, 4, 0, 50, 0, 0, 0, 44, 0, 0, 0, 0, 2,
-        0, 2, 0, 0, 2, 3, 4, -128, 2, 0, 33, -7, 4, 0, 50, 0, 0, 0, 44, 0, 0, 0, 0, 2, 0, 2, 0, 0,
-        2, 3, 76, -110, 2, 0, 59,
-    )
-
     private fun counted(text: String) = compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
 
     private fun openFirstPicture() {
-        File(fixture.directory, "first.gif").writeBytes(picture)
-        File(fixture.directory, "second.gif").writeBytes(picture)
+        // Robolectric stubs the still-image decoder here.
+        File(fixture.directory, "first.gif").writeBytes(GifFramesFixture.twoFrames)
+        File(fixture.directory, "second.gif").writeBytes(GifFramesFixture.twoFrames)
         awaitListing()
         val model = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
         compose.runOnUiThread { model.refresh() }

@@ -21,7 +21,6 @@ internal object BackgroundPlayback {
         this.onRefused = onRefused
     }
 
-    // A refused background start makes the caller pause.
     fun start(context: Context): Boolean = try {
         context.startService(Intent(context, PlaybackService::class.java))
         true

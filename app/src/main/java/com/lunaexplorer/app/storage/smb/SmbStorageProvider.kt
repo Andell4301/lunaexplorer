@@ -4,6 +4,7 @@ import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.storage.RemoteChannel
 import com.lunaexplorer.app.storage.RemoteInputStream
 import com.lunaexplorer.app.storage.RemoteReading
+import com.lunaexplorer.app.storage.openRemoteHandle
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
@@ -18,10 +19,6 @@ import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
@@ -156,7 +153,7 @@ class SmbStorageProvider(
     override suspend fun openChannel(ref: NodeRef, budget: ReadBudget): SeekableByteChannel =
         openReading(ref, budget) { reading, size -> RemoteChannel(reading, size) }
 
-    private suspend fun <T : Closeable> openReading(ref: NodeRef, budget: ReadBudget?, wrap: (RemoteReading, Long) -> T): T = holding {
+    private suspend fun <T : Closeable> openReading(ref: NodeRef, budget: ReadBudget?, wrap: (RemoteReading, Long) -> T): T = openRemoteHandle {
         budget?.checkCancelled()
         io(ref, "open") { place, share ->
             val item = share.stat(place.path) ?: fail(StorageError.NOT_FOUND, "Not found on ${place.account.name}")
@@ -165,7 +162,7 @@ class SmbStorageProvider(
         }
     }
 
-    override suspend fun openWrite(ref: NodeRef): OutputStream = holding { io(ref, "open for writing") { place, share -> share.write(place.path) } }
+    override suspend fun openWrite(ref: NodeRef): OutputStream = openRemoteHandle { io(ref, "open for writing") { place, share -> share.write(place.path) } }
 
     override suspend fun relocate(ref: NodeRef, parent: NodeRef, name: String): Entry? {
         val from = place(ref)
@@ -354,18 +351,6 @@ class SmbStorageProvider(
             current = next
             reader
         }
-    }
-
-    // Cancellation during open must not discard the only reference to the remote handle.
-    private suspend fun <T : Closeable> holding(open: suspend () -> T): T {
-        val caller = currentCoroutineContext()
-        caller.ensureActive()
-        val opened = withContext(NonCancellable) { open() }
-        if (!caller.isActive) {
-            withContext(NonCancellable + Dispatchers.IO) { runCatching { opened.close() } }
-            caller.ensureActive()
-        }
-        return opened
     }
 
     private suspend fun <T> server(place: Place, what: String, block: (SmbServer) -> T): T = withContext(Dispatchers.IO) {

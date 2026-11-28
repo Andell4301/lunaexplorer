@@ -64,7 +64,7 @@
                 <data android:scheme="luna" />
             </intent-filter>
         </activity>
-        <!-- "Open with Luna": one alias per file kind, each disabled until its setting enables it. -->
+        <!-- Viewer aliases start disabled so Luna appears in Open with only when enabled. -->
         <activity-alias android:name=".open.ImagesAlias" android:targetActivity=".MainActivity"
             android:enabled="false" android:exported="true" android:label="@string/open_with_images">
             <intent-filter>
@@ -140,6 +140,7 @@
                 <data android:mimeType="application/x-sqlite3" />
             </intent-filter>
         </activity-alias>
+        <!-- The save entry accepts every file type and starts enabled. -->
         <activity-alias android:name=".open.SaveAlias" android:targetActivity=".MainActivity"
             android:exported="true" android:label="@string/save_with_luna">
             <intent-filter>
@@ -170,6 +171,7 @@
         <provider android:name=".storage.StreamProvider"
             android:authorities="${applicationId}.stream" android:exported="false" android:grantUriPermissions="true" />
         <!-- MANAGE_DOCUMENTS restricts direct access to the system; other apps need document grants. -->
+        <!-- Enabled by the "Serve folders to other apps" setting. -->
         <provider android:name=".storage.LunaDocumentsProvider"
             android:authorities="${applicationId}.documents" android:exported="true"
             android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS"
@@ -191,6 +193,7 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Maintain user-started interactive SSH and local shell sessions while switching apps, until the user disconnects or the shell exits." />
         </service>
+        <!-- Add the dataSync type to WorkManager's merged foreground service declaration. -->
         <service android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync" tools:node="merge" />
     </application>

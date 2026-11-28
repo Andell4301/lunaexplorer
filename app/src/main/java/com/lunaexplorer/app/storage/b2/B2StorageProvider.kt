@@ -3,6 +3,7 @@ package com.lunaexplorer.app.storage.b2
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.storage.RemoteChannel
 import com.lunaexplorer.app.storage.RemoteReading
+import com.lunaexplorer.app.storage.openRemoteHandle
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.CachedListings
 import com.lunaexplorer.core.DeepListing
@@ -27,7 +28,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
@@ -416,7 +416,7 @@ class B2StorageProvider(
         }, item.size, CHANNEL_BLOCK)
     }
 
-    private suspend fun <T : Closeable> opened(ref: NodeRef, budget: ReadBudget?, open: (B2Bucket, B2Item, Place) -> T): T = holding {
+    private suspend fun <T : Closeable> opened(ref: NodeRef, budget: ReadBudget?, open: (B2Bucket, B2Item, Place) -> T): T = openRemoteHandle {
         budget?.checkCancelled()
         val place = place(ref)
         if (place.path.isEmpty()) fail(StorageError.UNSUPPORTED, "${place.name} is a folder")
@@ -643,18 +643,6 @@ class B2StorageProvider(
 
     private fun where(place: Place): String =
         listOf(place.account.name, place.bucket, place.path).filter { it.isNotEmpty() }.joinToString("/")
-
-    // Cancellation during open must not discard the only reference to the connection.
-    private suspend fun <T : Closeable> holding(open: suspend () -> T): T {
-        val caller = currentCoroutineContext()
-        caller.ensureActive()
-        val opened = withContext(NonCancellable) { open() }
-        if (!caller.isActive) {
-            withContext(NonCancellable + Dispatchers.IO) { runCatching { opened.close() } }
-            caller.ensureActive()
-        }
-        return opened
-    }
 
     private inline fun <T> mapped(block: () -> T): T = try {
         block()

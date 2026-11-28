@@ -119,8 +119,7 @@ internal fun storedProcedures() = TransferUnit(
                 .onEach { it.validate() }
                 .map { it.copy(schedule = it.schedule?.copy(enabled = false)) }
             require(incoming.map { it.id }.distinct().size == incoming.size) { "Duplicate procedure IDs" }
-            val merged = source.procedures.map { held -> incoming.firstOrNull { it.id == held.id } ?: held } +
-                incoming.filterNot { arriving -> source.procedures.any { it.id == arriving.id } }
+            val merged = source.procedures.mergeImported(incoming) { it.id }
             TransferWrite.Applied(source.copy(procedures = merged))
         } catch (error: IllegalArgumentException) {
             TransferWrite.Refused(error.message ?: "Invalid stored procedures")
@@ -161,9 +160,7 @@ internal fun bookmarks(id: String, label: String, list: BookmarkList) = Transfer
     write = { value, source ->
         val incoming = decode(value.json, Bookmark.serializer()).filter { value.keeps(it.id) }
         val existing = if (list == BookmarkList.SIDEBAR) source.bookmarks else source.homeBookmarks
-        // Merge by id so importing the same file twice does not duplicate entries.
-        val merged = existing.map { held -> incoming.firstOrNull { it.id == held.id } ?: held } +
-            incoming.filterNot { arriving -> existing.any { it.id == arriving.id } }
+        val merged = existing.mergeImported(incoming) { it.id }
         TransferWrite.Applied(
             if (list == BookmarkList.SIDEBAR) source.copy(bookmarks = merged)
             else source.copy(homeBookmarks = merged),
@@ -232,7 +229,6 @@ internal fun categoryExtras() = TransferUnit(
     write = { value, source ->
         val incoming = (value.json as? JsonObject).orEmpty()
             .filterKeys { value.keeps(it) }
-            // An unknown category name would be stored and never read.
             .filterKeys { key -> MediaCategory.entries.any { it.name == key } }
             .mapValues { (_, extensions) ->
                 (extensions as? JsonArray).orEmpty()
@@ -288,8 +284,7 @@ internal fun servedFolders() = TransferUnit(
         val incoming = readServed(value.json).filter { value.keeps(it.path) }
         val existing = source.preferences.servedFolders
         // Match on path: grants held by other apps are keyed by it.
-        val merged = existing.map { held -> incoming.firstOrNull { it.path == held.path } ?: held } +
-            incoming.filterNot { arriving -> existing.any { it.path == arriving.path } }
+        val merged = existing.mergeImported(incoming) { it.path }
         TransferWrite.Applied(source.copy(
             preferences = source.preferences.copy(servedFolders = merged)))
     },
@@ -316,9 +311,7 @@ internal fun smbAccounts() = TransferUnit(
     write = { value, source ->
         val chosen = decode(value.json, SmbAccount.serializer()).filter { value.keeps(it.id) }
         val incoming = chosen.mapNotNull(::sane)
-        val merged = source.smbAccounts.map { held -> incoming.firstOrNull { it.id == held.id } ?: held } +
-            incoming.filterNot { arriving -> source.smbAccounts.any { it.id == arriving.id } }
-        // Refuse only when servers were chosen and none is usable; choosing none is not an error.
+        val merged = source.smbAccounts.mergeImported(incoming) { it.id }
         if (incoming.isEmpty() && chosen.isNotEmpty()) {
             TransferWrite.Refused("A server needs a host, a port from 1 to 65535 and a timeout from 1 to 600")
         } else {
@@ -366,8 +359,7 @@ internal fun b2Accounts() = TransferUnit(
     write = { value, source ->
         val chosen = decode(value.json, B2Account.serializer()).filter { value.keeps(it.id) }
         val incoming = chosen.mapNotNull(::sane)
-        val merged = source.b2Accounts.map { held -> incoming.firstOrNull { it.id == held.id } ?: held } +
-            incoming.filterNot { arriving -> source.b2Accounts.any { it.id == arriving.id } }
+        val merged = source.b2Accounts.mergeImported(incoming) { it.id }
         if (incoming.isEmpty() && chosen.isNotEmpty()) {
             TransferWrite.Refused("An account needs a key ID, a timeout from 1 to 600 and a part size from 5 to 5000")
         } else {
@@ -429,8 +421,7 @@ internal fun openDefaults() = TransferUnit(
     },
     write = { value, source ->
         val incoming = readDefaults(value.json).filter { value.keeps(it.key) }
-        val merged = source.openDefaults.map { held -> incoming.firstOrNull { it.key == held.key } ?: held } +
-            incoming.filterNot { arriving -> source.openDefaults.any { it.key == arriving.key } }
+        val merged = source.openDefaults.mergeImported(incoming) { it.key }
         TransferWrite.Applied(source.copy(openDefaults = merged))
     },
 )
@@ -445,6 +436,13 @@ private fun readDefaults(json: JsonElement): List<OpenDefault> =
         OpenDefault(key, target, row.primitiveField("mime")?.contentOrNull.orEmpty(),
             row.primitiveField("label")?.contentOrNull.orEmpty())
     }
+
+internal fun <T : Any> List<T>.mergeImported(incoming: List<T>, key: (T) -> String): List<T> {
+    val replacements = HashMap<String, T>()
+    for (item in incoming) replacements.putIfAbsent(key(item), item)
+    val existingKeys = mapTo(HashSet(), key)
+    return map { replacements[key(it)] ?: it } + incoming.filterNot { key(it) in existingKeys }
+}
 
 private fun <T> decode(json: JsonElement, serializer: KSerializer<T>): List<T> =
     (json as? JsonArray).orEmpty().mapNotNull { runCatching { codec.decodeFromJsonElement(serializer, it) }.getOrNull() }

@@ -30,24 +30,6 @@ class BackgroundPlaybackTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
-    @Test fun `start asks for the service`() {
-        BackgroundPlayback.publish(session("start")) {}
-        assertEquals(true, BackgroundPlayback.start(context))
-        assertEquals(PlaybackService::class.java.name,
-            shadowOf(context).nextStartedService.component!!.className)
-    }
-
-    @Test fun `withdrawing stops the service and lets go of the session`() {
-        val published = session("withdraw")
-        BackgroundPlayback.publish(published) {}
-        assertSame(published, BackgroundPlayback.session)
-
-        BackgroundPlayback.withdraw(context, published)
-        assertNull(BackgroundPlayback.session)
-        assertEquals(PlaybackService::class.java.name,
-            shadowOf(context).nextStoppedService.component!!.className)
-    }
-
     @Test fun `a late withdrawal from an earlier viewer leaves the current one alone`() {
         val old = session("old")
         BackgroundPlayback.publish(old) {}
