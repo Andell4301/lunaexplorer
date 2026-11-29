@@ -1,11 +1,16 @@
 package com.lunaexplorer.app.storage
 
 import android.os.SystemClock
+import com.lunaexplorer.app.model.Destination
+import com.lunaexplorer.app.storage.cryptomator.CryptomatorStorageProvider
+import com.lunaexplorer.app.storage.cryptomator.LocalCryptomatorStore
+import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
 import com.lunaexplorer.app.storage.gocryptfs.GocryptfsStorageProvider
 import com.lunaexplorer.app.work.VaultTimeoutAlarm
 import com.lunaexplorer.app.work.VaultTimeoutAlarm.Registration
 import com.lunaexplorer.core.LocalVaultBacking
 import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
 import java.io.File
 import java.io.IOException
@@ -29,6 +34,20 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+interface MountedFileVault : StorageProvider, LocalVaultBacking {
+    var accessAllowed: () -> Boolean
+    val configName: String
+    val vaultKind: VaultKind
+    val defaultVaultTitle: String
+    var rememberedTitle: String?
+    val vaultTitle: String get() = rememberedTitle ?: defaultVaultTitle
+    val remoteBookmark: Destination.RemoteVault? get() = null
+    val rememberedVaultId: String? get() = remoteBookmark?.vaultId ?: backingDirectory?.let { RememberedVault.localId(vaultKind, it.path) }
+    suspend fun configContents(): ByteArray
+    suspend fun passwordConfig(): ByteArray = configContents()
+    suspend fun lockAll()
+}
+
 class FileVaults internal constructor(
     private val providers: ProviderRegistry,
     private val interrupt: suspend (String) -> Boolean,
@@ -38,7 +57,7 @@ class FileVaults internal constructor(
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val mutex = Mutex()
-    private val volumes = mutableMapOf<File, GocryptfsStorageProvider>()
+    private val volumes = mutableMapOf<String, MountedFileVault>()
     private val _unlocked = MutableStateFlow(emptySet<String>())
     val unlocked = _unlocked.asStateFlow()
     private val _screenshotExceptions = MutableStateFlow(emptySet<String>())
@@ -109,32 +128,94 @@ class FileVaults internal constructor(
     internal data class Opened(val root: StorageRoot, val newlyOpened: Boolean)
 
     internal suspend fun open(directory: File, password: ByteArray, create: Boolean,
-        acceptConfig: ((ByteArray) -> Boolean)? = null): Opened {
-        val requested = synchronized(volumes) { generation }
+        cryptomator: Boolean = false, verifyExisting: Boolean = false, acceptConfig: ((ByteArray) -> Boolean)? = null): Opened =
+        mount(password, directory, null, acceptConfig, create, verifyExisting) { backing ->
+            openLocalProvider(requireNotNull(backing), password, create, cryptomator)
+        }
+
+    private suspend fun openLocalProvider(directory: File, password: ByteArray, create: Boolean, cryptomator: Boolean): MountedFileVault {
+        if (cryptomator) return CryptomatorStorageProvider.open(LocalCryptomatorStore(directory), password, create,
+            directory.name.ifEmpty { directory.path }, directory)
         val provider = GocryptfsStorageProvider()
-        provider.accessAllowed = ::beforeDeadline
+        try { provider.unlock(directory, password, create) }
+        catch (error: Throwable) { withContext(NonCancellable) { provider.lockAll() }; throw error }
+        return provider
+    }
+
+    private fun openRemoteProvider(connection: RemoteVaultConnection, cache: File, password: ByteArray, create: Boolean) =
+        CryptomatorStorageProvider.open(connection.openStore(cache), password, create, connection.title, null, connection.bookmark)
+
+    internal suspend fun openRemote(connection: RemoteVaultConnection, cache: File, password: ByteArray, create: Boolean,
+        verifyExisting: Boolean = false, acceptConfig: ((ByteArray) -> Boolean)? = null): Opened =
+        mount(password, null, connection, acceptConfig, create, verifyExisting) {
+            openRemoteProvider(connection, cache, password, create)
+        }
+
+    internal suspend fun testLocal(directory: File, password: ByteArray, cryptomator: Boolean): ByteArray = try {
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val backing = directory.canonicalFile
+                val active = if (cryptomator) null else openedRoot(backing)?.let { mounted(it.ref.provider) }
+                if (active is GocryptfsStorageProvider) {
+                    active.verifyPassword(password)
+                    active.passwordConfig()
+                } else readTestConfig(openLocalProvider(backing, password, create = false, cryptomator))
+            }
+        }
+    } finally { password.fill(0) }
+
+    internal suspend fun testRemote(connection: RemoteVaultConnection, cache: File, password: ByteArray): ByteArray = try {
+        withContext(Dispatchers.IO) { readTestConfig(openRemoteProvider(connection, cache, password, create = false)) }
+    } finally { password.fill(0) }
+
+    private suspend fun readTestConfig(provider: MountedFileVault): ByteArray = try { provider.passwordConfig() }
+        finally { withContext(NonCancellable) { provider.lockAll() } }
+
+    internal suspend fun openedRemoteRoot(id: String): StorageRoot? {
+        val provider = synchronized(volumes) { volumes[id]?.takeIf { it.id in _unlocked.value } }
+        return provider?.roots()?.singleOrNull()
+    }
+
+    private suspend fun mount(password: ByteArray, directory: File?, connection: RemoteVaultConnection?,
+        acceptConfig: ((ByteArray) -> Boolean)?, create: Boolean, verifyExisting: Boolean,
+        unlock: suspend (File?) -> MountedFileVault): Opened {
+        val requested = synchronized(volumes) { generation }
+        var opening: MountedFileVault? = null
         var registered = false
         var reserved: File? = null
         try {
             return withContext(Dispatchers.IO) {
                 mutex.withLock {
-                    val backing = directory.canonicalFile
-                    openedRoot(backing)?.let { return@withLock Opened(it, newlyOpened = false) }
-                    check(synchronized(volumes) { backing !in volumes }) { "Vault is locking" }
-                    providers.reserveVaultBacking(backing)
-                    reserved = backing
-                    provider.unlock(backing, password, create)
-                    if (acceptConfig != null) {
-                        val config = provider.configContents()
-                        try { check(acceptConfig(config)) { "Vault configuration changed. Enter the vault password." } }
-                        finally { config.fill(0) }
+                    val backing = directory?.canonicalFile
+                    val key = backing?.path ?: requireNotNull(connection).locationId
+                    val previous = synchronized(volumes) { volumes[key] }
+                    val existing = if (backing != null) openedRoot(backing) else previous?.roots()?.singleOrNull()
+                    if (existing != null && !verifyExisting) return@withLock Opened(existing, newlyOpened = false)
+                    if (existing != null) {
+                        check(!create) { "Vault already open" }
+                        val active = mounted(existing.ref.provider)
+                        if (active is GocryptfsStorageProvider) {
+                            active.verifyPassword(password)
+                            if (acceptConfig != null) active.checkPasswordConfig(acceptConfig)
+                        } else verifyReopenedVault(active, unlock(backing), acceptConfig)
+                        check(mounted(existing.ref.provider) === active && active.accessAllowed()) { "Vault locked" }
+                        return@withLock Opened(existing, newlyOpened = false)
                     }
+                    check(previous == null) { "Vault is locking" }
+                    if (backing != null) {
+                        providers.reserveVaultBacking(backing)
+                        reserved = backing
+                    }
+                    val provider = unlock(backing)
+                    opening = provider
+                    provider.accessAllowed = ::beforeDeadline
+                    if (acceptConfig != null) provider.checkPasswordConfig(acceptConfig)
                     val root = provider.roots().single()
                     currentCoroutineContext().ensureActive()
                     synchronized(volumes) {
                         check(requested == generation && provider.accessAllowed()) { "Vault locked" }
                         providers.register(provider)
-                        volumes[backing] = provider
+                        volumes[key] = provider
                         _unlocked.value += provider.id
                         registered = true
                         if (deadline != Long.MAX_VALUE) alarm?.schedule(deadline, _unlocked.value)
@@ -143,15 +224,32 @@ class FileVaults internal constructor(
                 }
             }
         } catch (error: Throwable) {
-            if (registered) lock(provider.id)
+            if (registered) lock(requireNotNull(opening).id)
             else withContext(NonCancellable + Dispatchers.IO) {
-                provider.lockAll()
-                reserved?.let(providers::releaseVaultBacking)
+                try { opening?.lockAll() } finally { reserved?.let(providers::releaseVaultBacking) }
             }
             throw error
         } finally {
             password.fill(0)
         }
+    }
+
+    private suspend fun verifyReopenedVault(active: MountedFileVault, candidate: MountedFileVault, accept: ((ByteArray) -> Boolean)?) {
+        try {
+            val config = active.passwordConfig()
+            try { candidate.checkPasswordConfig { config.contentEquals(it) && accept?.invoke(it) != false } }
+            finally { config.fill(0) }
+            if (candidate is CryptomatorStorageProvider && candidate.remoteBookmark != null) {
+                check(active is CryptomatorStorageProvider && mounted(active.id) === active && active.accessAllowed()) { "Vault locked" }
+                active.adoptVerifiedRemoteConnection(candidate)
+            }
+        } finally { withContext(NonCancellable) { candidate.lockAll() } }
+    }
+
+    private suspend fun MountedFileVault.checkPasswordConfig(accept: (ByteArray) -> Boolean) {
+        val config = passwordConfig()
+        try { check(accept(config)) { "Vault configuration changed. Enter the vault password." } }
+        finally { config.fill(0) }
     }
 
     fun lock(id: String? = null) { close(id, timedOut = false) }
@@ -163,10 +261,15 @@ class FileVaults internal constructor(
         }
     }
 
-    suspend fun configContents(id: String): ByteArray {
-        val provider = synchronized(volumes) { volumes.values.firstOrNull { it.id == id && id in _unlocked.value } }
-        return checkNotNull(provider) { "Vault locked" }.configContents()
+    private fun mounted(id: String): MountedFileVault = synchronized(volumes) {
+        checkNotNull(volumes.values.firstOrNull { it.id == id && id in _unlocked.value }) { "Vault locked" }
     }
+
+    fun configName(id: String): String? = synchronized(volumes) {
+        volumes.values.firstOrNull { it.id == id && id in _unlocked.value }?.configName
+    }
+    suspend fun configContents(id: String): ByteArray = mounted(id).configContents()
+    suspend fun passwordConfig(id: String): ByteArray = mounted(id).passwordConfig()
 
     private fun close(id: String?, timedOut: Boolean): Job? {
         val closing = synchronized(volumes) {
@@ -174,6 +277,7 @@ class FileVaults internal constructor(
             volumes.filterValues { it.id in _unlocked.value && (id == null || it.id == id) }.also { selected ->
                 selected.values.forEach { provider ->
                     provider.accessAllowed = { false }
+                    provider.rememberedTitle = null
                     providers.unregister(provider)
                 }
                 val ids = selected.values.map { it.id }.toSet()
@@ -185,12 +289,16 @@ class FileVaults internal constructor(
             }
         }
         if (closing.isEmpty()) return null
-        for ((backing, provider) in closing) {
+        for ((key, provider) in closing) {
             scope.launch {
-                provider.lockAll()
-                synchronized(volumes) {
-                    providers.releaseVaultBacking(backing)
-                    volumes.remove(backing, provider)
+                val backing = provider.backingDirectory
+                try { provider.lockAll() }
+                catch (_: IOException) { timeoutMessage.value = "Vault locked. Check the operation queue." }
+                finally {
+                    synchronized(volumes) {
+                        backing?.let(providers::releaseVaultBacking)
+                        volumes.remove(key, provider)
+                    }
                 }
             }
         }

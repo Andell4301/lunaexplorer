@@ -86,12 +86,13 @@ data class BrowserState(
     val smbAccounts: List<SmbAccount> = emptyList(),
     val b2Accounts: List<B2Account> = emptyList(),
     val transferAccounts: List<TransferAccount> = emptyList(),
+    val webDavCertificates: Map<String, String> = emptyMap(),
     /** Outside [Preferences] because it identifies the vault's encryption key and must survive a preference reset. */
     val vaultLocked: Boolean = false,
     val searching: Boolean = false,
     val openingArchive: ArchiveOpening? = null,
     val deleteCheck: DeleteCheck? = null,
-    val vaultShare: Entry? = null,
+    val vaultShare: List<Entry>? = null,
     val saveIncoming: Entry? = null,
     val operations: List<QueueItem> = emptyList(),
 ) {

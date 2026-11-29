@@ -116,6 +116,7 @@ import com.lunaexplorer.app.storage.formatDuration
 import com.lunaexplorer.app.model.VideoExitBehavior
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.isVaultEntry
+import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -705,6 +706,11 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                     if (video) {
                         HorizontalDivider(Modifier.padding(vertical = 8.dp))
                         Text("Subtitles", style = MaterialTheme.typography.titleSmall)
+                        when (player.assStatus) {
+                            AssPlaybackStatus.LOADING -> Text("Loading advanced subtitles…", style = MaterialTheme.typography.bodySmall)
+                            AssPlaybackStatus.UNAVAILABLE -> Text("Advanced subtitles unavailable", style = MaterialTheme.typography.bodySmall)
+                            else -> Unit
+                        }
                         TrackChoice("Off", player.subtitleTrack == -1) { player.selectSubtitle(-1) }
                         player.subtitleTracks.forEach { track ->
                             TrackChoice(track.label, player.subtitleTrack == track.id, track.supported) {
@@ -736,8 +742,6 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                             Text("Choose subtitle file")
                         }
                         Text("SRT, WebVTT, TTML and ASS/SSA", style = MaterialTheme.typography.bodySmall)
-                        Text("ASS/SSA supports basic styling and positioning. Advanced effects and attached fonts are not supported.",
-                            style = MaterialTheme.typography.bodySmall)
                         if (nearby.isNotEmpty()) {
                             Text("Subtitle files in this folder", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall)
                             nearby.forEach { subtitle ->
@@ -768,7 +772,19 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
             onDismiss = { appearanceDialog = false; trackDialog = true })
     }
     if (player != null && !inPip) viewedSubtitle?.let { track ->
-        EmbeddedSubtitleViewer(player.source, track) { viewedSubtitle = null; trackDialog = true }
+        var export by remember(player.source, track) { mutableStateOf<Pair<String, String>?>(null) }
+        EmbeddedSubtitleViewer(player.source, track, onExport = { text, withMetadata ->
+            val suffix = if (withMetadata) "subtitle-metadata.txt" else "subtitles.txt"
+            val name = "${entry.name.substringBeforeLast('.', entry.name)}-$suffix"
+            export = text to (if (runCatching { validateName(name) }.isSuccess) name else suffix)
+        }) { viewedSubtitle = null; trackDialog = true }
+        export?.let { (text, name) ->
+            SaveToFolderDialog(viewModel, name, browserState.preferences.showHidden, browserState.session.skipVaultTransferWarning,
+                onDismiss = { export = null }, failureMessage = "The subtitle could not be saved", sourceVault = player.source.vaultId) {
+                    folder, chosenName, confirmed ->
+                viewModel.files.saveSubtitle(text, folder, chosenName, player.source.vaultId, confirmed)
+            }
+        }
     }
 }
 

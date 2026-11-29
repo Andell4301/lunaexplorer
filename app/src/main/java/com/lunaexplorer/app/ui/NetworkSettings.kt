@@ -36,50 +36,13 @@ internal enum class NetworkKind(val id: String, val title: String) {
 }
 
 @Composable
-internal fun NetworkSettings(
-    state: BrowserState,
-    viewModel: BrowserViewModel,
-    actions: LunaActions,
-    onKind: (NetworkKind) -> Unit,
-    onDiscardVault: () -> Unit,
-) {
+internal fun NetworkSettings(state: BrowserState, onKind: (NetworkKind) -> Unit) {
     Spacer(Modifier.height(6.dp))
     NetworkKind.entries.forEach { kind -> SettingsLink(kind.title, kind.summary(state)) { onKind(kind) } }
-
-    SectionHeading("Credential vault")
-    val secrets by viewModel.vault.secrets.collectAsState()
-    Text(when {
-        secrets != null -> "Unlocked. Passwords are kept encrypted on this device and are read only to connect."
-        state.vaultLocked -> "Locked. Passwords stay unreadable until you unlock the vault, once per run."
-        else -> "Closed. It opens by itself when an account needs it."
-    }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Spacer(Modifier.height(6.dp))
-    SwitchRow("Lock behind biometrics or device credential", state.vaultLocked,
-        "Ask before the passwords can be used — a fingerprint, a face, or the device's own PIN") { on ->
-        if (on && !viewModel.vault.canLock()) {
-            viewModel.showMessage("Set a screen lock on this device first")
-        } else {
-            // Both directions need auth: enabling writes with the protected key, disabling reads with it.
-            actions.unlockVault { proved -> if (proved) viewModel.vault.setLocked(on) }
-        }
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (state.vaultLocked && secrets != null) {
-            OutlinedButton(onClick = { viewModel.vault.close() }) { Text("Lock now") }
-        }
-        if (state.vaultLocked && secrets == null) {
-            OutlinedButton(onClick = {
-                actions.unlockVault { proved -> if (proved) viewModel.vault.open() }
-            }) { Text("Unlock") }
-        }
-        TextButton(onClick = onDiscardVault) { Text("Discard the vault") }
-    }
-    Text("Discarding removes all stored credentials. A biometrics change will discard the vault",
-        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
-internal fun SmbSettings(state: BrowserState, onChange: (Preferences) -> Unit, onEdit: (SmbAccount, Boolean) -> Unit) {
+internal fun SmbSettings(state: BrowserState, onChange: (Preferences) -> Unit, onCredentials: () -> Unit, onEdit: (SmbAccount, Boolean) -> Unit) {
     SectionHeading("Servers")
     if (state.smbAccounts.isEmpty()) {
         Text("Folders on other machines, reached over the network as if they were here. " +
@@ -96,11 +59,12 @@ internal fun SmbSettings(state: BrowserState, onChange: (Preferences) -> Unit, o
     Spacer(Modifier.height(6.dp))
     OutlinedButton(onClick = { onEdit(SmbAccount(name = "", host = ""), true) }) { Text("Add an SMB server") }
 
+    SettingsLink("Credential vault", "SMB passwords", onCredentials)
     ThumbnailsOn(NetworkKind.SMB, state.preferences, onChange)
 }
 
 @Composable
-internal fun B2Settings(state: BrowserState, viewModel: BrowserViewModel, onEdit: (B2Account, Boolean) -> Unit) {
+internal fun B2Settings(state: BrowserState, viewModel: BrowserViewModel, onCredentials: () -> Unit, onEdit: (B2Account, Boolean) -> Unit) {
     val preferences = state.preferences
     val onChange = viewModel::setPreferences
     SectionHeading("Accounts")
@@ -113,6 +77,7 @@ internal fun B2Settings(state: BrowserState, viewModel: BrowserViewModel, onEdit
     Spacer(Modifier.height(6.dp))
     OutlinedButton(onClick = { onEdit(B2Account(name = "", keyId = ""), true) }) { Text("Add a B2 account") }
 
+    SettingsLink("Credential vault", "B2 application keys", onCredentials)
     ThumbnailsOn(NetworkKind.B2, preferences, onChange)
 
     SectionHeading("Cached lists")
@@ -140,6 +105,7 @@ internal fun TransferSettings(
     kind: NetworkKind,
     state: BrowserState,
     onChange: (Preferences) -> Unit,
+    onCredentials: () -> Unit,
     onEdit: (TransferAccount, Boolean) -> Unit,
 ) {
     val protocol = if (kind == NetworkKind.FTP) TransferProtocol.FTP else TransferProtocol.SFTP
@@ -153,6 +119,7 @@ internal fun TransferSettings(
         onEdit(TransferAccount(name = "", host = "", protocol = protocol,
             port = if (protocol == TransferProtocol.SFTP) 22 else 21), true)
     }) { Text("Add an ${kind.title} server") }
+    SettingsLink("Credential vault", if (kind == NetworkKind.FTP) "FTP passwords" else "Passwords, private keys and passphrases", onCredentials)
     if (kind != NetworkKind.SSH) ThumbnailsOn(kind, state.preferences, onChange)
 }
 

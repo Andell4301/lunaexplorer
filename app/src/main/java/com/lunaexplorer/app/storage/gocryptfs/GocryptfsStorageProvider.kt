@@ -4,14 +4,14 @@ import com.lunaexplorer.core.VAULT_PROVIDER_PREFIX
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
-import com.lunaexplorer.core.LocalVaultBacking
+import com.lunaexplorer.app.storage.MountedFileVault
+import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageCall
 import com.lunaexplorer.core.StorageErrno
 import com.lunaexplorer.core.StorageException
-import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.validateName
 import java.io.File
@@ -32,14 +32,18 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 
-class GocryptfsStorageProvider : StorageProvider, LocalVaultBacking {
+class GocryptfsStorageProvider : MountedFileVault {
+    override val configName = "gocryptfs.conf"
+    override val vaultKind = VaultKind.GOCRYPTFS
+    override val defaultVaultTitle get() = backingDirectory?.let { it.name.ifEmpty { it.path } }.orEmpty()
+    @Volatile override var rememberedTitle: String? = null
     override val id = "${VAULT_PROVIDER_PREFIX}${UUID.randomUUID()}"
     override val features = setOf(Feature.RANGE_READ, Feature.STABLE_KEYS, Feature.UNGUARDED_REPLACE)
     @Volatile override var backingDirectory: File? = null
         private set
     @Volatile override var vaultSettingsId: String? = null
         private set
-    @Volatile var accessAllowed: () -> Boolean = { true }
+    @Volatile override var accessAllowed: () -> Boolean = { true }
     override val acceptsOperations: Boolean get() = backingDirectory != null && accessAllowed()
     private var fileRename: Boolean? = null
     private var folderRename: Boolean? = null
@@ -83,8 +87,9 @@ class GocryptfsStorageProvider : StorageProvider, LocalVaultBacking {
         lockAll()
     }
 
-    suspend fun lockAll() = withContext(Dispatchers.IO) {
+    override suspend fun lockAll() = withContext(Dispatchers.IO) {
         synchronized(guard) {
+            rememberedTitle = null
             if (mount != 0L) {
                 handles.keys.forEach { NativeVolume.close(it, false) }
                 handles.clear()
@@ -98,8 +103,8 @@ class GocryptfsStorageProvider : StorageProvider, LocalVaultBacking {
         }
     }
 
-    override suspend fun roots(): List<StorageRoot> = backingDirectory?.takeIf { accessAllowed() }
-        ?.let { listOf(StorageRoot(root, it.name.ifEmpty { it.path })) }.orEmpty()
+    override suspend fun roots(): List<StorageRoot> =
+        if (acceptsOperations) listOf(StorageRoot(root, vaultTitle)) else emptyList()
 
     private inline fun <T> access(block: () -> T): T = synchronized(guard) {
         if (mount == 0L || !accessAllowed()) fail(StorageError.DISCONNECTED, "Vault locked")
@@ -108,7 +113,18 @@ class GocryptfsStorageProvider : StorageProvider, LocalVaultBacking {
 
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { access(block) }
 
-    suspend fun configContents(): ByteArray = io { NativeVolume.configContents(mount) }
+    internal suspend fun verifyPassword(password: ByteArray) {
+        try {
+            io {
+                val result = NativeVolume.verifyPassword(mount, password)
+                if (result == -13L) fail(StorageError.AUTH, "Cannot unlock vault")
+                if (result == -116L) fail(StorageError.CONFLICT, "Vault configuration changed. Lock and reopen the vault.")
+                checked(result, StorageCall.OPEN)
+            }
+        } finally { password.fill(0) }
+    }
+
+    override suspend fun configContents(): ByteArray = io { NativeVolume.configContents(mount) }
 
     private fun path(ref: NodeRef): String = pathByKey[ref.key]?.takeIf { ref.provider == id }
         ?: fail(StorageError.NOT_FOUND, "Vault item unavailable")
@@ -130,7 +146,7 @@ class GocryptfsStorageProvider : StorageProvider, LocalVaultBacking {
         checked(NativeVolume.stat(mount, path.vaultBytes(), attrs), StorageCall.STAT)
         val mode = attrs[0].toInt() and 0xf000
         val directory = mode == 0x4000
-        val name = if (path == "/") requireNotNull(backingDirectory).name else path.substringAfterLast('/')
+        val name = if (path == "/") vaultTitle else path.substringAfterLast('/')
         val caps = buildSet {
             if (directory) {
                 addAll(listOf(Capability.LIST, Capability.CREATE))
@@ -363,6 +379,7 @@ private fun checked(result: Long, call: StorageCall): Long {
 internal object NativeVolume {
     init { System.loadLibrary("luna_vault") }
     external fun mount(path: ByteArray, password: ByteArray, create: Boolean): Long
+    external fun verifyPassword(volume: Long, password: ByteArray): Long
     external fun lock(volume: Long)
     external fun knownRename(volume: Long): Boolean
     external fun configContents(volume: Long): ByteArray

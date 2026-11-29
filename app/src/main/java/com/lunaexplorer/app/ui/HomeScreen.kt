@@ -11,11 +11,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.core.StorageRoot
-import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.model.*
 
 @Composable
@@ -26,6 +26,8 @@ internal fun HomeScreen(
     onAddBookmark: () -> Unit,
 ) {
     val screenshots = LocalVaultScreenshots.current
+    val categories = state.preferences.homeCategories
+    val tools = state.preferences.homeTools
     FastLazyColumn(Modifier.fillMaxSize().testTag("home-screen"), contentPadding = PaddingValues(vertical = 12.dp)) {
         item { HomeHeading("STORAGE") }
         items(state.roots.filter { !it.hidden }, key = { "root:${it.ref.provider}:${it.ref.key}" }) { root ->
@@ -33,13 +35,15 @@ internal fun HomeScreen(
                 detail = rootDetail(root))
         }
 
-        item { HomeHeading("ON THIS DEVICE") }
-        item {
-            FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MediaCategory.entries.forEach { category ->
-                    SuggestionChip(onClick = { viewModel.showCategory(category) },
-                        label = { Text(category.label) },
-                        icon = { ChipIcon(categoryIcon(category), categoryHue(category)) })
+        if (categories.isNotEmpty()) {
+            item { HomeHeading("ON THIS DEVICE") }
+            item {
+                FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    categories.forEach { category ->
+                        SuggestionChip(onClick = { viewModel.showCategory(category) },
+                            label = { Text(category.label) },
+                            icon = { ChipIcon(categoryIcon(category), categoryHue(category)) })
+                    }
                 }
             }
         }
@@ -78,28 +82,33 @@ internal fun HomeScreen(
         item { HomeHeading("STORAGE USED") }
         item { HomeStorageSnapshot(state, viewModel) }
 
-        item { HomeHeading("TOOLS") }
-        item {
-            FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                SuggestionChip(onClick = { viewModel.showOverlay(Overlay.Terminal()) },
-                    label = { Text("Terminal") },
-                    icon = { ChipIcon(Icons.Outlined.Terminal, Hue.ACCENT) })
-                SuggestionChip(onClick = { viewModel.showScreen(Screen.STORAGE) },
-                    label = { Text("Storage analysis") },
-                    icon = { ChipIcon(Icons.Outlined.PieChart, Hue.ANALYSIS) })
-                SuggestionChip(onClick = { viewModel.showScreen(Screen.APPS) },
-                    label = { Text("Applications") },
-                    icon = { ChipIcon(Icons.Outlined.Android, Hue.PACKAGE) })
-                SuggestionChip(onClick = { viewModel.showScreen(Screen.RECYCLE_BIN) },
-                    label = { Text("Recycle bin") },
-                    icon = { ChipIcon(Icons.Outlined.DeleteOutline, Hue.PLAIN) })
-                SuggestionChip(onClick = { viewModel.showScreen(Screen.PROCEDURES) },
-                    label = { Text("Stored procedures") },
-                    icon = { ChipIcon(Icons.Outlined.AccountTree, Hue.ACCENT) })
+        if (tools.isNotEmpty()) {
+            item { HomeHeading("TOOLS") }
+            item {
+                FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    tools.forEach { tool ->
+                        val shortcut = tool.shortcut
+                        SuggestionChip(onClick = { shortcut.open(viewModel) },
+                            label = { Text(tool.label) },
+                            icon = { ChipIcon(shortcut.icon, shortcut.hue) })
+                    }
+                }
             }
         }
     }
 }
+
+internal data class HomeToolShortcut(val icon: ImageVector, val hue: Hue, val open: (BrowserViewModel) -> Unit)
+
+internal val HomeTool.shortcut: HomeToolShortcut
+    get() = when (this) {
+        HomeTool.TERMINAL -> HomeToolShortcut(Icons.Outlined.Terminal, Hue.ACCENT) { it.showOverlay(Overlay.Terminal()) }
+        HomeTool.STORAGE -> HomeToolShortcut(Icons.Outlined.PieChart, Hue.ANALYSIS) { it.showScreen(Screen.STORAGE) }
+        HomeTool.VAULT_HUB -> HomeToolShortcut(Icons.Outlined.Lock, Hue.VAULT) { it.showOverlay(Overlay.VaultHub) }
+        HomeTool.APPLICATIONS -> HomeToolShortcut(Icons.Outlined.Android, Hue.PACKAGE) { it.showScreen(Screen.APPS) }
+        HomeTool.RECYCLE_BIN -> HomeToolShortcut(Icons.Outlined.DeleteOutline, Hue.PLAIN) { it.showScreen(Screen.RECYCLE_BIN) }
+        HomeTool.PROCEDURES -> HomeToolShortcut(Icons.Outlined.AccountTree, Hue.ACCENT) { it.showScreen(Screen.PROCEDURES) }
+    }
 
 private fun rootDetail(root: StorageRoot): (@Composable () -> Unit)? {
     val free = root.freeBytes

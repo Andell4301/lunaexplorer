@@ -9,6 +9,8 @@ import com.lunaexplorer.app.model.inFileVault
 import com.lunaexplorer.app.model.withoutLocations
 import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.app.model.Preferences
+import com.lunaexplorer.app.model.RECENT_LOCATION_LIMIT
+import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
 import com.lunaexplorer.app.storage.transfer.TransferAccount
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
@@ -28,6 +30,7 @@ data class SessionDocument(
     val smbAccounts: List<SmbAccount> = emptyList(),
     val b2Accounts: List<B2Account> = emptyList(),
     val transferAccounts: List<TransferAccount> = emptyList(),
+    val webDavCertificates: Map<String, String> = emptyMap(),
     val vaultLocked: Boolean = false,
 )
 
@@ -39,12 +42,13 @@ object SessionCodec {
         activeTabId = state.activeTabId,
         bookmarks = state.bookmarks.filterNot { it.inFileVault },
         homeBookmarks = state.homeBookmarks.filterNot { it.inFileVault },
-        recent = state.recent.filterNot { location -> location.crumbs.any { it.ref.isVaultEntry } }.take(30),
+        recent = state.recent.filterNot { location -> location.crumbs.any { it.ref.isVaultEntry } }.take(RECENT_LOCATION_LIMIT),
         preferences = state.preferences,
         folderViews = state.folderViews,
         smbAccounts = state.smbAccounts,
         b2Accounts = state.b2Accounts,
         transferAccounts = state.transferAccounts,
+        webDavCertificates = state.webDavCertificates,
         vaultLocked = state.vaultLocked,
     ))
 
@@ -58,12 +62,15 @@ object SessionCodec {
             activeTabId = document.activeTabId.takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id.orEmpty(),
             bookmarks = document.bookmarks,
             homeBookmarks = document.homeBookmarks,
-            recent = document.recent.take(30),
+            recent = document.recent.take(RECENT_LOCATION_LIMIT),
             preferences = document.preferences,
             folderViews = document.folderViews,
             smbAccounts = document.smbAccounts,
             b2Accounts = document.b2Accounts,
             transferAccounts = document.transferAccounts,
+            webDavCertificates = document.webDavCertificates.filter { (origin, der) ->
+                WebDavCertificate.fromSaved(origin, der) != null
+            },
             vaultLocked = document.vaultLocked,
         )
     }

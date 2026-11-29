@@ -2,6 +2,8 @@ package com.lunaexplorer.app.ui
 
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.*
+import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.core.LocalVaultBacking
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
@@ -37,6 +39,52 @@ class BookmarkActionsTest {
         assertTrue(harness.awaitUntil { harness.state.ready })
         viewModel.showScreen(Screen.BROWSER)
         assertTrue(harness.awaitUntil { harness.state.entries.size == 2 })
+    }
+
+    @Test fun `remembered names update inherited bookmarks independently on home and the sidebar`() {
+        listed()
+        val bookmarks = viewModel.bookmarks
+        val local = Destination.Vault("/storage/Original")
+        val remote = Destination.RemoteVault("remote-id", VaultKind.WEBDAV, "https://example.test/Vault%201/")
+        val disk = RememberedVault(VaultKind.GOCRYPTFS, "  Local archive  ", "digest", path = local.backingPath)
+        val server = RememberedVault(VaultKind.WEBDAV, "Team", "digest", endpoint = remote.endpoint, remoteId = remote.vaultId)
+        bookmarks.copyTo(Bookmark("Original", local), BookmarkList.SIDEBAR)
+        bookmarks.copyTo(Bookmark("Vault 1", remote), BookmarkList.HOME)
+        bookmarks.copyTo(Bookmark("My own name", remote), BookmarkList.SIDEBAR)
+        bookmarks.applyVaultNames(listOf(disk, server, disk.copy(path = "/another/vault")))
+        assertEquals(listOf(disk.title, "My own name"), harness.state.bookmarks.map { it.title })
+        assertEquals(listOf(server.title), harness.state.homeBookmarks.map { it.title })
+        assertEquals(server.title, bookmarks.knownVaultTitle(remote))
+
+        bookmarks.rename(harness.state.homeBookmarks.single(), "Vault 1", BookmarkList.HOME)
+        bookmarks.applyVaultNames(listOf(server.copy(title = "Renamed")))
+        assertEquals("Vault 1", harness.state.homeBookmarks.single().title)
+        assertEquals(null, bookmarks.knownVaultTitle(remote))
+        bookmarks.edit(harness.state.bookmarks.first(), "", "/storage/Moved", BookmarkList.SIDEBAR)
+        assertEquals("Moved", harness.state.bookmarks.first().title)
+        bookmarks.applyVaultNames(listOf(disk.copy(path = "/storage/Moved", title = "Archive")))
+        assertEquals("Archive", harness.state.bookmarks.first().title)
+        bookmarks.applyVaultNames(emptyList())
+        assertEquals(listOf("Moved", "My own name"), harness.state.bookmarks.map { it.title })
+        assertEquals("Moved", bookmarks.knownVaultTitle(Destination.Vault("/storage/Moved")))
+        assertEquals("Vault 1", harness.state.homeBookmarks.single().title)
+    }
+
+    @Test fun `a new vault bookmark follows its suggested name until explicitly renamed`() {
+        listed()
+        val bookmarks = viewModel.bookmarks
+        val vault = Destination.RemoteVault("s3-id", VaultKind.S3, "", "us-east-1", "bucket", "folder/")
+        val record = RememberedVault(VaultKind.S3, "Personal", "digest", remoteId = vault.vaultId)
+        bookmarks.addRemoteVault("Work", vault, BookmarkList.HOME, suggestedTitle = "Work")
+        bookmarks.copyTo(harness.state.homeBookmarks.single(), BookmarkList.SIDEBAR)
+        bookmarks.rename(harness.state.bookmarks.single(), "On this device")
+        bookmarks.applyVaultNames(listOf(record))
+        assertEquals("Personal", harness.state.homeBookmarks.single().title)
+        assertEquals("On this device", harness.state.bookmarks.single().title)
+        assertTrue(harness.awaitUntil {
+            val saved = runBlocking { harness.graph.database.loadSession() }
+            saved?.bookmarks?.singleOrNull()?.title == "On this device" && saved.homeBookmarks.singleOrNull()?.title == "Personal"
+        })
     }
 
     @Test fun `a bookmarked vault reuses its open root or asks to unlock its backing folder`() {

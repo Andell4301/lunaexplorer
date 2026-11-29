@@ -60,7 +60,7 @@ class EmbeddedSubtitleViewerTest {
         compose.runOnIdle { assertTrue(closed) }
     }
 
-    @Test fun `metadata toggles without rereading the video and resets on reopening`() {
+    @Test fun `exports the selected view without rereading the video and reopens with metadata off`() {
         val bytes = requireNotNull(javaClass.getResourceAsStream("/subtitles/embedded.mkv")).use { it.readBytes() }
         var opens = 0
         val source = PlaybackSource(Uri.parse("luna-media://playback/embedded.mkv"), DataSource.Factory {
@@ -71,17 +71,23 @@ class EmbeddedSubtitleViewerTest {
         })
         val identity = mediaTrackIdentity(Format.Builder().setId("2").setLabel("English").setLanguage("eng")
             .setSampleMimeType(MimeTypes.APPLICATION_MEDIA3_CUES).build())
+        val expected = runBlocking { readEmbeddedSubtitleDocument(source, identity) }
+        val exports = mutableListOf<Pair<String, Boolean>>()
         var shown by mutableStateOf(true)
         compose.setContent {
             MaterialTheme {
-                if (shown) EmbeddedSubtitleViewer(source, MediaTrack(2, "English", readableSubtitle = identity)) { shown = false }
+                if (shown) EmbeddedSubtitleViewer(source, MediaTrack(2, "English", readableSubtitle = identity),
+                    onExport = { text, metadata -> exports += text to metadata }) { shown = false }
             }
         }
         awaitRows()
         val loaded = opens
+        compose.onNodeWithText("Save as…").performClick()
         compose.onNodeWithText("Metadata").assertIsNotSelected().performClick()
         awaitRows()
         compose.onNodeWithText("Metadata").assertIsSelected()
+        compose.onNodeWithText("Save as…").performClick()
+        compose.runOnIdle { assertEquals(listOf(expected.text to false, expected.metadata to true), exports) }
         assertEquals(loaded, opens)
         compose.onNodeWithText("Metadata").performClick()
         awaitRows()

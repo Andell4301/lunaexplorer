@@ -4,9 +4,12 @@ import android.content.Context
 import android.net.Uri
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
+import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.isVaultEntry
 import java.nio.channels.SeekableByteChannel
 import java.util.UUID
@@ -19,9 +22,11 @@ internal class PlaybackSource private constructor(
     val openChannel: (suspend () -> SeekableByteChannel?)?,
     private val sidecars: MutableMap<Uri, NodeRef>,
     val vaultId: String?,
+    val overNetwork: Boolean,
+    val openBudgetedChannel: (suspend (ReadBudget) -> SeekableByteChannel?)?,
 ) {
     constructor(uri: Uri, dataSources: DataSource.Factory, openChannel: (suspend () -> SeekableByteChannel?)? = null) :
-        this(uri, dataSources, openChannel, ConcurrentHashMap(), null)
+        this(uri, dataSources, openChannel, ConcurrentHashMap(), null, false, null)
 
     fun subtitleUri(ref: NodeRef): Uri = Uri.Builder().scheme("luna-subtitle").authority("playback")
         .appendPath(UUID.randomUUID().toString()).build().also { sidecars[it] = ref }
@@ -36,8 +41,10 @@ internal class PlaybackSource private constructor(
             val sidecars = ConcurrentHashMap<Uri, NodeRef>()
             val storage = DataSource.Factory { StorageDataSource(provider, entry.ref, sidecars, uri.takeIf { vaultId != null }) }
             val sources = if (vaultId != null) storage else DefaultDataSource.Factory(context.applicationContext, storage)
+            val budgeted = provider as? BudgetedReads
             return PlaybackSource(uri, sources,
-                { provider.openChannel(entry.ref) }, sidecars, vaultId)
+                { provider.openChannel(entry.ref) }, sidecars, vaultId, Feature.NETWORK in provider.features,
+                budgeted?.let { { budget -> it.openChannel(entry.ref, budget) } })
         }
     }
 }

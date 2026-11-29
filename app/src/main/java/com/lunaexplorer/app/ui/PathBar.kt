@@ -46,8 +46,10 @@ internal fun PathBar(
 ) {
     var menu by remember { mutableStateOf(false) }
     var pathMenu by remember { mutableStateOf(false) }
-    var vaultFolder by remember { mutableStateOf<Entry?>(null) }
-    vaultFolder?.let { FileVaultDialog(it, viewModel) { vaultFolder = null } }
+    var vaultFolder by remember { mutableStateOf<Pair<Entry, Boolean>?>(null) }
+    vaultFolder?.let { (entry, cryptomator) ->
+        FileVaultDialog(entry, viewModel, cryptomator = cryptomator) { vaultFolder = null }
+    }
     var configId by remember { mutableStateOf<String?>(null) }
     configId?.let { VaultConfigDialog(it, viewModel) { configId = null } }
     var thumbnailVault by remember { mutableStateOf<String?>(null) }
@@ -160,6 +162,9 @@ internal fun PathBar(
                 Screen.HOME -> state.roots.any { !it.hidden }
                 else -> false
             }
+            if (state.screen == Screen.HOME) {
+                ToolIcon(Icons.Outlined.Tune, "Customize Home screen") { viewModel.showOverlay(Overlay.HomeSettings) }
+            }
             ToolIcon(Icons.Outlined.Search,
                 if (state.screen == Screen.HOME) "Search storage" else "Search this folder",
                 enabled = searchable, onClick = onSearch)
@@ -204,8 +209,9 @@ internal fun PathBar(
                             })
                     }
                     if (browsing) HorizontalDivider()
+                    val canBookmarkVault = volume?.isVaultEntry == true && viewModel.bookmarks.vaultProposal(volume) != null
                     DropdownMenuItem(
-                        text = { Text(if (state.proposesVaultRoot) "Bookmark vault" else "Bookmark") },
+                        text = { Text(if (state.proposesVaultRoot && canBookmarkVault) "Bookmark vault" else "Bookmark") },
                         leadingIcon = { Icon(Icons.Outlined.BookmarkAdd, null) },
                         enabled = state.location != null || state.screen != Screen.BROWSER,
                         onClick = { menu = false; onAddBookmarkPath() })
@@ -241,7 +247,7 @@ internal fun PathBar(
                             DropdownMenuItem(text = { Text("Vault configuration") },
                                 leadingIcon = { Icon(Icons.Outlined.Info, null) },
                                 onClick = { menu = false; configId = volume.provider })
-                            if (!state.proposesVaultRoot) DropdownMenuItem(text = { Text("Bookmark vault") },
+                            if (!state.proposesVaultRoot && canBookmarkVault) DropdownMenuItem(text = { Text("Bookmark vault") },
                                 leadingIcon = { Icon(Icons.Outlined.BookmarkAdd, null) },
                                 onClick = {
                                     menu = false
@@ -255,9 +261,14 @@ internal fun PathBar(
                                 val action by produceState<FileVaultAction?>(null, directory, state.refreshing) {
                                     value = viewModel.fileVaultAction(directory.ref)
                                 }
-                                if (action != null) DropdownMenuItem(text = { Text("gocryptfs vault…") },
-                                    leadingIcon = { Icon(Icons.Outlined.LockOpen, null) },
-                                    onClick = { menu = false; vaultFolder = directory })
+                                if (action == FileVaultAction.CREATE || action == FileVaultAction.UNLOCK)
+                                    DropdownMenuItem(text = { Text("gocryptfs vault…") },
+                                        leadingIcon = { Icon(Icons.Outlined.LockOpen, null) },
+                                        onClick = { menu = false; vaultFolder = directory to false })
+                                if (action == FileVaultAction.CREATE || action == FileVaultAction.CRYPTOMATOR_UNLOCK)
+                                    DropdownMenuItem(text = { Text("Cryptomator vault…") },
+                                        leadingIcon = { Icon(Icons.Outlined.LockOpen, null) },
+                                        onClick = { menu = false; vaultFolder = directory to true })
                             }
                         }
                         DropdownMenuItem(text = { Text("Properties") }, leadingIcon = { Icon(Icons.Outlined.Info, null) },

@@ -2,6 +2,7 @@ package com.lunaexplorer.app.ui
 
 import androidx.media3.common.C
 import androidx.media3.extractor.ExtractorInput
+import com.lunaexplorer.core.ReadBudget
 import java.io.EOFException
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -11,12 +12,17 @@ import java.nio.channels.SeekableByteChannel
 internal class SubtitleExtractorInput(
     private val channel: SeekableByteChannel,
     private val active: () -> Unit,
+    private val readBudget: ReadBudget?,
+    readAheadLimit: Int = 1024 * 1024,
 ) : ExtractorInput {
+    constructor(channel: SeekableByteChannel, active: () -> Unit) : this(channel, active, null)
+
     private val size = channel.size()
     private var position = channel.position()
     private var peekPosition = position
-    private val buffer = ByteArray(1024 * 1024)
-    private var readAhead = 16 * 1024
+    private val buffer = ByteArray(readAheadLimit)
+    private val initialReadAhead = minOf(16 * 1024, readAheadLimit)
+    private var readAhead = initialReadAhead
     private var bufferedAt = -1L
     private var buffered = 0
 
@@ -34,10 +40,12 @@ internal class SubtitleExtractorInput(
         if (position < bufferedAt || position - bufferedAt >= buffered) {
             val gap = position - bufferedAt - buffered
             // Dense packet headers share read-ahead; distant seeks keep their reads small.
-            readAhead = if (bufferedAt >= 0 && gap in 0..64 * 1024L) minOf(readAhead * 2, this.buffer.size) else 16 * 1024
+            readAhead = if (bufferedAt >= 0 && gap in 0..64 * 1024L) minOf(readAhead * 2, this.buffer.size) else initialReadAhead
             channel.position(position)
             bufferedAt = position
-            buffered = channel.read(ByteBuffer.wrap(this.buffer, 0, minOf(readAhead.toLong(), size - position).toInt()))
+            val wanted = minOf(readAhead.toLong(), size - position).toInt()
+            buffered = readBudget?.read(wanted) { channel.read(ByteBuffer.wrap(this.buffer, 0, it)) }
+                ?: channel.read(ByteBuffer.wrap(this.buffer, 0, wanted))
             if (buffered == 0) throw IOException("The file stopped returning bytes")
             if (buffered == C.RESULT_END_OF_INPUT) throw EOFException()
         }

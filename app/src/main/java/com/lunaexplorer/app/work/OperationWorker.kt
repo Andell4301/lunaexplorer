@@ -20,6 +20,11 @@ import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.withLock
 
+private fun StorageFailureDetail.reportText(): String = when (this) {
+    is StorageFailureDetail.Http -> "${method.name} HTTP $status"
+    StorageFailureDetail.MissingStrongETag -> "Strong ETag unavailable"
+}
+
 class OperationWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     private val graph get() = (applicationContext as LunaApplication).graph
     override suspend fun doWork(): Result = graph.queue.execution.withLock {
@@ -114,12 +119,15 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 graph.database.reconcileTrash(request.id, emptyList())
-                finish(request, if (completedMutation) "PARTIAL" else "FAILED",
-                    if (request.involvesVault) "Vault operation failed" else failure.message ?: "Operation failed")
+                val detail = if (request.involvesVault) listOfNotNull("Vault operation failed", failure.storageFailureDetail?.reportText()).joinToString(" · ")
+                    else failure.message ?: "Operation failed"
+                finish(request, if (completedMutation) "PARTIAL" else "FAILED", detail)
             } finally {
                 graph.queue.running.remove(request.id)
                 graph.queue.forgetSecret(request.id)
-                if (request.sources.any { it.provider == graph.incoming.id }) {
+                if (request.sources.any { it.provider in setOf(
+                    graph.incoming.id, graph.vaultSubtitleInputs.id, graph.settingsExportInputs.id,
+                ) }) {
                     withContext(NonCancellable) { graph.queue.discardFinishedInputs() }
                 }
             }
@@ -164,7 +172,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                     event.outcome.destination != null) "Verified copy published; source removal incomplete"
                     else event.outcome.status.name.lowercase()
                 val errno = event.outcome.errno?.let { "${it.call.name.lowercase()} (errno ${it.number})" }
-                graph.database.journal(event.requestId, listOfNotNull(detail, event.outcome.error?.name, errno).joinToString(" · "),
+                graph.database.journal(event.requestId, listOfNotNull(detail, event.outcome.error?.name, errno, event.outcome.detail?.reportText()).joinToString(" · "),
                     event.outcome.artifacts.filter { it.isVaultEntry })
             } else graph.database.journal(event.requestId, event.outcome.message.orEmpty(), event.outcome.artifacts,
                 "${event.outcome.status.name.lowercase()}: ${event.outcome.message ?: "Item completed"}" +

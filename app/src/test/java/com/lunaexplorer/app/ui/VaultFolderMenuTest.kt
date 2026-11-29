@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.ui
 
 import androidx.compose.ui.test.*
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import org.junit.Test
@@ -11,6 +12,25 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class)
 class VaultFolderMenuTest : RobolectricBrowserUiTest() {
+    @Test fun localVaultPasswordEntryContinuesAfterReturningToTheApp() {
+        awaitListing()
+        val directory = fixture.directory.resolve("unfinished vault").apply { mkdir() }
+        val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        compose.runOnUiThread { vm.goTo(directory.path) }
+        awaitCondition("Empty folder loaded", 10_000) { vm.state.value.directoryPath == directory.path && !vm.state.value.loading }
+        openFolderActions()
+        awaitText("Cryptomator vault…")
+        compose.onNodeWithText("Cryptomator vault…").performScrollTo().performClick()
+        awaitText("Password")
+        compose.onNodeWithText("Password").performTextInput("vault draft")
+
+        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+
+        compose.onNodeWithText("Confirm password").performTextInput("vault draft")
+        compose.onNodeWithText("Create").assertIsEnabled()
+    }
+
     @Test fun vaultActionAppearsInAnEmptyFolderAndRecognizesAnExistingVault() {
         awaitListing()
         val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
@@ -28,6 +48,14 @@ class VaultFolderMenuTest : RobolectricBrowserUiTest() {
             compose.onNodeWithText(action).performScrollTo().performClick()
             awaitText("Password")
         }
+        openFolderActions()
+        awaitText("Cryptomator vault…")
+        compose.onNodeWithText("Cryptomator vault…").performScrollTo().performClick()
+        awaitText("Password")
+        compose.onNodeWithText("Create Cryptomator vault").assertExists()
+        compose.onNodeWithText("Confirm password").assertExists()
+        compose.onNodeWithText("Cancel").performClick()
+
         openVaultPrompt()
         compose.onNodeWithText("Confirm password").assertExists()
         compose.onNodeWithText("Cancel").performClick()
@@ -37,6 +65,17 @@ class VaultFolderMenuTest : RobolectricBrowserUiTest() {
         }
         openVaultPrompt()
         compose.onNodeWithText("Unlock").assertExists()
+        compose.onNodeWithText("Confirm password").assertDoesNotExist()
+        compose.onNodeWithText("Cancel").performClick()
+        check(directory.resolve("gocryptfs.conf").delete())
+        directory.resolve("vault.cryptomator").writeText("test config")
+        directory.resolve("masterkey.cryptomator").writeText("test key")
+        openFolderActions()
+        awaitText("Cryptomator vault…")
+        compose.onNodeWithText(action).assertDoesNotExist()
+        compose.onNodeWithText("Cryptomator vault…").performScrollTo().performClick()
+        awaitText("Unlock")
+        compose.onNodeWithText("Open Cryptomator vault").assertExists()
         compose.onNodeWithText("Confirm password").assertDoesNotExist()
     }
 }

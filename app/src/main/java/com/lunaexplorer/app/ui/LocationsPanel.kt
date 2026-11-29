@@ -31,23 +31,30 @@ internal fun LocationsPanel(
     listState: LazyListState,
     onSettings: () -> Unit,
     onQueue: () -> Unit,
-    onRecycleBin: () -> Unit,
     onAddBookmark: () -> Unit,
     onRenameBookmark: (Bookmark, BookmarkList) -> Unit,
-    onStorage: () -> Unit,
-    onApps: () -> Unit,
-    onProcedures: () -> Unit,
     onNavigated: () -> Unit,
 ) {
     var disconnect by remember { mutableStateOf<StorageRoot?>(null) }
     val screenshots = LocalVaultScreenshots.current
-    val recent = state.recent.take(4)
+    val categories = state.preferences.sidebarCategories
+    val tools = state.preferences.sidebarTools
+    val trashDetail: (@Composable () -> Unit)? = if (state.trashCount > 0) ({
+        Text("${state.trashCount} ${if (state.trashCount == 1) "item" else "items"}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }) else null
+    val recent = state.recent.take(state.preferences.sidebarRecentCount.coerceIn(0, RECENT_LOCATION_LIMIT))
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.NightlightRound, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
             Spacer(Modifier.width(10.dp))
             Text("Luna", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            ToolIcon(Icons.Outlined.Tune, "Customize sidebar") {
+                onNavigated()
+                viewModel.showOverlay(Overlay.SidebarSettings)
+            }
         }
         FastLazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = 12.dp)) {
             item {
@@ -91,16 +98,6 @@ internal fun LocationsPanel(
                     Text("Add a location")
                 }
             }
-            if (state.trashCount > 0) {
-                item {
-                    LocationRow("Recycle bin", Icons.Outlined.DeleteOutline,
-                        onClick = { onNavigated(); onRecycleBin() }) {
-                        Text("${state.trashCount} ${if (state.trashCount == 1) "item" else "items"}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
             item {
                 Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 16.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -127,28 +124,29 @@ internal fun LocationsPanel(
                     )
                 }
             }
-            item { SectionLabel("ON THIS DEVICE") }
-            item {
-                FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MediaCategory.entries.forEach { category ->
-                        SuggestionChip(
-                            onClick = { onNavigated(); viewModel.showCategory(category) },
-                            label = { Text(category.label) },
-                            icon = { ChipIcon(categoryIcon(category), categoryHue(category)) },
-                        )
+            if (categories.isNotEmpty()) {
+                item { SectionLabel("ON THIS DEVICE") }
+                item {
+                    FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        categories.forEach { category ->
+                            SuggestionChip(
+                                onClick = { onNavigated(); viewModel.showCategory(category) },
+                                label = { Text(category.label) },
+                                icon = { ChipIcon(categoryIcon(category), categoryHue(category)) },
+                            )
+                        }
                     }
                 }
             }
-            item { SectionLabel("TOOLS") }
-            item {
-                LocationRow("Storage", Icons.Outlined.PieChart, Hue.ANALYSIS, onClick = { onNavigated(); onStorage() })
-            }
-            item {
-                LocationRow("Applications", Icons.Outlined.Android, Hue.PACKAGE, onClick = { onNavigated(); onApps() })
-            }
-            item {
-                LocationRow("Stored procedures", Icons.Outlined.AccountTree, Hue.ACCENT,
-                    selected = state.screen == Screen.PROCEDURES, onClick = { onNavigated(); onProcedures() })
+            if (tools.isNotEmpty()) {
+                item { SectionLabel("TOOLS") }
+                items(tools, key = { "tool:${it.name}" }) { tool ->
+                    val shortcut = tool.shortcut
+                    LocationRow(if (tool == HomeTool.STORAGE) "Storage" else tool.label, shortcut.icon, shortcut.hue,
+                        selected = tool == HomeTool.PROCEDURES && state.screen == Screen.PROCEDURES,
+                        onClick = { onNavigated(); shortcut.open(viewModel) },
+                        detail = trashDetail.takeIf { tool == HomeTool.RECYCLE_BIN })
+                }
             }
             if (recent.isNotEmpty()) {
                 item { SectionLabel("RECENT") }

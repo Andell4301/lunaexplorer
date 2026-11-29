@@ -36,6 +36,15 @@ JNIEXPORT jlong JNICALL VAULT(mount)(JNIEnv *env, jobject self, jbyteArray path,
     return result;
 }
 
+JNIEXPORT jlong JNICALL VAULT(verifyPassword)(JNIEnv *env, jobject self, jlong h, jbyteArray password) {
+    GoSlice secret = borrow(env, password);
+    if (!secret.data) return -ENOMEM;
+    jlong result = lv_verify_password(h, secret);
+    wipe(secret.data, secret.len);
+    release(env, password, secret);
+    return result;
+}
+
 JNIEXPORT jboolean JNICALL VAULT(knownRename)(JNIEnv *env, jobject self, jlong h) {
     return lv_known_rename(h);
 }

@@ -137,4 +137,19 @@ class ExternalStreamServiceTest {
         assertNull(ExternalStreamService.prepare(context, direct, "movie.mkv", "video/x-matroska", false))
         assertNull(shadowOf(context).nextStartedService)
     }
+
+    @Test fun `a batch uses one foreground transfer handoff and cancels every reservation on failure`() = runBlocking {
+        val second = uri.buildUpon().appendPath("second").build()
+        val prepared = async(Dispatchers.Main.immediate) {
+            ExternalStreamService.prepareShares(context, listOf(uri to "first", second to "second"))
+        }
+        val started = shadowOf(context).nextStartedService
+        assertEquals(ExternalTransferService::class.java.name, started.component!!.className)
+        assertNull(shadowOf(context).nextStartedService)
+        service(ExternalTransferService::class.java).onStartCommand(started, 0, 1)
+        val handoff = keep(prepared.await())
+        for (file in listOf(uri, second)) requireNotNull(ExternalStreamService.acquire(context, file)).close()
+        handoff.close()
+        for (file in listOf(uri, second)) assertNull(ExternalStreamService.acquire(context, file))
+    }
 }

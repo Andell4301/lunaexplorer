@@ -1,22 +1,41 @@
 package com.lunaexplorer.app.ui
 
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import com.lunaexplorer.app.model.Preferences
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import com.lunaexplorer.app.model.Overlay
+import com.lunaexplorer.app.storage.VaultKind
 
 @Composable
-internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel, onChange: (Preferences) -> Unit) {
+internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel, onChange: (Preferences) -> Unit,
+    location: SettingsLocation, navigate: (SettingsLocation) -> Unit) {
+    var choosing by remember { mutableStateOf<VaultKind?>(null) }
+    choosing?.let { kind ->
+        LocalVaultFolderChooser(viewModel, kind, preferences.showHidden, { choosing = null }) { folder ->
+            choosing = null
+            viewModel.showOverlay(Overlay.OpenLocalVault(folder, kind == VaultKind.CRYPTOMATOR))
+        }
+    }
+    if (location.vaultFormat != null) {
+        SectionHeading("Storage")
+        for (kind in VaultKind.entries.filter { it.format == location.vaultFormat }) {
+            SettingsLink(kind.storageName, "") {
+                if (kind == VaultKind.WEBDAV || kind == VaultKind.S3) navigate(location.copy(vaultKind = kind))
+                else choosing = kind
+            }
+        }
+        return
+    }
+    SettingsLink("Remembered vaults", "") { viewModel.showOverlay(Overlay.ManageVaults()) }
+    SectionHeading("Open or create a vault")
+    SettingsLink(VaultFormat.GOCRYPTFS.title, "") { choosing = VaultKind.GOCRYPTFS }
+    SettingsLink(VaultFormat.CRYPTOMATOR.title, "") { navigate(location.copy(vaultFormat = VaultFormat.CRYPTOMATOR)) }
+    SectionHeading("Security")
     SwitchRow("Block screenshots in vaults", preferences.blockVaultScreenshots) {
         onChange(preferences.copy(blockVaultScreenshots = it))
     }
@@ -29,6 +48,10 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
         label = { Text("Background vault lock timeout (minutes)") }, singleLine = true,
         isError = minutes.toIntOrNull()?.let { it < 0 } ?: true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+    SettingsLink("Credential vault", "Local vault passwords, WebDAV logins and S3 credentials") {
+        navigate(SettingsLocation(SettingsPage.CREDENTIALS))
+    }
+    SectionHeading("Previews")
     val vaultLimit = preferences.vaultThumbnailsMaxMb
     SwitchRow("Vault thumbnails", vaultLimit > 0) {
         onChange(preferences.copy(vaultThumbnailsMaxMb = if (it) 10 else 0))
@@ -43,36 +66,19 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
     }
     VaultThumbnailSettings(preferences, viewModel, onChange)
-    SavedVaultPasswordsSetting(viewModel)
 }
 
-@Composable
-private fun SavedVaultPasswordsSetting(viewModel: BrowserViewModel) {
-    var hasPasswords by remember { mutableStateOf(false) }
-    var confirm by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(viewModel) {
-        hasPasswords = withContext(Dispatchers.IO) { viewModel.fileVaultPasswords.hasAny() }
-    }
-    TextButton(onClick = { confirm = true }, enabled = hasPasswords,
-        modifier = Modifier.settingsSearchAnchor("Forget saved vault passwords")) {
-        Text("Forget saved vault passwords")
-    }
-    if (confirm) AlertDialog(onDismissRequest = { confirm = false },
-        title = { Text("Forget all saved vault passwords?") },
-        confirmButton = {
-            TextButton(onClick = {
-                confirm = false
-                scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) { viewModel.fileVaultPasswords.forgetAll() }
-                        hasPasswords = false
-                    } catch (error: Exception) {
-                        ensureActive()
-                        viewModel.showMessage("Could not forget saved vault passwords")
-                    }
-                }
-            }) { Text("Forget") }
-        },
-        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
+internal enum class VaultFormat(val title: String) { GOCRYPTFS("gocryptfs"), CRYPTOMATOR("Cryptomator") }
+
+internal val VaultKind.format: VaultFormat get() = when (this) {
+    VaultKind.GOCRYPTFS -> VaultFormat.GOCRYPTFS
+    VaultKind.CRYPTOMATOR, VaultKind.WEBDAV, VaultKind.S3 -> VaultFormat.CRYPTOMATOR
 }
+
+internal val VaultKind.formatName get() = format.title
+internal val VaultKind.storageName: String get() = when (this) {
+    VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR -> "Local"
+    VaultKind.WEBDAV -> "WebDAV"
+    VaultKind.S3 -> "S3"
+}
+internal val VaultKind.displayName get() = "$formatName · $storageName"

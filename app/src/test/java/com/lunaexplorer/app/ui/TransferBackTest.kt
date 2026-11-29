@@ -43,7 +43,7 @@ class TransferBackTest {
             MaterialTheme {
                 val current by viewModel.state.collectAsState()
                 SettingsScreen(current, viewModel, LunaActions(
-                    grantFolder = {}, open = { _, _ -> }, openWith = { _, _, _ -> },
+                    grantFolder = {}, shareFiles = { null }, openWith = { _, _, _ -> },
                     shareReport = {}, requestFullAccess = {}, openSystemBrowser = {},
                 ), onRecycleBin = {}) { dismissed = true }
             }

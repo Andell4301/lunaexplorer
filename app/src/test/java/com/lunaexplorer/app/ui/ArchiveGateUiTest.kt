@@ -80,7 +80,7 @@ class ArchiveGateUiTest {
     @Test fun `tapping an apk inside an encrypted zip asks for the password before the package sheet`() {
         ready()
         lockedMember()
-        val actions = LunaActions(grantFolder = {}, open = { _, _ -> }, openWith = { _, _, _ -> },
+        val actions = LunaActions(grantFolder = {}, shareFiles = { null }, openWith = { _, _, _ -> },
             shareReport = {}, requestFullAccess = {}, openSystemBrowser = {})
         compose.setContent { LunaApp(viewModel, actions) }
 
@@ -114,6 +114,26 @@ class ArchiveGateUiTest {
         assertTrue("Unlocking lets the paste through",
             harness.awaitUntil { state.operations.any { it.title.startsWith("Copy 1 item(s)") } })
         assertNull(state.overlay)
+    }
+
+    @Test fun `sharing a selection with an encrypted member waits for its password`() {
+        ready()
+        val member = lockedMember()
+        val selection = listOf(runBlocking { graph.local.stat(ref("plain.txt")) }, member)
+        val sent = mutableListOf<List<Entry>>()
+        val actions = LunaActions(grantFolder = {}, shareFiles = { sent.add(it); null }, openWith = { _, _, _ -> },
+            shareReport = {}, requestFullAccess = {}, openSystemBrowser = {})
+        compose.setContent { LunaApp(viewModel, actions) }
+        compose.runOnIdle { viewModel.shareEntries(selection) }
+        assertTrue(state.overlay is Overlay.ArchivePassword)
+        compose.runOnIdle { viewModel.dismissArchivePassword() }
+        assertTrue(sent.isEmpty())
+        compose.runOnIdle {
+            viewModel.shareEntries(selection)
+            viewModel.unlockArchive("hunter2")
+        }
+        compose.waitUntil(10_000) { harness.idle(); sent.isNotEmpty() }
+        assertEquals(listOf(selection), sent)
     }
 
     @Test fun `pasting ordinary files is not gated`() {

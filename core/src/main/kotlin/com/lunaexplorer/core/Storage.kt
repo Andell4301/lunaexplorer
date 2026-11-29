@@ -191,12 +191,23 @@ enum class StorageCall { OPEN, STAT, LIST, CREATE, RENAME, DELETE, READ, WRITE, 
 
 data class StorageErrno(val call: StorageCall, val number: Int)
 
+enum class StorageHttpMethod { GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, LOCK, UNLOCK }
+
+sealed interface StorageFailureDetail {
+    data class Http(val method: StorageHttpMethod, val status: Int) : StorageFailureDetail
+    data object MissingStrongETag : StorageFailureDetail
+}
+
 class StorageException(
     val reason: StorageError,
     message: String,
     cause: Throwable? = null,
     val errno: StorageErrno? = null,
+    val detail: StorageFailureDetail? = null,
 ) : IOException(message, cause)
+
+val Throwable.storageFailureDetail: StorageFailureDetail?
+    get() = generateSequence(this) { it.cause }.take(8).filterIsInstance<StorageException>().firstNotNullOfOrNull { it.detail }
 
 // Journals backup addresses and their disposition, including before network mutations with uncertain outcomes.
 typealias RetainedObjects = suspend (NodeRef, String) -> Unit

@@ -8,8 +8,16 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.inFileVault
 import com.lunaexplorer.app.storage.Secrets
-import com.lunaexplorer.app.storage.VaultLocked
 import com.lunaexplorer.app.storage.VaultPasswordImportException
+import com.lunaexplorer.core.Capability
+import com.lunaexplorer.core.ConflictPolicy
+import com.lunaexplorer.core.Feature
+import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationType
+import com.lunaexplorer.core.PathAddressable
+import com.lunaexplorer.core.isVaultEntry
+import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,10 +25,16 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private fun networkSecret(id: String) = id.startsWith("network.") && SettingsRegistry.unit(id)?.sensitive == true
+
+private val TransferSource.hasProtectedVaultData get() =
+    vaultPasswords.isNotEmpty() || rememberedVaults.isNotEmpty() || remoteVaultCredentials.isNotEmpty()
 
 /** An import writes through the ordinary setters, so it has the same side effects as changing each setting by hand. */
 class SettingsTransfer(
@@ -57,11 +71,14 @@ class SettingsTransfer(
             smbAccounts = current.smbAccounts,
             b2Accounts = current.b2Accounts,
             transferAccounts = current.transferAccounts,
+            webDavCertificates = current.webDavCertificates,
             procedures = graph.procedures.procedures.value,
             vaultLocked = current.vaultLocked,
             openDefaults = _openDefaults.value,
             recordingLog = graph.debugLog.enabled,
             hasVaultPasswords = _hasVaultPasswords.value,
+            hasRememberedVaults = _hasRememberedVaults.value,
+            hasRemoteVaultCredentials = _hasRemoteVaultCredentials.value,
             // A secret can outlive its account when that was removed with the vault shut; it does not travel.
             passwords = if (withPasswords) graph.vault.secrets.value?.smbPasswords.orEmpty()
                 .filterKeys { id -> current.smbAccounts.any { it.id == id } } else emptyMap(),
@@ -77,10 +94,19 @@ class SettingsTransfer(
     val openDefaults: StateFlow<List<OpenDefault>> = _openDefaults
     private val _hasVaultPasswords = MutableStateFlow(false)
     val hasVaultPasswords: StateFlow<Boolean> = _hasVaultPasswords
+    private val _hasRememberedVaults = MutableStateFlow(false)
+    val hasRememberedVaults: StateFlow<Boolean> = _hasRememberedVaults
+    private val _hasRemoteVaultCredentials = MutableStateFlow(false)
+    val hasRemoteVaultCredentials: StateFlow<Boolean> = _hasRemoteVaultCredentials
 
     fun loadOpenDefaults() { scope.launch {
         refreshOpenDefaults()
-        _hasVaultPasswords.value = withContext(Dispatchers.IO) { graph.fileVaultPasswords.hasAny(includeStaged = false) }
+        withContext(Dispatchers.IO) {
+            val remembered = graph.rememberedVaults.hasAny()
+            _hasRememberedVaults.value = remembered
+            _hasVaultPasswords.value = remembered && graph.fileVaultPasswords.hasAny(includeStaged = false)
+            _hasRemoteVaultCredentials.value = remembered && graph.remoteVaultCredentials.hasAny()
+        }
         graph.procedures.refresh()
     } }
 
@@ -96,7 +122,7 @@ class SettingsTransfer(
 
     /** Opens the vault so an export can carry passwords. The caller must have authenticated the user first. */
     fun unlockForExport(ids: Set<String>): Boolean {
-        val needsNetwork = ids.any { it != VAULT_PASSWORDS && SettingsRegistry.unit(it)?.sensitive == true }
+        val needsNetwork = ids.any(::networkSecret)
         val wasOpen = vault.isOpen
         val opened = !needsNetwork || vault.open()
         openedForExport = openedForExport || (needsNetwork && opened && !wasOpen)
@@ -105,82 +131,86 @@ class SettingsTransfer(
         return opened
     }
 
-    /** Closes the vault again. Called on every way out of an export, including a cancelled picker. */
     private fun forgetUnlock() {
         if (openedForExport) vault.close()
         openedForExport = false
         _unlocked.value = false
     }
 
-    // The file picker can outlive the Activity and deliver its result to a new composition.
-    private val _pendingExport = MutableStateFlow<PendingExport?>(null)
-
-    private data class PendingExport(val ids: Set<String>, val withPasswords: Boolean)
-
-    fun prepareExport(ids: Set<String>, withPasswords: Boolean) {
-        _pendingExport.value = PendingExport(ids, withPasswords)
-    }
-
-    fun onExportTarget(target: Uri, authenticate: suspend () -> Boolean = { false }, onDone: (Boolean) -> Unit = {}) {
-        val pending = _pendingExport.value
-        if (pending == null) {
-            // The picker has already created the file, so report that nothing was written to it.
-            message("That export had already been put down")
-            forgetUnlock()
-            onDone(false)
-            return
-        }
-        _pendingExport.value = null
-        writeExport(target, pending.ids, pending.withPasswords, authenticate, onDone)
-    }
-
-    fun cancelExport() { _pendingExport.value = null; forgetUnlock() }
-
     /** Count of finished exports. The screen watches this because it may have been rebuilt since it started one. */
     private val _exported = MutableStateFlow(0)
     val exported: StateFlow<Int> = _exported
 
-    fun export(target: Uri, ids: Set<String>, withPasswords: Boolean, onDone: (Boolean) -> Unit) =
-        writeExport(target, ids, withPasswords, { false }, onDone)
-
-    private fun writeExport(target: Uri, ids: Set<String>, withPasswords: Boolean, authenticate: suspend () -> Boolean,
-        onDone: (Boolean) -> Unit) {
+    internal fun exportToFolder(folder: NodeRef, name: String, ids: Set<String>, withPasswords: Boolean,
+        onDone: (Boolean) -> Unit = {}) {
         scope.launch {
             var count = 0
             val written = try {
-                val selected = ids.filterTo(mutableSetOf()) { withPasswords || SettingsRegistry.unit(it)?.sensitive != true }
-                val networkSecrets = selected.any { it != VAULT_PASSWORDS && SettingsRegistry.unit(it)?.sensitive == true }
-                if (networkSecrets || VAULT_PASSWORDS in selected) check(_unlocked.value)
-                if (networkSecrets) check(vault.isOpen)
-                val credentials = if (VAULT_PASSWORDS in selected) {
-                    val records = try { withContext(Dispatchers.IO) { graph.fileVaultPasswords.exportCredentials() } }
-                    catch (_: VaultLocked) {
-                        check(authenticate())
-                        withContext(Dispatchers.IO) { graph.fileVaultPasswords.exportCredentials() }
-                    }
-                    check(records.isNotEmpty())
-                    records
-                } else emptyList()
-                val source = snapshot(networkSecrets).copy(vaultPasswords = credentials)
-                withContext(Dispatchers.IO) {
-                    val document = TransferCodec.export(source, selected, app = versionName(), written = System.currentTimeMillis())
-                    count = document.values.size
-                    val bytes = TransferCodec.encode(document).encodeToByteArray()
-                    try {
-                        application.contentResolver.openOutputStream(target, "wt")?.use { stream ->
-                            stream.write(bytes)
-                        } ?: error("No file to write to")
-                    } finally { bytes.fill(0) }
+                val document = createExportDocument(ids, withPasswords)
+                count = document.values.size
+                val operationId = withContext(Dispatchers.IO) {
+                    queueExport(folder, name, document)
                 }
+                val rows = graph.database.queue.first { items ->
+                    items.none { it.id == operationId && (it.status == "QUEUED" || it.status == "RUNNING") }
+                }
+                check(rows.any { it.id == operationId && it.status == "SUCCEEDED" })
                 true
             } catch (_: Exception) {
                 currentCoroutineContext().ensureActive()
                 false
-            } finally { forgetUnlock() }
+            }
             message(if (written) "Exported $count ${if (count == 1) "setting" else "settings"}"
             else "The settings could not be written")
             if (written) _exported.value++
             onDone(written)
+        }
+    }
+
+    internal suspend fun createExportDocument(ids: Set<String>, withPasswords: Boolean): TransferDocument {
+        val selected = ids.filterTo(mutableSetOf()) { withPasswords || SettingsRegistry.unit(it)?.sensitive != true }
+        val source = try {
+            val networkSecrets = selected.any(::networkSecret)
+            if (selected.any { SettingsRegistry.unit(it)?.sensitive == true }) check(_unlocked.value)
+            if (networkSecrets) check(vault.isOpen)
+            withContext(Dispatchers.IO) {
+                val catalog = graph.rememberedVaults
+                synchronized(catalog) {
+                    snapshot(networkSecrets).copy(
+                        vaultPasswords = if (VAULT_PASSWORDS in selected)
+                            catalog.exportLocalPasswords().also { check(it.isNotEmpty()) } else emptyList(),
+                        rememberedVaults = if (REMEMBERED_VAULTS in selected)
+                            catalog.exportLocations().also { check(it.isNotEmpty()) } else emptyList(),
+                        remoteVaultCredentials = if (REMOTE_VAULT_CREDENTIALS in selected)
+                            catalog.exportRemoteCredentials().also { check(it.isNotEmpty()) } else emptyList(),
+                    )
+                }
+            }
+        } finally { forgetUnlock() }
+        return withContext(Dispatchers.IO) {
+            TransferCodec.export(source, selected, app = versionName(), written = System.currentTimeMillis())
+        }
+    }
+
+    private suspend fun queueExport(folder: NodeRef, name: String, document: TransferDocument): String {
+        validateName(name)
+        val provider = graph.providers.provider(folder)
+        require(!folder.isVaultEntry && Feature.NETWORK !in provider.features)
+        val destination = provider.stat(folder)
+        require(destination.directory && Capability.CREATE in destination.capabilities)
+        val path = (provider as? PathAddressable)?.pathOf(folder)
+        require(path == null || !graph.incoming.ownsDirectory(path))
+        val bytes = TransferCodec.encode(document).encodeToByteArray()
+        return graph.settingsExportInputs.withQueuedInput(name, "application/json", bytes, graph.database::pendingSources) { source ->
+            val request = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = folder,
+                name = name, conflictPolicy = ConflictPolicy.KEEP_BOTH)
+            try {
+                graph.queue.enqueue(request, "Export settings")
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (graph.database.request(request.id) == null) throw failure
+            }
+            request.id
         }
     }
 
@@ -267,7 +297,7 @@ class SettingsTransfer(
         val changesLock = after.vaultLocked != before.vaultLocked && (!after.vaultLocked || vault.canLock())
         val writesSecrets = after.passwords != before.passwords || after.b2Keys != before.b2Keys ||
             after.transferCredentials != before.transferCredentials
-        return changesLock || after.vaultPasswords.isNotEmpty() || (writesSecrets && !vault.usable())
+        return changesLock || after.hasProtectedVaultData || (writesSecrets && !vault.usable())
     }
 
     fun import(chosen: Set<String>, items: Map<String, Set<String>>, authenticated: Boolean = false, onDone: () -> Unit) {
@@ -276,8 +306,12 @@ class SettingsTransfer(
             val before = snapshot()
             val result = SettingsPreviewer.apply(read, before, chosen, items)
             val after = result.source
-            if (after.vaultPasswords.isNotEmpty() && !authenticated) {
-                message("Authenticate to import saved vault passwords")
+            if (!authenticated && after.hasProtectedVaultData) {
+                message(when {
+                    after.rememberedVaults.isNotEmpty() -> "Authenticate to import remembered vaults"
+                    after.remoteVaultCredentials.isNotEmpty() -> "Authenticate to import saved remote vault credentials"
+                    else -> "Authenticate to import saved vault passwords"
+                })
                 return@launch
             }
 
@@ -291,6 +325,7 @@ class SettingsTransfer(
                     smbAccounts = after.smbAccounts,
                     b2Accounts = after.b2Accounts,
                     transferAccounts = after.transferAccounts,
+                    webDavCertificates = after.webDavCertificates,
                 )
             }
             accounts.apply()
@@ -309,17 +344,39 @@ class SettingsTransfer(
             }
             val refusals = mutableListOf<Pair<String, String>>()
             var applied = result.applied.size
+            if (after.rememberedVaults.isNotEmpty()) {
+                try {
+                    withContext(Dispatchers.IO) { graph.rememberedVaults.importLocations(after.rememberedVaults) }
+                    _hasRememberedVaults.value = true
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    applied--
+                    refusals += requireNotNull(SettingsRegistry.unit(REMEMBERED_VAULTS)).label to "they could not be written"
+                }
+            }
+            if (after.remoteVaultCredentials.isNotEmpty()) {
+                try {
+                    withContext(Dispatchers.IO) { graph.rememberedVaults.importRemoteCredentials(after.remoteVaultCredentials) }
+                    _hasRemoteVaultCredentials.value = true
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    applied--
+                    refusals += requireNotNull(SettingsRegistry.unit(REMOTE_VAULT_CREDENTIALS)).label to
+                        if (error is IllegalArgumentException) "remember the matching vault locations first" else "they could not be written"
+                }
+            }
             if (after.vaultPasswords.isNotEmpty()) {
                 val label = requireNotNull(SettingsRegistry.unit(VAULT_PASSWORDS)).label
                 try {
-                    withContext(Dispatchers.IO) { graph.fileVaultPasswords.importCredentials(after.vaultPasswords) }
+                    withContext(Dispatchers.IO) { graph.rememberedVaults.importLocalPasswords(after.vaultPasswords) }
                     _hasVaultPasswords.value = true
                 } catch (error: Exception) {
                     currentCoroutineContext().ensureActive()
                     val installed = (error as? VaultPasswordImportException)?.imported ?: 0
                     if (installed == 0) applied--
                     else _hasVaultPasswords.value = true
-                    refusals += label to "$installed of ${after.vaultPasswords.size} written"
+                    refusals += label to if (error is IllegalArgumentException) "remember the matching vault locations first"
+                        else "$installed of ${after.vaultPasswords.size} written"
                 }
             }
             if (after.procedures != before.procedures) {
@@ -352,7 +409,7 @@ class SettingsTransfer(
             }
             // Passwords first, then the lock: relocking rewrites the file the passwords just went into.
             if (after.vaultLocked != before.vaultLocked && !vault.setLocked(after.vaultLocked)) {
-                refusals += "Keep the vault behind authentication" to "the vault could not be rewritten"
+                refusals += requireNotNull(SettingsRegistry.unit("network.vaultLocked")).label to "the vault could not be rewritten"
             }
             if (after.recordingLog != before.recordingLog) graph.debugLog.setRecording(after.recordingLog)
 

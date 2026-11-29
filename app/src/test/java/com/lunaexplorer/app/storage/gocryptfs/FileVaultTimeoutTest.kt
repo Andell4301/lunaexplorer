@@ -2,6 +2,7 @@ package com.lunaexplorer.app.storage.gocryptfs
 
 import com.lunaexplorer.app.storage.FileVaults
 import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +17,8 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FileVaultTimeoutTest {
@@ -52,7 +55,7 @@ class FileVaultTimeoutTest {
         assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
         val volumes = FileVaults(ProviderRegistry(emptyList()), { false }, {}, { 0L })
         val folder = temp.newFolder("encrypted")
-        val alias = java.nio.file.Files.createSymbolicLink(temp.root.toPath().resolve("alias"), folder.toPath()).toFile()
+        val alias = Files.createSymbolicLink(temp.root.toPath().resolve("alias"), folder.toPath()).toFile()
         try {
             val first = volumes.open(folder, "initial password".encodeToByteArray(), create = true)
             val unused = "other text".encodeToByteArray()
@@ -62,6 +65,55 @@ class FileVaultTimeoutTest {
             assertFalse(second.newlyOpened)
             assertEquals(setOf(first.root.ref.provider), volumes.unlocked.value)
             assertArrayEquals(ByteArray(unused.size), unused)
+        } finally { volumes.lock() }
+    }
+
+    @Test fun `testing a local vault never registers a mount and can verify an existing one`() = runBlocking {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        val registry = ProviderRegistry(emptyList())
+        val volumes = FileVaults(registry, { false }, {}, { 0L })
+        val backing = temp.newFolder()
+        for (name in listOf("gocryptfs.diriv", "gocryptfs.conf")) {
+            javaClass.getResourceAsStream("/gocryptfs/$name")!!.use { backing.resolve(name).writeBytes(it.readBytes()) }
+        }
+        val pass = { "test".encodeToByteArray() }
+        val expected = backing.resolve("gocryptfs.conf").readBytes()
+        assertArrayEquals(expected, volumes.testLocal(backing, pass(), false))
+        assertTrue(registry.all.isEmpty())
+        assertTrue(volumes.unlocked.value.isEmpty())
+        val opened = volumes.open(backing, pass(), create = false)
+        try {
+            val wrong = "wrong".encodeToByteArray()
+            assertThrows(StorageException::class.java) { runBlocking { volumes.testLocal(backing, wrong, false) } }
+            assertArrayEquals(ByteArray(wrong.size), wrong)
+            assertArrayEquals(expected, volumes.testLocal(backing, pass(), false))
+            assertEquals(setOf(opened.root.ref.provider), volumes.unlocked.value)
+        } finally { volumes.lock() }
+    }
+
+    @Test fun `verifying another unlock checks the password and leaves the existing mount usable`() = runBlocking {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        val registry = ProviderRegistry(emptyList())
+        val volumes = FileVaults(registry, { false }, {}, { 0L })
+        val folder = temp.newFolder()
+        val pass = { "vault password".encodeToByteArray() }
+        val first = volumes.open(folder, pass(), create = true)
+        try {
+            val wrongPassword = assertThrows(StorageException::class.java) {
+                runBlocking { volumes.open(folder, "incorrect".encodeToByteArray(), create = false, verifyExisting = true) }
+            }
+            assertEquals(StorageError.AUTH, wrongPassword.reason)
+            assertTrue(registry.provider(first.root.ref).stat(first.root.ref).directory)
+            val second = volumes.open(folder, pass(), create = false, verifyExisting = true)
+            assertEquals(first.root, second.root)
+            assertFalse(second.newlyOpened)
+            val config = folder.resolve("gocryptfs.conf")
+            val replacement = folder.resolve("updated.conf").apply { writeText(config.readText() + "\n") }
+            Files.move(replacement.toPath(), config.toPath(), REPLACE_EXISTING)
+            val changedConfig = assertThrows(StorageException::class.java) {
+                runBlocking { volumes.open(folder, pass(), create = false, verifyExisting = true) }
+            }
+            assertEquals(StorageError.CONFLICT, changedConfig.reason)
         } finally { volumes.lock() }
     }
 

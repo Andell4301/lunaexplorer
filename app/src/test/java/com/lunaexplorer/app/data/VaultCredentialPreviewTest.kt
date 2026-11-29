@@ -2,7 +2,11 @@ package com.lunaexplorer.app.data
 
 import com.lunaexplorer.app.model.Bookmark
 import com.lunaexplorer.app.model.Destination
+import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
+import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
+import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
 import java.security.MessageDigest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -55,6 +59,32 @@ class VaultCredentialPreviewTest {
             assertEquals(listOf(first), result.source.vaultPasswords)
             assertTrue(result.applied.isEmpty())
         }
+    }
+
+    @Test fun `remote credential imports select vaults by location without displaying connection secrets`() {
+        val credentials = listOf("photos", "documents").map { bucket ->
+            val access = "access-$bucket"
+            val location = RememberedVault(VaultKind.S3, bucket, "da".repeat(32), region = "us-east-1", bucket = bucket,
+                account = access, remoteId = RemoteVaultConnection.S3.locationId("", "us-east-1", bucket, "", access))
+            SavedRemoteVaultCredentials(location, access, "secret-$bucket", "password-$bucket", "token-$bucket")
+        }
+        val ids = setOf(REMOTE_VAULT_CREDENTIALS)
+        val document = TransferCodec.export(TransferSource(remoteVaultCredentials = credentials), ids, "test", 0)
+        val here = TransferSource()
+        val preview = SettingsPreviewer.of(document, here)
+        val row = preview.rows.single()
+        assertEquals(listOf("photos", "documents"), row.items.map { it.label })
+        assertTrue(row.items.all { it.probe.isEmpty() })
+        for (record in credentials) {
+            for (secret in listOf(record.username, record.password, record.serverPassword, record.sessionToken)) {
+                assertFalse(secret in row.items.toString())
+            }
+        }
+        val selected = mapOf(REMOTE_VAULT_CREDENTIALS to setOf(row.items.last().key))
+        val result = SettingsPreviewer.apply(preview, here, ids, selected)
+        assertTrue(result.refused.isEmpty())
+        assertEquals(listOf(credentials.last()), result.source.remoteVaultCredentials)
+        assertTrue(result.source.rememberedVaults.isEmpty())
     }
 
     @Test fun `existing vault preference backups open under Vaults`() {

@@ -9,6 +9,8 @@ import com.lunaexplorer.app.storage.transfer.TransferCredentials
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
+import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -38,6 +40,7 @@ data class TransferSource(
     val smbAccounts: List<SmbAccount> = emptyList(),
     val b2Accounts: List<B2Account> = emptyList(),
     val transferAccounts: List<TransferAccount> = emptyList(),
+    val webDavCertificates: Map<String, String> = emptyMap(),
     val procedures: List<StoredProcedure> = emptyList(),
     val vaultLocked: Boolean = false,
     val openDefaults: List<OpenDefault> = emptyList(),
@@ -49,6 +52,10 @@ data class TransferSource(
     val transferCredentials: Map<String, TransferCredentials> = emptyMap(),
     val hasVaultPasswords: Boolean = false,
     val vaultPasswords: List<VaultPasswordTransfer> = emptyList(),
+    val hasRememberedVaults: Boolean = false,
+    val rememberedVaults: List<RememberedVault> = emptyList(),
+    val hasRemoteVaultCredentials: Boolean = false,
+    val remoteVaultCredentials: List<SavedRemoteVaultCredentials> = emptyList(),
 )
 
 sealed interface TransferWrite {
@@ -69,6 +76,7 @@ data class TransferItem(
     val missing: Boolean = false,
     /** What the path check is asked about, when that differs from [detail]. */
     val probe: String = detail,
+    val refusal: String = "",
 )
 
 class TransferUnit(
@@ -85,6 +93,7 @@ class TransferUnit(
     claims: Set<String> = emptySet(),
     /** For a sensitive unit, whether the vault may hold something for it: [read] is null while the vault is closed. */
     val mayHold: (TransferSource) -> Boolean = { false },
+    val suggestOnImport: Boolean = true,
 ) {
     val claims: Set<String> = claims.ifEmpty { setOf(id.substringAfterLast('.')) }
 }

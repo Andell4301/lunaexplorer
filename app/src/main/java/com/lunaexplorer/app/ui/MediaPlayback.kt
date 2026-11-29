@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.runtime.getValue
@@ -21,6 +22,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -86,6 +88,7 @@ internal class MediaPlayback(
     private val trackNames = DefaultTrackNameProvider(context.resources)
     private val trackOverrides = mutableMapOf<Int, TrackSelectionOverride>()
     private val trackIdentities = mutableMapOf<Int, MediaTrackIdentity>()
+    private val assTrackIds = mutableSetOf<Int>()
     private val externalSubtitles = mutableListOf<MediaItem.SubtitleConfiguration>()
     private var pendingExternalId: String? = null
     private var preferredAudio: MediaTrackIdentity? = null
@@ -101,6 +104,17 @@ internal class MediaPlayback(
     private var frameIndex: VideoFrameIndex? = null
     private var layout: PlayerView? = null
     private var subtitleRenderer: LunaSubtitleView? = null
+    private var assView: TextureView? = null
+    var assStatus by mutableStateOf<AssPlaybackStatus?>(null)
+        private set
+    private val assOverlay = AssPlaybackOverlay(source, {
+        (steppedFrameUs?.div(1000) ?: player.currentPosition) - subtitleDelayMs
+    }, { player.isPlaying }) { status ->
+        assStatus = status
+        if (status != AssPlaybackStatus.RENDERING) removeAssView()
+        applySubtitleViews()
+        updateSubtitleCues(player.currentCues.cues)
+    }
     private var subtitlesVisible = true
     private var subtitleAppearance = SubtitleAppearance()
     private var repeatState by mutableStateOf(false)
@@ -179,14 +193,20 @@ internal class MediaPlayback(
         }
 
         override fun onCues(cueGroup: CueGroup) {
-            if (!closed) subtitleRenderer?.setCues(cueGroup.cues)
+            if (!closed) updateSubtitleCues(cueGroup.cues)
         }
 
         override fun onVideoSizeChanged(size: VideoSize) {
             if (closed) return
             val width = (size.width * size.pixelWidthHeightRatio).roundToInt()
             // Keep the last real size: a momentary zero would reset the window's shape.
-            if (width > 0 && size.height > 0) { videoWidth = width; videoHeight = size.height }
+            if (width > 0 && size.height > 0) {
+                videoWidth = width
+                videoHeight = size.height
+                assOverlay.videoWidth = size.width
+                assOverlay.videoHeight = size.height
+                assOverlay.requestFrame()
+            }
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
@@ -197,6 +217,7 @@ internal class MediaPlayback(
             // A remote play re-prepares an errored player, so the viewer must stop showing the error.
             if (player.playerError == null && player.playbackState == Player.STATE_READY) failure = null
             refreshPosition()
+            assOverlay.requestFrame()
             if (events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_TRACK_SELECTION_PARAMETERS_CHANGED)) {
                 refreshTracks()
             }
@@ -237,6 +258,7 @@ internal class MediaPlayback(
     fun attach(view: PlayerView) {
         if (closed || layout === view) return
         removeSubtitleRenderer()
+        layout?.removeOnLayoutChangeListener(pictureLayout)
         layout?.player = null
         layout = view
         view.useController = false
@@ -260,7 +282,8 @@ internal class MediaPlayback(
         // On the PlayerView, not the surface: the surface's own parent resizes it without laying it out.
         view.addOnLayoutChangeListener(pictureLayout)
         readPictureBounds(view)
-        subtitleRenderer?.setCues(player.currentCues.cues)
+        applySubtitleViews()
+        updateSubtitleCues(player.currentCues.cues)
     }
 
     fun detach(view: PlayerView) {
@@ -290,10 +313,36 @@ internal class MediaPlayback(
 
     fun setSubtitlesVisible(visible: Boolean) {
         subtitlesVisible = visible
-        subtitleRenderer?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        applySubtitleViews()
+    }
+
+    private fun applySubtitleViews() {
+        val textView = subtitleRenderer ?: return
+        val advanced = renderingAss
+        val parent = textView.parent as? ViewGroup
+        if (advanced && assView == null && parent != null) {
+            assView = assOverlay.createView(textView.context).also {
+                parent.addView(it, parent.indexOfChild(textView) + 1,
+                    ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }
+        }
+        textView.visibility = if (subtitlesVisible) View.VISIBLE else View.INVISIBLE
+        assView?.visibility = if (subtitlesVisible) View.VISIBLE else View.INVISIBLE
+        assOverlay.active = onScreen && subtitlesVisible
+    }
+
+    private fun updateSubtitleCues(cues: List<Cue>) {
+        subtitleRenderer?.setCues(if (assStatus == AssPlaybackStatus.RENDERING) cues.filterNot(Cue::isAuthoredAssCue) else cues)
+    }
+
+    private fun removeAssView() {
+        assOverlay.removeView()
+        assView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        assView = null
     }
 
     private fun removeSubtitleRenderer() {
+        removeAssView()
         subtitleRenderer?.let { renderer ->
             renderer.setCues(null)
             (renderer.parent as? ViewGroup)?.removeView(renderer)
@@ -360,6 +409,7 @@ internal class MediaPlayback(
     fun onScreen(visible: Boolean) {
         if (closed || onScreen == visible) return
         onScreen = visible
+        assOverlay.active = visible && subtitlesVisible
         applyPicture()
         applyService()
     }
@@ -460,6 +510,7 @@ internal class MediaPlayback(
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
             subtitleTrack = -1
+            assOverlay.select(null)
             return true
         }
         return selectTrack(id, C.TRACK_TYPE_TEXT)
@@ -510,7 +561,8 @@ internal class MediaPlayback(
         if (closed) return
         subtitleDelayMs = value.coerceIn(-600_000L, 600_000L)
         subtitleOffset.microseconds = subtitleDelayMs * 1000L
-        // Buffered cues keep the old offset, so re-prepare; debounced so repeated changes cause one reload.
+        assOverlay.requestFrame()
+        // Buffered Media3 cues already include their offset.
         handler.removeCallbacks(reloadSubtitles)
         handler.postDelayed(reloadSubtitles, 250)
     }
@@ -518,7 +570,9 @@ internal class MediaPlayback(
     fun clipSelection(): VideoClipSelection {
         val subtitle = (preferredSubtitle ?: trackIdentities[subtitleTrack])?.let { identity ->
             val external = externalSubtitles.firstOrNull { it.id == identity.id }
-            VideoClipSubtitle(identity, external?.uri?.path?.let(::File))
+            VideoClipSubtitle(identity, external?.uri?.takeIf { it.scheme == "file" }?.path?.let(::File),
+                authoredAss = trackIdentities.any { (id, track) -> track == identity && id in assTrackIds },
+                externalUri = external?.uri)
         }
         return VideoClipSelection(preferredAudio ?: trackIdentities[audioTrack], audioOff, subtitle,
             subtitleDelayMs, subtitleAppearance, player.videoFormat, audioTracks.isNotEmpty())
@@ -546,6 +600,7 @@ internal class MediaPlayback(
         val subtitles = mutableListOf<MediaTrack>()
         trackOverrides.clear()
         trackIdentities.clear()
+        assTrackIds.clear()
         audioTrack = -1
         subtitleTrack = -1
         var nextId = 0
@@ -567,6 +622,7 @@ internal class MediaPlayback(
                     if (group.isTrackSelected(index)) audioTrack = id
                 } else {
                     subtitles.add(track)
+                    if (isAssTrack(format)) assTrackIds += id
                     if (group.isTrackSelected(index)) subtitleTrack = id
                     if (pendingExternalId != null && unmergedMediaTrackId(format.id) == pendingExternalId && supported) externalChoice = id
                 }
@@ -582,7 +638,12 @@ internal class MediaPlayback(
             pendingExternalId = null
             selectTrack(id, C.TRACK_TYPE_TEXT)
         }
+        val identity = trackIdentities[subtitleTrack]?.takeIf { subtitleTrack in assTrackIds }
+        val ass = identity?.let { AssSelection(it, externalSubtitles.firstOrNull { item -> item.id == it.id }?.uri) }
+        assOverlay.select(ass)
     }
+
+    private val renderingAss: Boolean get() = assStatus == AssPlaybackStatus.LOADING || assStatus == AssPlaybackStatus.RENDERING
 
     fun close() {
         if (closed) return
@@ -592,6 +653,7 @@ internal class MediaPlayback(
         resetFramePosition()
         frameIndex = null
         handler.removeCallbacksAndMessages(null)
+        assOverlay.close()
         player.clearVideoFrameMetadataListener(frameListener)
         player.removeListener(listener)
         removeSubtitleRenderer()

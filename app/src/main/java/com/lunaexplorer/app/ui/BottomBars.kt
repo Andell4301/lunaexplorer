@@ -207,7 +207,6 @@ internal fun SearchStrip(state: BrowserState, viewModel: BrowserViewModel) {
 internal fun SelectionBar(
     state: BrowserState,
     viewModel: BrowserViewModel,
-    actions: LunaActions,
     onRename: () -> Unit,
     onDelete: () -> Unit,
     onProperties: () -> Unit,
@@ -222,7 +221,8 @@ internal fun SelectionBar(
     val insideArchive = viewModel.insideArchive()
     val readable = { entry: Entry -> entry.directory || Capability.READ in entry.capabilities }
     val movable = entries.isNotEmpty() && entries.all { Capability.DELETE in it.capabilities && readable(it) }
-    val shareable = single != null && !single.directory && Capability.READ in single.capabilities
+    val shareable = entries.isNotEmpty() && entries.size == state.selected.size &&
+        entries.all { !it.directory && Capability.READ in it.capabilities }
     val vaultSelection = entries.any { it.ref.isVaultEntry }
     val sourceVault = entries.firstOrNull()?.ref?.takeIf { first ->
         first.isVaultEntry && entries.all { it.ref.provider == first.provider }
@@ -270,7 +270,7 @@ internal fun SelectionBar(
                     enabled = movable,
                     onClick = { viewModel.operations.copySelection(true) })
                 BarAction(Icons.Outlined.Share, "Share", enabled = shareable, onClick = {
-                    single?.let { if (it.ref.isVaultEntry) viewModel.requestVaultShare(it) else actions.open(it, true) }
+                    viewModel.shareEntries(entries)
                 })
                 BarAction(Icons.Outlined.Edit, "Rename",
                     enabled = entries.isNotEmpty() && entries.all { Capability.RENAME in it.capabilities },
@@ -298,7 +298,7 @@ internal fun SelectionBar(
                 }
             }
             SheetAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open", "Choose an app, or another type",
-                enabled = shareable) { close(); single?.let(onOpenAs) }
+                enabled = single != null && shareable) { close(); single?.let(onOpenAs) }
             if (!vaultSelection) SheetAction(Icons.Outlined.ContentPaste, "Copy to clipboard", "To paste into another app",
                 enabled = entries.isNotEmpty() && entries.all { !it.directory && Capability.READ in it.capabilities }) {
                 close(); viewModel.files.copyToClipboard(entries); viewModel.clearSelection()

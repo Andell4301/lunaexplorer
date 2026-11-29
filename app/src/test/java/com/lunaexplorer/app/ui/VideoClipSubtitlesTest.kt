@@ -92,6 +92,34 @@ class VideoClipSubtitlesTest {
         assertTrue(timeline.cuesAt(2_000_000).isEmpty())
     }
 
+    @Test fun `ASS clip dialogue keeps block timing while an overlapping authored sign goes to libass`() {
+        val header = """
+            [Script Info]
+            ScriptType: v4.00+
+            PlayResX: 640
+            PlayResY: 360
+
+            [V4+ Styles]
+            Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+            Style: Default,sans-serif,30,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1
+
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        """.trimIndent().encodeToByteArray()
+        val data = AssSubtitleData(codecPrivate = header, events = listOf(
+            AssSubtitleEvent("0,0,Default,,0,0,0,[linked],Plain, with comma".encodeToByteArray(), 1254, 1147),
+            AssSubtitleEvent("1,1,Default,,0,0,0,,{\\an7\\pos(20,20)}Authored sign".encodeToByteArray(), 1254, 1147),
+        ))
+
+        val dialogue = readAssClipCaptions(data, 1000, 5000, 500)
+
+        assertTrue(dialogue.cuesAt(753_999).isEmpty())
+        assertEquals("Plain, with comma", dialogue.cuesAt(754_000).single().text.toString())
+        assertEquals("Plain, with comma", dialogue.cuesAt(1_900_999).single().text.toString())
+        assertTrue(dialogue.cuesAt(1_901_000).isEmpty())
+        assertEquals(listOf(data.events[1]), data.authoredOnly()?.events)
+    }
+
     @Test fun `embedded burn in reports progress while reading the video`() = runBlocking {
         val bytes = checkNotNull(javaClass.getResourceAsStream("/subtitles/embedded.mkv")).use { it.readBytes() }
         val source = PlaybackSource(Uri.parse("luna-media://playback/embedded.mkv"), DataSource.Factory { ByteArrayDataSource(bytes) })

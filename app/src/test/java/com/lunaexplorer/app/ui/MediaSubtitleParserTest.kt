@@ -1,6 +1,8 @@
 package com.lunaexplorer.app.ui
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.text.Spanned
@@ -12,6 +14,7 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.UnderlineSpan
+import android.view.View
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -28,6 +31,8 @@ import androidx.media3.extractor.text.CueDecoder
 import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.text.SubtitleTranscodingExtractorOutput
 import com.lunaexplorer.app.model.SubtitleAppearance
+import com.lunaexplorer.app.model.SubtitleEdge
+import com.lunaexplorer.app.model.SubtitleFont
 import com.lunaexplorer.app.playback.VaultMediaDiagnostics
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -37,7 +42,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
@@ -156,6 +163,58 @@ class MediaSubtitleParserTest {
             SubtitleParser.OutputOptions.allCues()) { parsed.add(it) }
         assertEquals("Princess!", parsed.single().cues.single().text.toString())
         assertEquals(1_350_000L, parsed.single().durationUs)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `ordinary dialogue and authored effects stay separate after Media3 serializes the cues`() {
+        val dialogue = "Dialogue: 0,0:00:01.00,0:00:03.00,Main,,0,0,0,[snapped][linked],{\\i1}Plain caption"
+        val animated = "Dialogue: 1,0:00:01.00,0:00:03.00,Main,,0,0,0,,{\\fad(500,500)\\move(40,50,60,70)}Animated sign"
+        val drawing = "Dialogue: 2,0:00:01.00,0:00:03.00,Main,,0,0,0,,{\\p1}m 0 0 l 10 10"
+        val script = assScript("").substringBefore("Dialogue:") + listOf(dialogue, animated, drawing).joinToString("\n")
+        val parser = OffsetSubtitleParserFactory(SubtitleOffset())
+            .create(Format.Builder().setSampleMimeType(MimeTypes.TEXT_SSA).build())
+        val parsed = mutableListOf<CuesWithTiming>()
+        parser.parse(script.encodeToByteArray(), SubtitleParser.OutputOptions.allCues()) { parsed.add(it) }
+        val timed = parsed.single { it.cues.isNotEmpty() }
+        val bytes = CueEncoder().encode(timed.cues, timed.durationUs)
+        val cues = CueDecoder().decode(timed.startTimeUs, bytes, 0, bytes.size).cues
+
+        val ordinary = cues.filterNot(Cue::isAuthoredAssCue).single()
+        val previous = parseAss("{\\i1}Plain caption")
+        assertEquals("Plain caption", ordinary.text.toString())
+        assertEquals(previous.textSize, ordinary.textSize)
+        val text = ordinary.text as Spanned
+        assertEquals(Typeface.ITALIC, text.getSpans(0, text.length, StyleSpan::class.java).single().style)
+        val appearance = SubtitleAppearance(enabled = true, font = SubtitleFont.SANS_SERIF, bold = true,
+            backgroundOpacityPercent = 0, edge = SubtitleEdge.OUTLINE, outlineThicknessPercent = 150)
+        val originalFrame = captionFrame(previous, appearance)
+        val mixedTrackFrame = captionFrame(ordinary, appearance)
+        try {
+            val pixels = IntArray(originalFrame.width * originalFrame.height)
+            originalFrame.getPixels(pixels, 0, originalFrame.width, 0, 0, originalFrame.width, originalFrame.height)
+            assertTrue(pixels.any { it ushr 24 != 0 })
+            assertTrue(originalFrame.sameAs(mixedTrackFrame))
+        } finally {
+            originalFrame.recycle()
+            mixedTrackFrame.recycle()
+        }
+
+        val authored = requireNotNull(AssSubtitleData(script = script.encodeToByteArray()).authoredOnly()?.script)
+            .decodeToString()
+        assertEquals(listOf(animated, drawing), authored.lineSequence().filter { it.startsWith("Dialogue:") }.toList())
+    }
+
+    private fun captionFrame(cue: Cue, appearance: SubtitleAppearance): Bitmap {
+        val frame = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888)
+        val view = LunaSubtitleView(RuntimeEnvironment.getApplication())
+        view.appearance = appearance
+        view.measure(View.MeasureSpec.makeMeasureSpec(frame.width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(frame.height, View.MeasureSpec.EXACTLY))
+        view.layout(0, 0, frame.width, frame.height)
+        view.setCues(listOf(cue))
+        view.draw(Canvas(frame))
+        return frame
     }
 
     @Test fun `ASS color emphasis and positioning survive through the actual lightweight parser`() {

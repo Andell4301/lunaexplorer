@@ -45,13 +45,17 @@ internal fun rememberThumbnail(entry: Entry, sizePx: Int, folders: Boolean = fal
     val loader = LocalThumbnails.current
     val limits = LocalNetworkThumbnails.current
     val network = remember(loader, entry.ref) { loader?.networkOf(entry.ref) }
-    val limit = network?.let { limits.on(it).bytes } ?: Long.MAX_VALUE
     val vaultLimit = LocalVaultThumbnailLimits.current[entry.ref.provider] ?: 0L
+    val limit = when {
+        network == null -> Long.MAX_VALUE
+        entry.ref.isVaultEntry -> minOf(vaultLimit, limits[network]?.bytes ?: Long.MAX_VALUE)
+        else -> limits.on(network).bytes
+    }
     val unlocked = LocalUnlockedVaults.current.takeIf { entry.ref.isVaultEntry }
     // Folder previews are only loaded when the caller asks; they need a tile-sized slot to be legible.
     val supported = loader != null && (folders || !entry.directory) && loader.supports(entry, limit, vaultLimit)
     // Not keyed by sizePx: a UI zoom step changes it, and the old bitmap stays up until the new one is ready.
-    var bitmap by remember(entry.ref, entry.modified, entry.size, supported, vaultLimit) {
+    var bitmap by remember(entry.ref, entry.modified, entry.size, supported, vaultLimit, limit) {
         mutableStateOf(if (supported) loader?.cached(entry, sizePx)?.asImageBitmap() else null)
     }
     var shownPx by remember(entry.ref, entry.modified, entry.size, supported) { mutableIntStateOf(sizePx) }
@@ -95,7 +99,7 @@ internal fun appIcon(context: Context, packageName: String): ImageBitmap? {
 
 @Composable
 internal fun rememberAppIcon(entry: Entry): ImageBitmap? {
-    val wanted = entry.directory && looksLikePackage(entry.name)
+    val wanted = entry.directory && !entry.ref.isVaultEntry && looksLikePackage(entry.name)
     val context = LocalContext.current
     var icon by remember(entry.name, wanted) {
         mutableStateOf(if (wanted) cachedAppIcon(entry.name) else null)

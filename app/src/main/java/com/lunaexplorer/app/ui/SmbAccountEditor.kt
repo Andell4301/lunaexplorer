@@ -48,6 +48,7 @@ internal fun SmbAccountEditor(
     var testing by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val saved = !isNew && viewModel.vault.mayHaveCredential(NetworkCredentialType.SMB, account.id)
     val scroll = rememberScrollState()
     // The result sits under the fields, which can fill the screen.
     LaunchedEffect(result) { if (result != null) scroll.animateScrollTo(scroll.maxValue) }
@@ -104,7 +105,7 @@ internal fun SmbAccountEditor(
                             modifier = Modifier.fillMaxWidth())
                         OutlinedTextField(password, { password = it }, singleLine = true,
                             label = { Text("Password") },
-                            placeholder = { Text(if (isNew) "" else "Unchanged") },
+                            placeholder = { if (saved) Text("Unchanged") },
                             visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                             trailingIcon = {
@@ -116,6 +117,9 @@ internal fun SmbAccountEditor(
                             placeholder = { Text("Usually empty") }, modifier = Modifier.fillMaxWidth())
                     }
 
+                    if (saved) ForgetNetworkCredentialButton(viewModel, actions, NetworkCredentialType.SMB, account.id, !testing) {
+                        result = it
+                    }
                     TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "Fewer options" else "More options") }
                     if (advanced) {
                         Text("Encryption (SMB3 Only)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)

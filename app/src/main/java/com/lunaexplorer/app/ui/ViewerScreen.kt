@@ -56,14 +56,14 @@ private val TEXT_EXTENSIONS = setOf(
     "properties", "csv", "tsv", "sql", "sh", "bash", "zsh", "fish", "bat", "ps1", "kt", "kts", "java",
     "c", "h", "cpp", "hpp", "cc", "cs", "m", "py", "rb", "php", "pl", "lua", "go", "rs", "swift",
     "js", "ts", "jsx", "tsx", "css", "scss", "html", "htm", "gradle", "pro", "gitignore", "env",
-    "lst", "diff", "patch", "srt", "vtt", "m3u", "m3u8",
+    "lst", "diff", "patch", "m3u", "m3u8",
 )
 
 private val TEXT_MIME_TYPES = setOf("application/json", "application/xml", "application/x-sh", "application/javascript")
 
 /** [mimeType] may be one the user picked under "Open as" rather than the file's own. */
 internal fun isTextual(name: String, mimeType: String): Boolean =
-    mimeType.startsWith("text/") || mimeType in TEXT_MIME_TYPES ||
+    mimeType.startsWith("text/") || mimeType in TEXT_MIME_TYPES || isSubtitleFile(name) ||
         name.substringAfterLast('.', "").lowercase() in TEXT_EXTENSIONS
 
 @Composable
@@ -186,7 +186,8 @@ private fun ViewerOverflow(
     var renaming by remember { mutableStateOf(false) }
     var properties by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
-    val overlayOpen = menu || properties || renaming || deleting
+    var savingCopy by remember { mutableStateOf(false) }
+    val overlayOpen = menu || properties || renaming || deleting || savingCopy
     DisposableEffect(overlayOpen) {
         onOverlayVisibilityChange(overlayOpen)
         onDispose { onOverlayVisibilityChange(false) }
@@ -200,6 +201,10 @@ private fun ViewerOverflow(
                 DropdownMenuItem(text = { Text("Save as…") },
                     leadingIcon = { Icon(Icons.Outlined.Save, null) },
                     onClick = { menu = false; viewModel.requestIncomingSave(entry) })
+            } else if (isSubtitleFile(entry.name)) {
+                DropdownMenuItem(text = { Text("Save as…") },
+                    leadingIcon = { Icon(Icons.Outlined.Save, null) },
+                    onClick = { menu = false; savingCopy = true })
             }
             DropdownMenuItem(text = { Text("File info") },
                 leadingIcon = { Icon(Icons.Outlined.Info, null) },
@@ -216,6 +221,14 @@ private fun ViewerOverflow(
         }
     }
 
+    if (savingCopy) {
+        val state by viewModel.state.collectAsState()
+        SaveToFolderDialog(viewModel, entry.name, state.preferences.showHidden, state.session.skipVaultTransferWarning,
+            onDismiss = { savingCopy = false }, failureMessage = "The subtitle could not be saved",
+            sourceVault = entry.ref.provider.takeIf { entry.ref.isVaultEntry }) { folder, name, confirmed ->
+            viewModel.files.saveSubtitleFile(entry, folder, name, confirmed)
+        }
+    }
     if (properties) PropertiesScreen(listOf(entry), viewModel) { properties = false }
     if (deleting) {
         val state by viewModel.state.collectAsState()

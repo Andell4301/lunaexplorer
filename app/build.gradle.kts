@@ -33,9 +33,12 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 20
-        versionName = "1.9.1"
+        versionCode = 21
+        versionName = "1.10.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        externalNativeBuild.cmake {
+            arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
+        }
     }
     buildFeatures { compose = true; aidl = true }
     compileOptions {
@@ -94,9 +97,11 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.hierynomus:smbj:0.14.0")
     implementation("commons-net:commons-net:3.13.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.hierynomus:sshj:0.40.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.80.2")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
+    implementation("org.cryptomator:cryptolib:2.2.0")
     // smbj logs through SLF4J; LunaSlf4jProvider routes it to the debug log.
     implementation("org.slf4j:slf4j-api:2.0.9")
     // SMB share enumeration (srvsvc over DCE/RPC).
@@ -163,6 +168,8 @@ interface HostNativeExec {
 }
 
 tasks.withType<Test>().configureEach {
+    // Vault unlocks run scrypt in the same worker as the retained Robolectric sandboxes.
+    maxHeapSize = "1g"
     testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     jvmArgs("--enable-native-access=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-opens=java.base/java.io=ALL-UNNAMED",
         "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED")
@@ -182,6 +189,7 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         val dexdump = File(sdk, "build-tools/$buildTools/$executable")
         require(dexdump.isFile) { "dexdump not found at $dexdump" }
         val required = listOf(
+            "Lorg/cryptomator/cryptolib/common/MasterkeyFile;" to "()V",
             "Landroidx/work/impl/WorkDatabase_Impl;" to "()V",
             "Lcom/lunaexplorer/app/work/OperationWorker;" to "(Landroid/content/Context;Landroidx/work/WorkerParameters;)V",
             "Lcom/lunaexplorer/app/work/ProcedureScheduleWorker;" to "(Landroid/content/Context;Landroidx/work/WorkerParameters;)V",
@@ -281,9 +289,14 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         require(missingNative.isEmpty()) {
             "Release DEX is missing local terminal JNI entry points: $missingNative"
         }
+        val localVaultMethods = mapOf("directory" to "(I[B)I", "regularFile" to "(I[B)I",
+            "renameExclusive" to "(I[BI[B)I", "close" to "(I)V")
+        require(localVaultMethods.all { (name, sig) ->
+            hasMethod("Lcom/lunaexplorer/app/storage/cryptomator/LocalVaultFd;", name, sig)
+        }) { "Release DEX is missing Cryptomator JNI entry points" }
         val vaultMethods = mapOf(
             "mount" to "([B[BZ)J", "lock" to "(J)V", "knownRename" to "(J)Z", "stat" to "(J[B[J)J",
-            "configContents" to "(J)[B", "configDigest" to "([B[B)J",
+            "configContents" to "(J)[B", "configDigest" to "([B[B)J", "verifyPassword" to "(J[B)J",
             "openDirectory" to "(J[B)J", "readDirectory" to "(J[B)J", "create" to "(J[BZ)J", "remove" to "(J[BZ)J",
             "rename" to "(J[B[BZ)J", "open" to "(J[BZ[J)J", "transfer" to "(J[BIIJZ)J",
             "close" to "(JZ)J",
@@ -291,7 +304,15 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         require(vaultMethods.all { (name, sig) ->
             hasMethod("Lcom/lunaexplorer/app/storage/gocryptfs/NativeVolume;", name, sig)
         }) { "Release DEX is missing gocryptfs JNI entry points" }
+        val assMethods = mapOf(
+            "create" to "()J", "close" to "(J)V", "setHeader" to "(J[B)Z", "readScript" to "(J[B)Z",
+            "addFont" to "(JLjava/lang/String;[B)V", "addEvent" to "(J[BJJ)V", "render" to "(JIIIIJZ[I)Z",
+        )
+        require(assMethods.all { (name, sig) -> hasMethod("Lcom/lunaexplorer/app/ui/LibassNative;", name, sig) }) {
+            "Release DEX is missing ASS renderer JNI entry points"
+        }
         val fields = mapOf(
+            "Lorg/cryptomator/cryptolib/common/MasterkeyFile;" to "encMasterKey",
             // SevenZDictionaries fits 7z dictionaries to their content through this one.
             "Lorg/apache/commons/compress/archivers/sevenz/SevenZFile;" to "archive",
             // B2Json uses these field names as the JSON member names.

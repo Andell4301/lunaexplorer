@@ -1,6 +1,8 @@
 package com.lunaexplorer.app.data
 
 import com.lunaexplorer.app.model.*
+import com.lunaexplorer.app.storage.MediaCategory
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -12,9 +14,9 @@ import kotlinx.serialization.json.intOrNull
 object SettingsRegistry {
 
     val pages: List<String> = listOf(
-        "Appearance", "Where Luna opens", "Files and folders", "Vaults", "Media categories",
+        "Appearance", "Home screen", "Sidebar", "Where Luna opens", "Files and folders", "Vaults", "Media categories",
         "Video player", "Audio player", "Subtitles", "PDF viewer", "Terminal",
-        "Deleting", "Storage access", "Open with Luna", "Document provider", "Network",
+        "Deleting", "Storage access", "Open with Luna", "Document provider", "Network", "Credential vault",
         "Bookmarks", "Stored procedures", "Default apps", "Debug log",
     )
 
@@ -41,6 +43,17 @@ object SettingsRegistry {
         add(choice("appearance.syntaxScheme", "Appearance", "Code colors", SyntaxScheme.entries,
             { it.syntaxScheme }, { p, v -> p.copy(syntaxScheme = v) }))
 
+        add(orderedChoices("home.tools", "Home screen", "Tools", HomeTool.entries,
+            { it.homeTools }, { p, v -> p.copy(homeTools = v) }, claims = setOf("homeTools")))
+        add(orderedChoices("home.categories", "Home screen", "On this device", MediaCategory.entries,
+            { it.homeCategories }, { p, v -> p.copy(homeCategories = v) }, claims = setOf("homeCategories")))
+        add(orderedChoices("sidebar.tools", "Sidebar", "Tools", HomeTool.entries,
+            { it.sidebarTools }, { p, v -> p.copy(sidebarTools = v) }, claims = setOf("sidebarTools")))
+        add(orderedChoices("sidebar.categories", "Sidebar", "On this device", MediaCategory.entries,
+            { it.sidebarCategories }, { p, v -> p.copy(sidebarCategories = v) }, claims = setOf("sidebarCategories")))
+        add(int("sidebar.recentCount", "Sidebar", "Recent locations", 0..RECENT_LOCATION_LIMIT,
+            { it.sidebarRecentCount }, { p, v -> p.copy(sidebarRecentCount = v) }, claims = setOf("sidebarRecentCount")))
+
         add(choice("start.screen", "Where Luna opens", "Screen", Screen.entries,
             { it.startScreen }, { p, v -> p.copy(startScreen = v) }, claims = setOf("startScreen")))
         add(text("start.path", "Where Luna opens", "Folder",
@@ -64,6 +77,8 @@ object SettingsRegistry {
         add(int("files.vaultLockTimeoutMinutes", "Vaults", "Background vault lock timeout (minutes)", 0..Int.MAX_VALUE,
             { it.vaultLockTimeoutMinutes }, { p, v -> p.copy(vaultLockTimeoutMinutes = v) }))
         add(vaultPasswords())
+        add(rememberedVaults())
+        add(remoteVaultCredentials())
         add(flag("vaults.blockVaultScreenshots", "Vaults", "Block screenshots in vaults",
             { it.blockVaultScreenshots }, { p, v -> p.copy(blockVaultScreenshots = v) }))
         add(int("files.gridCell", "Files and folders", "Custom tile size", 0..512,
@@ -182,6 +197,7 @@ object SettingsRegistry {
         add(servedFolders())
 
         add(smbAccounts())
+        add(webDavCertificates())
         add(smbPasswords())
         add(networkThumbnails("network.smbThumbnails", "SMB thumbnails", provider = "smb"))
         add(b2Accounts())
@@ -193,7 +209,7 @@ object SettingsRegistry {
         add(networkThumbnails("network.b2Thumbnails", "B2 thumbnails", provider = "b2"))
         add(choice("network.b2Deleting", "Network", "Deleting on B2", VersionedDelete.entries,
             { it.versionedDelete }, { p, v -> p.copy(versionedDelete = v) }, claims = setOf("versionedDelete")))
-        add(unit("network.vaultLocked", "Network", "Keep the vault behind authentication",
+        add(unit("network.vaultLocked", "Credential vault", "Require device authentication for network credentials",
             read = { JsonPrimitive(it.vaultLocked) },
             write = { value, source ->
                 val on = (value.json as? JsonPrimitive)?.booleanOrNull
@@ -312,6 +328,25 @@ private fun <E : Enum<E>> choice(
         if (chosen == null) refuse("One of ${values.joinToString(", ") { it.name }}")
         else applied(source, set(source.preferences, chosen))
     })
+
+private fun <E : Enum<E>> orderedChoices(
+    id: String, page: String, label: String, values: List<E>,
+    get: (Preferences) -> List<E>, set: (Preferences, List<E>) -> Preferences,
+    claims: Set<String>,
+): TransferUnit {
+    val entries = values.associateBy { it.name }
+    val expected = "A list of ${entries.keys.joinToString(", ")}"
+    return unit(id, page, label, claims = claims,
+        read = { source -> JsonArray(get(source.preferences).map { JsonPrimitive(it.name) }) },
+        write = { value, source ->
+            val array = value.json as? JsonArray ?: return@unit refuse(expected)
+            val selected = array.map { item ->
+                val name = (item as? JsonPrimitive)?.takeIf { it.isString }?.content
+                entries[name] ?: return@unit refuse(expected)
+            }
+            applied(source, set(source.preferences, selected.distinct()))
+        })
+}
 
 private fun describe(range: IntRange): String = when {
     range.first == Int.MIN_VALUE -> "A whole number"

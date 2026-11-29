@@ -6,6 +6,11 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Screen
+import com.lunaexplorer.app.storage.MountedFileVault
+import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.RememberedVaults
+import com.lunaexplorer.app.storage.VaultLocked
+import com.lunaexplorer.app.storage.VaultUnreadable
 import com.lunaexplorer.core.LocalVaultBacking
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.ProviderRegistry
@@ -15,10 +20,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 class Bookmarks(
@@ -31,15 +40,91 @@ class Bookmarks(
     private val ownDataPath: () -> String?,
 ) {
     internal fun vaultProposal(ref: NodeRef): Bookmark? {
-        val backing = (providers.all.firstOrNull { it.id == ref.provider } as? LocalVaultBacking)?.backingDirectory
-            ?: return null
-        return Bookmark(backing.name.ifEmpty { backing.path }, Destination.Vault(backing.path))
+        val provider = providers.all.firstOrNull { it.id == ref.provider }
+        val mounted = provider as? MountedFileVault
+        val destination = mounted?.remoteBookmark ?: (provider as? LocalVaultBacking)?.backingDirectory?.let {
+            Destination.Vault(it.path)
+        } ?: return null
+        return Bookmark(mounted?.vaultTitle ?: knownVaultTitle(destination) ?: defaultVaultTitle(destination),
+            destination, followVaultName = true)
     }
 
-    fun addVault(title: String, destination: Destination.Vault, list: BookmarkList) {
-        val name = title.ifEmpty { File(destination.backingPath).name.ifEmpty { destination.backingPath } }
-        state.update { it.withBookmarks(list, it.bookmarksIn(list).adding(Bookmark(name, destination))) }
+    private fun defaultVaultTitle(destination: Destination): String = when (destination) {
+        is Destination.Vault -> destination.defaultTitle
+        is Destination.RemoteVault -> destination.defaultTitle
+        else -> error("Expected a vault bookmark")
+    }
+
+    private fun Bookmark.followsVaultName() = followVaultName ?: (title == defaultVaultTitle(destination) ||
+        destination is Destination.RemoteVault && title == "Vault")
+
+    internal fun knownVaultTitle(destination: Destination): String? {
+        val current = state.value
+        return (current.bookmarks.asSequence() + current.homeBookmarks.asSequence()).firstOrNull {
+            it.destination.sameAs(destination) && it.followVaultName == true
+        }?.title
+    }
+
+    internal suspend fun observeVaultBookmarks(catalog: RememberedVaults) {
+        state.map { it.bookmarks to it.homeBookmarks }.distinctUntilChanged()
+            .map { (sidebar, home) -> (sidebar + home).filter { bookmark ->
+                (bookmark.destination is Destination.Vault || bookmark.destination is Destination.RemoteVault) && bookmark.followsVaultName()
+            } }.distinctUntilChanged().collectLatest { bookmarks ->
+                if (bookmarks.isEmpty()) return@collectLatest
+                withContext(Dispatchers.IO) {
+                    try { if (catalog.hasAny()) catalog.list() }
+                    catch (_: VaultLocked) { }
+                    catch (_: VaultUnreadable) { }
+                    catch (_: IOException) { }
+                }
+            }
+    }
+
+    private fun mountedVaultTitle(destination: Destination): String? = providers.all.filterIsInstance<MountedFileVault>().firstOrNull {
+        when (destination) {
+            is Destination.Vault -> it.backingDirectory?.path == destination.backingPath
+            is Destination.RemoteVault -> it.remoteBookmark?.sameAs(destination) == true
+            else -> false
+        }
+    }?.vaultTitle
+
+    fun addRemoteVault(title: String, destination: Destination.RemoteVault, list: BookmarkList, suggestedTitle: String? = null) =
+        addVaultBookmark(title, destination, list, suggestedTitle)
+
+    fun addVault(title: String, destination: Destination.Vault, list: BookmarkList, suggestedTitle: String? = null) =
+        addVaultBookmark(title, destination, list, suggestedTitle)
+
+    private fun addVaultBookmark(title: String, destination: Destination, list: BookmarkList, suggestedTitle: String?) {
+        val name = mountedVaultTitle(destination) ?: knownVaultTitle(destination) ?: suggestedTitle ?: defaultVaultTitle(destination)
+        val follow = title.isEmpty() || title == (suggestedTitle ?: name)
+        val bookmark = Bookmark(if (follow) name else title, destination, followVaultName = follow)
+        state.update { it.withBookmarks(list, it.bookmarksIn(list).adding(bookmark)) }
         persist()
+    }
+
+    internal fun applyVaultNames(locations: List<RememberedVault>) {
+        val (local, remote) = locations.partition { it.local }
+        val byPath = local.associate { it.path to it.title }
+        val byId = remote.associate { it.id to it.title }
+        fun updateName(bookmark: Bookmark): Bookmark {
+            val title = when (val target = bookmark.destination) {
+                is Destination.Vault -> byPath[target.backingPath]
+                is Destination.RemoteVault -> byId[target.vaultId]
+                else -> return bookmark
+            }
+            if (title == null) return if (bookmark.followVaultName == true)
+                bookmark.copy(title = defaultVaultTitle(bookmark.destination)) else bookmark
+            val follow = bookmark.followsVaultName()
+            return bookmark.copy(title = if (follow) title else bookmark.title, followVaultName = follow)
+        }
+        var changed = false
+        state.update {
+            val sidebar = it.bookmarks.map(::updateName)
+            val home = it.homeBookmarks.map(::updateName)
+            changed = sidebar != it.bookmarks || home != it.homeBookmarks
+            if (changed) it.copy(bookmarks = sidebar, homeBookmarks = home) else it
+        }
+        if (changed) persist()
     }
 
     /** For providers without paths: the bookmark keeps the breadcrumbs instead. */
@@ -83,13 +168,9 @@ class Bookmarks(
 
     fun edit(bookmark: Bookmark, title: String, path: String, list: BookmarkList = BookmarkList.SIDEBAR) {
         val place = when (val destination = bookmark.destination) {
-            is Destination.Tool, is Destination.Procedure -> { rename(bookmark, title, list); return }
+            is Destination.Tool, is Destination.Procedure, is Destination.RemoteVault -> { rename(bookmark, title, list); return }
             is Destination.Vault -> {
-                val edited = bookmark.copy(title = title.ifEmpty { bookmark.title }, destination = Destination.Vault(path))
-                state.update { state ->
-                    state.withBookmarks(list, state.bookmarksIn(list).map { if (it.id == bookmark.id) edited else it })
-                }
-                persist()
+                editVaultBookmark(bookmark, title, Destination.Vault(path), list)
                 return
             }
             is Destination.Place -> destination
@@ -111,7 +192,24 @@ class Bookmarks(
         }
     }
 
+    private fun editVaultBookmark(bookmark: Bookmark, title: String, destination: Destination, list: BookmarkList) {
+        val unchangedTitle = title == bookmark.title
+        if (unchangedTitle && destination.sameAs(bookmark.destination)) return
+        val follow = title.isEmpty() || unchangedTitle && bookmark.followsVaultName()
+        val name = if (follow) mountedVaultTitle(destination) ?: knownVaultTitle(destination) ?: defaultVaultTitle(destination) else title
+        state.update { current ->
+            current.withBookmarks(list, current.bookmarksIn(list).map {
+                if (it.id == bookmark.id) it.copy(title = name, destination = destination, followVaultName = follow) else it
+            })
+        }
+        persist()
+    }
+
     fun rename(bookmark: Bookmark, title: String, list: BookmarkList = BookmarkList.SIDEBAR) {
+        if (bookmark.destination is Destination.RemoteVault || bookmark.destination is Destination.Vault) {
+            editVaultBookmark(bookmark, title, bookmark.destination, list)
+            return
+        }
         val name = title.ifEmpty { return }
         state.update { state ->
             state.withBookmarks(list, state.bookmarksIn(list).map {

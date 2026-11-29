@@ -3,13 +3,22 @@ package com.lunaexplorer.app.ui
 import android.net.Uri
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.data.*
+import com.lunaexplorer.app.storage.vaultPasswordFolderId
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
+import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
+import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.b2.B2Account
+import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
 import com.lunaexplorer.app.storage.smb.SmbAccount
+import com.lunaexplorer.core.OperationType
+import com.lunaexplorer.core.StorageException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -36,54 +45,151 @@ class SettingsTransferTest {
 
     private fun ready() = assertTrue(harness.awaitUntil { state.ready })
 
-    private fun fileUri(name: String): Uri = Uri.fromFile(File(harness.directory, name))
-
     private fun exportAll(name: String = "out.json"): File {
         val ids = SettingsRegistry.units.mapTo(HashSet()) { it.id }
-        transfer.prepareExport(ids, withPasswords = false)
-        var done = false
-        transfer.onExportTarget(fileUri(name)) { done = true }
-        assertTrue("The export never finished", harness.awaitUntil { done })
-        return File(harness.directory, name)
+        return writeExport(ids, name, withPasswords = false)
     }
 
-    @Test fun `a picked file with no request behind it writes nothing`() {
-        ready()
-        // The Activity can be recreated while the save dialog is up, so a target can arrive with no request.
-        var done = true
-        transfer.onExportTarget(fileUri("orphan.json")) { done = it }
-        assertTrue(harness.awaitUntil { !done })
-        assertFalse("Nothing may be written", File(harness.directory, "orphan.json").exists())
-        assertNotNull(state.message)
-    }
-
-    @Test fun `a delayed picker requires fresh authorization before touching a vault credential export target`() {
-        ready()
-        val ids = setOf(VAULT_PASSWORDS)
-        val record = VaultPasswordTransfer("gocryptfs", "ab".repeat(32), "fe".repeat(32), "private-password")
-        harness.graph.fileVaultPasswords.importCredentials(listOf(record))
-        val target = File(harness.directory, "chosen.json").apply { writeText("existing contents") }
-        fun receive(allow: Boolean): Boolean {
-            var calls = 0
-            var written: Boolean? = null
-            assertTrue(transfer.unlockForExport(ids))
-            transfer.prepareExport(ids, withPasswords = true)
-            harness.vaultKeys.personPresent = false
-            transfer.onExportTarget(Uri.fromFile(target), authenticate = {
-                calls++
-                harness.vaultKeys.personPresent = allow
-                allow
-            }) { written = it }
-            assertTrue(harness.awaitUntil { written != null })
-            assertEquals(1, calls)
-            return requireNotNull(written)
+    private fun writeExport(ids: Set<String>, name: String, withPasswords: Boolean): File =
+        File(harness.directory, name).apply {
+            val document = runBlocking { transfer.createExportDocument(ids, withPasswords) }
+            writeText(TransferCodec.encode(document))
         }
+
+    @Test fun `a folder export only queues credential data after authorization and keeps it in memory`() {
+        ready()
+        val graph = harness.graph
+        val folder = requireNotNull(graph.local.refFor(File(harness.directory, "kept").absolutePath))
+        val credentials = setOf(VAULT_PASSWORDS)
+        val location = RememberedVault(VaultKind.GOCRYPTFS, "Local", "eb".repeat(32), path = harness.directory.path)
+        val record = VaultPasswordTransfer("gocryptfs", requireNotNull(vaultPasswordFolderId(location.path)),
+            location.configDigest, "private-folder-export-password")
+        val workerQueue = harness.application.graph.queue
+        assertTrue(harness.awaitUntil(rounds = 2_000) { workerQueue.execution.tryLock(this) })
         try {
-            assertFalse(receive(false))
-            assertEquals("existing contents", target.readText())
-            assertTrue(receive(true))
-            assertTrue(target.readText().contains(record.password))
-        } finally { harness.graph.fileVaultPasswords.forgetAll() }
+            graph.rememberedVaults.save(location)
+            graph.fileVaultPasswords.importCredentials(listOf(record))
+            var written: Boolean? = null
+            transfer.exportToFolder(folder, "settings.json", credentials, withPasswords = true) { written = it }
+            assertTrue(harness.awaitUntil { written == false })
+            assertTrue(graph.database.queue.value.isEmpty())
+
+            written = null
+            assertTrue(transfer.unlockForExport(credentials))
+            harness.vaultKeys.personPresent = false
+            transfer.exportToFolder(folder, "settings.json", credentials, withPasswords = true) { written = it }
+            assertTrue(harness.awaitUntil { written == false })
+            assertTrue(graph.database.queue.value.isEmpty())
+
+            written = null
+            harness.vaultKeys.personPresent = true
+            assertTrue(transfer.unlockForExport(credentials))
+            transfer.exportToFolder(folder, "settings.json", credentials, withPasswords = true) { written = it }
+            assertTrue(harness.awaitUntil { graph.database.queue.value.isNotEmpty() })
+            val id = graph.database.queue.value.single().id
+            val request = requireNotNull(runBlocking { graph.database.request(id) })
+            assertEquals(OperationType.COPY, request.type)
+            assertEquals(folder, request.destination)
+            val input = request.sources.single()
+            val provider = graph.providers.provider(input)
+            assertTrue(runBlocking { provider.roots().isEmpty() })
+            assertTrue(runBlocking { provider.openRead(input).bufferedReader().use { record.password in it.readText() } })
+            val report = File(harness.directory, "operation-report.txt")
+            runBlocking { graph.database.exportReport(id, report) }
+            assertFalse(record.password in report.readText())
+
+            runBlocking { graph.queue.cancel(id) }
+            assertTrue(harness.awaitUntil { written == false })
+            assertThrows(StorageException::class.java) { runBlocking { provider.stat(input) } }
+        } finally {
+            workerQueue.execution.unlock(this)
+            graph.fileVaultPasswords.forgetAll()
+        }
+    }
+
+    @Test fun `remembered vault locations travel only after authentication on export and import`() {
+        ready()
+        val endpoint = "https://dav.example/private/vault"
+        val username = "private-reader"
+        val record = RememberedVault(VaultKind.WEBDAV, "Private label", "eb".repeat(32),
+            endpoint = endpoint, account = username, remoteId = RemoteVaultConnection.WebDav(endpoint, username, "").locationId)
+        val credentials = SavedRemoteVaultCredentials(record, username, "dav-secret", "vault-secret")
+        val ids = setOf(REMEMBERED_VAULTS)
+        val catalog = harness.graph.rememberedVaults
+        val saved = harness.graph.remoteVaultCredentials
+        try {
+            catalog.save(record)
+            catalog.importRemoteCredentials(listOf(credentials))
+            val ordinary = exportAll().readText()
+            assertFalse(ordinary.contains(record.endpoint))
+            assertFalse(ordinary.contains(credentials.serverPassword))
+            assertFalse(ordinary.contains(credentials.password))
+            assertTrue(transfer.unlockForExport(ids))
+            val file = writeExport(ids, "locations.json", withPasswords = true)
+            val exported = file.readText()
+            assertTrue(username in exported)
+            for (secret in listOf(credentials.serverPassword, credentials.password)) assertFalse(secret in exported)
+            saved.forgetAll()
+            catalog.forgetAll()
+            transfer.openForImport(Uri.fromFile(file)) { }
+            assertTrue(harness.awaitUntil { transfer.preview.value != null })
+            val row = requireNotNull(transfer.preview.value).rows.single()
+            assertEquals(record.title, row.items.single().label)
+            assertTrue(transfer.needsAuthentication(ids, emptyMap()))
+            transfer.import(ids, emptyMap()) { }
+            harness.idle()
+            assertFalse(catalog.hasAny())
+            var imported = false
+            transfer.import(ids, emptyMap(), authenticated = true) { imported = true }
+            assertTrue(harness.awaitUntil { imported })
+            assertEquals(record, catalog.list().single())
+            assertFalse(saved.hasAny())
+        } finally {
+            catalog.forgetAll()
+            saved.forgetAll()
+        }
+    }
+
+    @Test fun `remote credentials restore only after their matching location is remembered`() {
+        ready()
+        val endpoint = "https://dav.example/photos"
+        val username = "private-reader"
+        val location = RememberedVault(VaultKind.WEBDAV, "Photos", "cd".repeat(32),
+            endpoint = endpoint, account = username, remoteId = RemoteVaultConnection.WebDav(endpoint, username, "").locationId)
+        val credentials = SavedRemoteVaultCredentials(location, username, "dav-secret", "vault-secret")
+        val saved = harness.graph.remoteVaultCredentials
+        val ids = setOf(REMOTE_VAULT_CREDENTIALS)
+        val catalog = harness.graph.rememberedVaults
+        try {
+            catalog.save(location)
+            catalog.importRemoteCredentials(listOf(credentials))
+            assertThrows(IllegalStateException::class.java) {
+                runBlocking { transfer.createExportDocument(ids, withPasswords = true) }
+            }
+            assertTrue(transfer.unlockForExport(ids))
+            val target = Uri.fromFile(writeExport(ids, "remote-credentials.json", withPasswords = true))
+            catalog.forget(location.id)
+            transfer.openForImport(target) { }
+            assertTrue(harness.awaitUntil { transfer.preview.value != null })
+            val preview = requireNotNull(transfer.preview.value)
+            assertFalse(REMOTE_VAULT_CREDENTIALS in preview.suggested)
+            assertTrue(transfer.needsAuthentication(ids, emptyMap()))
+            transfer.import(ids, emptyMap()) { }
+            harness.idle()
+            assertFalse(saved.hasAny())
+            var imported = false
+            transfer.import(ids, emptyMap(), authenticated = true) { imported = true }
+            assertTrue(harness.awaitUntil { imported })
+            assertFalse(saved.hasAny())
+            assertFalse(catalog.hasAny())
+            catalog.save(location)
+            transfer.openForImport(target) { }
+            assertTrue(harness.awaitUntil { transfer.preview.value != null })
+            imported = false
+            transfer.import(ids, emptyMap(), authenticated = true) { imported = true }
+            assertTrue(harness.awaitUntil { imported })
+            assertEquals(listOf(credentials), catalog.exportRemoteCredentials())
+        } finally { catalog.forgetAll() }
     }
 
     @Test fun `an old credential file cannot repopulate a dismissed or replaced import preview`() {

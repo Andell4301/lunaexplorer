@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -57,37 +58,50 @@ internal class VaultShares(private val context: Context, private val providers: 
     private val grants = mutableMapOf<Uri, Grant>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    suspend fun create(entry: Entry): Uri {
-        require(entry.ref.isVaultEntry && !entry.directory && Capability.READ in entry.capabilities)
-        val uri = Uri.Builder().scheme("content").authority("${context.packageName}.stream")
-            .appendPath(UUID.randomUUID().toString()).build()
+    suspend fun create(entry: Entry): Uri = create(listOf(entry)).single()
+
+    suspend fun create(entries: List<Entry>): List<Uri> {
+        val uris = ArrayList<Uri>(entries.size)
         try {
-            return withContext(Dispatchers.IO) {
-                val provider = providers.provider(entry.ref)
-                suspend fun checkVersion() {
-                    if (entry.version == null || provider.stat(entry.ref).version != entry.version) {
-                        throw FileNotFoundException("Vault file changed. Select it again.")
-                    }
+            withContext(Dispatchers.IO) {
+                for (entry in entries) {
+                    ensureActive()
+                    require(entry.ref.isVaultEntry && !entry.directory && Capability.READ in entry.capabilities)
+                    val uri = Uri.Builder().scheme("content").authority("${context.packageName}.stream")
+                        .appendPath(UUID.randomUUID().toString()).build()
+                    uris.add(uri)
+                    pin(uri, entry)
                 }
-                checkVersion()
-                // Pin the handle before handing out a URI. The original path may later name a different file.
-                val channel = provider.openChannel(entry.ref) ?: throw FileNotFoundException("Cannot share this vault file")
-                try {
-                    checkVersion()
-                    val grant = Grant(entry, channel, channel.size())
-                    synchronized(grants) {
-                        if (providers.provider(entry.ref) !== provider) throw FileNotFoundException("Vault locked")
-                        grants[uri] = grant
-                        expireWhenIdle(uri, grant)
-                    }
-                } catch (error: Throwable) {
-                    channel.close()
-                    throw error
+                synchronized(grants) {
+                    for (uri in uris) expireWhenIdle(uri, lookup(uri))
                 }
-                uri
+            }
+            return uris
+        } catch (error: Throwable) {
+            uris.forEach(::revoke)
+            throw error
+        }
+    }
+
+    private suspend fun pin(uri: Uri, entry: Entry) {
+        val provider = providers.provider(entry.ref)
+        suspend fun checkVersion() {
+            if (entry.version == null || provider.stat(entry.ref).version != entry.version) {
+                throw FileNotFoundException("Vault file changed. Select it again.")
+            }
+        }
+        checkVersion()
+        // Pin the handle before handing out a URI. The original path may later name a different file.
+        val channel = provider.openChannel(entry.ref) ?: throw FileNotFoundException("Cannot share this vault file")
+        try {
+            checkVersion()
+            val grant = Grant(entry, channel, channel.size())
+            synchronized(grants) {
+                if (providers.provider(entry.ref) !== provider) throw FileNotFoundException("Vault locked")
+                grants[uri] = grant
             }
         } catch (error: Throwable) {
-            revoke(uri)
+            channel.close()
             throw error
         }
     }

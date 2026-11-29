@@ -43,6 +43,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.nio.channels.Channels
+import java.nio.channels.SeekableByteChannel
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
@@ -75,6 +76,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
     fun supports(entry: Entry, networkLimit: Long = Long.MAX_VALUE, vaultLimit: Long = 0): Boolean {
         if (entry.ref.isVaultEntry) {
             return !entry.directory && Capability.READ in entry.capabilities && (entry.size ?: -1L) in 1..vaultLimit &&
+                (networkLimit != 0L || !remote(entry.ref)) &&
                 (entry.mimeType.startsWith("image/") || entry.mimeType.startsWith("video/") || entry.mimeType.startsWith("audio/") ||
                     entry.mimeType == "application/pdf" && Build.VERSION.SDK_INT >= 30)
         }
@@ -118,7 +120,8 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         return withContext(decoding) {
             // decode() blocks this thread; cancellation reaches it through the signal.
             val signal = CancellationSignal()
-            val budget = if (remote(entry.ref)) ReadBudget(networkBudget) {
+            val maxBytes = if (entry.ref.isVaultEntry) minOf(networkBudget, vaultLimit) else networkBudget
+            val budget = if (remote(entry.ref)) ReadBudget(maxBytes) {
                 // Native media callbacks expect IOException for a cancelled read.
                 if (!caller.isActive) throw InterruptedIOException("The thumbnail is no longer wanted")
             } else null
@@ -126,7 +129,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
                 continuation.invokeOnCancellation { signal.cancel() }
                 try {
                     caller.ensureActive()
-                    continuation.resume(if (entry.ref.isVaultEntry) vaultPreview(entry, sizePx, signal, vaultLimit)
+                    continuation.resume(if (entry.ref.isVaultEntry) vaultPreview(entry, sizePx, signal, vaultLimit, budget)
                         else decode(entry, sizePx, signal, budget))
                 } catch (cancelled: CancellationException) {
                     continuation.cancel(cancelled)
@@ -230,21 +233,24 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
     private fun key(entry: Entry, sizePx: Int) =
         "${entry.ref.provider}|${entry.ref.key}|${entry.modified}|${entry.size}|$sizePx"
 
-    private fun vaultPreview(entry: Entry, sizePx: Int, signal: CancellationSignal, limit: Long): Bitmap? {
+    private fun vaultPreview(entry: Entry, sizePx: Int, signal: CancellationSignal, limit: Long, budget: ReadBudget?): Bitmap? {
         val provider = registry.provider(entry.ref)
-        val current = runBlocking { provider.stat(entry.ref) }
+        if (Feature.NETWORK in provider.features && (budget == null || provider !is BudgetedReads)) return null
+        val current = if (budget == null) runBlocking { provider.stat(entry.ref) } else entry
         if (current.mimeType != entry.mimeType || !supports(current, vaultLimit = limit)) return null
         if (entry.mimeType == "application/pdf") {
             val descriptor = runBlocking {
-                ViewerFiles.vaultPdf(provider, current, minOf(limit, ReadingDocument.MAX_FILE_BYTES), signal::throwIfCanceled)
+                ViewerFiles.vaultPdf(provider, current, minOf(limit, ReadingDocument.MAX_FILE_BYTES), budget, signal::throwIfCanceled)
             }
             return firstPdfPage(descriptor, sizePx)
         }
         val made = if (entry.mimeType.startsWith("image/")) {
-            image(entry.ref, null, null, sizePx, null, signal, vaultLimit = limit)
+            previewChannel(provider, entry.ref, budget)?.use { channel ->
+                if (channel.size() !in 1..limit) return null
+                image(entry.ref, null, null, sizePx, budget, signal, channel)
+            }
         } else {
-            val channel = runBlocking { provider.openChannel(entry.ref) } ?: return null
-            ChannelMediaDataSource(channel, signal).use { source ->
+            mediaSource(entry, provider, signal, budget)?.use { source ->
                 if (source.size !in 1..limit) return null
                 if (entry.mimeType.startsWith("video/")) videoFrame(null, null, sizePx, source)
                 else albumArt(null, null, sizePx, source)
@@ -301,11 +307,12 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
     }
 
     private fun mediaSource(entry: Entry, provider: StorageProvider, signal: CancellationSignal, budget: ReadBudget?): ChannelMediaDataSource? {
-        val channel = runBlocking {
-            if (budget == null) provider.openChannel(entry.ref)
-            else (provider as? BudgetedReads)?.openChannel(entry.ref, budget)
-        } ?: return null
+        val channel = previewChannel(provider, entry.ref, budget) ?: return null
         return ChannelMediaDataSource(channel, signal)
+    }
+
+    private fun previewChannel(provider: StorageProvider, ref: NodeRef, budget: ReadBudget?) = runBlocking {
+        if (budget == null) provider.openChannel(ref) else (provider as? BudgetedReads)?.openChannel(ref, budget)
     }
 
     private fun staged(entry: Entry, provider: StorageProvider, signal: CancellationSignal, budget: ReadBudget?, read: (File) -> Bitmap?): Bitmap? {
@@ -353,7 +360,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
     }.getOrNull()
 
     private fun image(ref: NodeRef, path: String?, uri: Uri?, sizePx: Int, budget: ReadBudget?, signal: CancellationSignal,
-        vaultLimit: Long? = null): Bitmap? {
+        channel: SeekableByteChannel? = null): Bitmap? {
         if (Build.VERSION.SDK_INT >= 28) {
             // ImageDecoder applies EXIF orientation; BitmapFactory does not.
             val source = when {
@@ -370,7 +377,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
             }.getOrNull()
         }
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        val input = openStream(ref, path, uri, budget, signal, vaultLimit) ?: return null
+        val input = openStream(ref, path, uri, budget, signal, channel) ?: return null
         var exif: ExifInterface? = null
         input.buffered(EXIF_REWIND_LIMIT).use {
             it.mark(EXIF_REWIND_LIMIT)
@@ -386,25 +393,22 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val options = BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, sizePx) }
-        val bitmap = openStream(ref, path, uri, budget, signal, vaultLimit)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
+        val bitmap = openStream(ref, path, uri, budget, signal, channel)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
         return orient(bitmap, if (path == null && uri == null) exif else orientation(path, uri))
     }
 
     private fun openStream(ref: NodeRef, path: String?, uri: Uri?, budget: ReadBudget?, signal: CancellationSignal,
-        vaultLimit: Long?): InputStream? = try {
+        channel: SeekableByteChannel?): InputStream? = try {
         val input = when {
-            vaultLimit != null -> runBlocking { registry.provider(ref).openChannel(ref) }?.let { channel ->
-                try {
-                    if (channel.size() in 1..vaultLimit) Channels.newInputStream(channel)
-                    else { channel.close(); null }
-                } catch (error: Throwable) { channel.close(); throw error }
-            }
+            channel != null -> Channels.newInputStream(channel.position(0))
             path != null -> File(path).inputStream()
             uri != null -> resolver.openInputStream(uri)
             else -> runBlocking { readSource(registry.provider(ref), ref, budget) }
         }
         input?.let {
             object : FilterInputStream(it) {
+                // The vault preview owns the channel across the bounds, EXIF and bitmap passes.
+                override fun close() { if (channel == null) super.close() }
                 private fun checkCancelled() {
                     if (signal.isCanceled) throw InterruptedIOException("The thumbnail is no longer wanted")
                 }

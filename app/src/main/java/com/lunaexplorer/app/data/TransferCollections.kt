@@ -1,13 +1,47 @@
 package com.lunaexplorer.app.data
 
+import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
 import com.lunaexplorer.app.storage.transfer.TransferAccount
 import com.lunaexplorer.app.storage.transfer.TransferCredentials
 import com.lunaexplorer.app.storage.transfer.validationError
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 private val codec = TransferCodec.json
+
+internal fun webDavCertificates() = TransferUnit(
+    id = "network.webDavCertificates", page = "Vaults", label = "Remembered WebDAV certificates", suggestOnImport = false,
+    read = { source -> source.webDavCertificates.takeIf { it.isNotEmpty() }?.let { approvals ->
+        JsonObject(approvals.mapValues { JsonPrimitive(it.value) })
+    } },
+    items = { json, source -> readWebDavCertificates(json).orEmpty().map { cert ->
+        TransferItem(cert.origin, cert.origin, cert.sha256, probe = "",
+            refusal = if (source.conflictsWith(cert)) "Different certificate already remembered" else "")
+    } },
+    write = { value, source ->
+        val selected = readWebDavCertificates(value.json)?.filter { value.keeps(it.origin) }
+        val conflict = selected?.firstOrNull { source.conflictsWith(it) }
+        when {
+            selected == null -> TransferWrite.Refused("Invalid WebDAV certificates")
+            conflict != null -> TransferWrite.Refused("Forget the existing certificate for ${conflict.origin} before replacing it")
+            else -> TransferWrite.Applied(source.copy(webDavCertificates = source.webDavCertificates +
+                selected.associate { it.origin to it.base64Der }))
+        }
+    },
+)
+
+private fun TransferSource.conflictsWith(cert: WebDavCertificate) =
+    webDavCertificates[cert.origin]?.let { it != cert.base64Der } == true
+
+private fun readWebDavCertificates(json: JsonElement): List<WebDavCertificate>? {
+    val entries = json as? JsonObject ?: return null
+    return entries.map { (origin, item) ->
+        val der = (item as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        WebDavCertificate.fromSaved(origin, der) ?: return null
+    }
+}
 
 internal fun transferAccounts() = TransferUnit(
     id = "network.transfer", page = "Network", label = "FTP/SFTP servers",

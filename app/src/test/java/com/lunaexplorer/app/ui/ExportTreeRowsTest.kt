@@ -10,6 +10,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.VaultKind
+import com.lunaexplorer.app.storage.vaultPasswordFolderId
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
 import com.lunaexplorer.app.storage.smb.SmbAccount
 import org.junit.Assert.assertEquals
@@ -31,14 +34,15 @@ class ExportTreeRowsTest {
     private val viewModel get() = harness.viewModel
     private val state get() = harness.state
 
-    @Test fun `vault passwords are opt in and a denied export keeps the chooser open`() {
+    @Test fun `vault passwords are opt in and a denied export keeps the selection open`() {
         assertTrue(harness.awaitUntil { state.ready })
-        val record = VaultPasswordTransfer("gocryptfs", "ab".repeat(32), "21".repeat(32), "private-password")
+        val location = RememberedVault(VaultKind.GOCRYPTFS, "Vault", "21".repeat(32), path = harness.directory.path)
+        harness.graph.rememberedVaults.save(location)
+        val record = VaultPasswordTransfer("gocryptfs", requireNotNull(vaultPasswordFolderId(location.path)), location.configDigest, "private-password")
         harness.graph.fileVaultPasswords.importCredentials(listOf(record))
         var prompts = 0
-        var pickers = 0
-        val actions = LunaActions({}, { _, _ -> }, { _, _, _ -> }, {}, {}, {},
-            unlockVault = { result -> prompts++; result(false) }, saveSettings = { pickers++ })
+        val actions = LunaActions({}, { null }, { _, _, _ -> }, {}, {}, {},
+            unlockVault = { result -> prompts++; result(false) })
         try {
             compose.setContent {
                 MaterialTheme {
@@ -52,16 +56,23 @@ class ExportTreeRowsTest {
             assertTrue(harness.awaitUntil { viewModel.transfer.hasVaultPasswords.value })
             compose.onNodeWithText("Vaults").performScrollTo().performClick()
             compose.onNodeWithContentDescription("Saved vault passwords").assertIsOff()
-            compose.onNodeWithContentDescription("Back").performClick()
+            compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
             compose.onNodeWithText("None").performScrollTo().performClick()
             compose.onNodeWithText("Vaults").performScrollTo().performClick()
             compose.onNodeWithContentDescription("Saved vault passwords").performScrollTo().performClick()
-            compose.onNodeWithText("Written in cleartext").assertExists()
-            compose.onNodeWithContentDescription("Back").performClick()
+            compose.onNodeWithContentDescription("Saved vault passwords").assertIsOn()
+            compose.onNode(hasText("Saved vault passwords") and hasText("Written in cleartext")).assertExists()
+            compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
             compose.onNodeWithText("Confirm and export 1").performScrollTo().performClick()
+            assertEquals(0, prompts)
+            val folder = hasText("Harness") and hasClickAction() and hasAnyAncestor(isDialog())
+            compose.waitUntil(10_000) { compose.onAllNodes(folder).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNode(folder).performClick()
+            val choose = hasText("Choose this folder") and isEnabled()
+            compose.waitUntil(10_000) { compose.onAllNodes(choose).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNode(choose).performClick()
             compose.onNodeWithText("Confirm and export 1").assertIsEnabled()
             assertEquals(1, prompts)
-            assertEquals(0, pickers)
         } finally { harness.graph.fileVaultPasswords.forgetAll() }
     }
 
@@ -75,7 +86,7 @@ class ExportTreeRowsTest {
                 val current by viewModel.state.collectAsState()
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     SettingsTransferPage(current, viewModel, LunaActions(
-                        grantFolder = {}, open = { _, _ -> }, openWith = { _, _, _ -> },
+                        grantFolder = {}, shareFiles = { null }, openWith = { _, _, _ -> },
                         shareReport = {}, requestFullAccess = {}, openSystemBrowser = {},
                     ))
                 }
@@ -83,11 +94,13 @@ class ExportTreeRowsTest {
         }
         compose.onNodeWithText("Export").performScrollTo().performClick()
         compose.waitForIdle()
+        compose.onNodeWithText("Credential vault").performScrollTo().performClick()
+        compose.onNodeWithText("Require device authentication for network credentials").performScrollTo().assertExists()
+        compose.onNodeWithContentDescription("Back").performScrollTo().performClick()
         compose.onNodeWithText("Network").performScrollTo().performClick()
         compose.waitForIdle()
 
-        listOf("SMB servers", "Stored passwords", "SMB thumbnails", "B2 thumbnails", "Deleting on B2",
-            "Keep the vault behind authentication").forEach {
+        listOf("SMB servers", "Stored passwords", "SMB thumbnails", "B2 thumbnails", "Deleting on B2").forEach {
             compose.onNodeWithText(it).performScrollTo()
                 .assertExists("\"$it\" is counted by the page but never drawn")
         }

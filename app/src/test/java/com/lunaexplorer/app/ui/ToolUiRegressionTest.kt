@@ -172,7 +172,7 @@ class ToolUiRegressionTest {
 
     @Test fun `adding a sidebar bookmark leaves the drawer open after cancelling its dialog`() {
         listed()
-        val actions = LunaActions(grantFolder = {}, open = { _, _ -> }, openWith = { _, _, _ -> },
+        val actions = LunaActions(grantFolder = {}, shareFiles = { null }, openWith = { _, _, _ -> },
             shareReport = {}, requestFullAccess = {}, openSystemBrowser = {})
         compose.setContent { LunaApp(harness.viewModel, actions) }
         compose.onNodeWithContentDescription("Locations").performClick()

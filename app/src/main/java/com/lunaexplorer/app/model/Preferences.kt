@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.model
 
+import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import kotlinx.serialization.Serializable
 
@@ -24,6 +25,21 @@ enum class ViewMode(val label: String, val grid: Boolean, val cell: Int) {
     DETAILED("Detailed", false, 0),
 }
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+enum class HomeTool(val label: String) {
+    TERMINAL("Terminal"),
+    STORAGE("Storage analysis"),
+    VAULT_HUB("Vault hub"),
+    APPLICATIONS("Applications"),
+    RECYCLE_BIN("Recycle bin"),
+    PROCEDURES("Stored procedures");
+
+    companion object {
+        val sidebarDefaults = listOf(STORAGE, APPLICATIONS, PROCEDURES)
+    }
+}
+
+const val RECENT_LOCATION_LIMIT = 30
 
 enum class VideoExitBehavior(val label: String) {
     PICTURE_IN_PICTURE("Picture in picture"),
@@ -137,6 +153,11 @@ data class Preferences(
     val offerSoundPicker: Boolean = true,
     val documentsProvider: Boolean = false,
     val servedFolders: List<ServedFolder> = emptyList(),
+    val homeTools: List<HomeTool> = HomeTool.entries,
+    val homeCategories: List<MediaCategory> = MediaCategory.entries,
+    val sidebarTools: List<HomeTool> = HomeTool.sidebarDefaults,
+    val sidebarCategories: List<MediaCategory> = MediaCategory.entries,
+    val sidebarRecentCount: Int = 4,
 ) {
     fun thumbnailsOn(provider: String): NetworkThumbnails = networkThumbnails.on(provider)
 

@@ -16,7 +16,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
@@ -28,14 +30,22 @@ internal fun SettingsScreen(
     viewModel: BrowserViewModel,
     actions: LunaActions,
     onRecycleBin: () -> Unit,
+    initialPage: SettingsPage? = null,
     onDismiss: () -> Unit,
 ) {
     val preferences = state.preferences
     val onChange = viewModel::setPreferences
-    var location by remember { mutableStateOf(SettingsLocation()) }
+    var location by remember(initialPage) { mutableStateOf(SettingsLocation(initialPage)) }
     val page = location.page
     val network = location.network
-    val mediaCategories = location.detail == FileSettingsDetail.MEDIA
+    val vaultKind = location.vaultKind
+    val mediaCategories = location.detail == SettingsDetail.MEDIA
+    var credentialOrigin by remember { mutableStateOf<SettingsLocation?>(null) }
+    fun navigate(to: SettingsLocation) {
+        if (to.page == SettingsPage.CREDENTIALS && page != SettingsPage.CREDENTIALS) credentialOrigin = location
+        location = to
+    }
+    val onCredentials = { navigate(SettingsLocation(SettingsPage.CREDENTIALS)) }
     var searchOrigin by remember { mutableStateOf<SettingsLocation?>(null) }
     var searchResult by remember { mutableStateOf<SettingsHit?>(null) }
     var query by remember { mutableStateOf("") }
@@ -60,7 +70,14 @@ internal fun SettingsScreen(
             }
             page == SettingsPage.PROCEDURES && procedureBack.action != null -> procedureBack.action?.invoke()
             searchResult?.location == location -> showResults()
-            location.detail != null || network != null -> location = SettingsLocation(page)
+            location.networkCredentials -> location = location.copy(networkCredentials = false)
+            page == SettingsPage.CREDENTIALS && credentialOrigin != null -> {
+                location = requireNotNull(credentialOrigin)
+                credentialOrigin = null
+            }
+            vaultKind != null -> location = location.copy(vaultKind = null)
+            location.detail != null || network != null || location.vaultFormat != null -> location = SettingsLocation(page)
+            page == initialPage && initialPage != null -> onDismiss()
             page != null -> location = SettingsLocation()
             else -> onDismiss()
         }
@@ -68,11 +85,14 @@ internal fun SettingsScreen(
     val searchScroll = remember(query) { ScrollState(0) }
     val resultScroll = remember(searchResult) { ScrollState(0) }
     val scroll = rememberScrollState()
+    val shortcutsScroll = remember(page) { ScrollState(0) }
     val categoriesScroll = rememberScrollState()
     LaunchedEffect(mediaCategories) { if (mediaCategories) categoriesScroll.scrollTo(0) }
     val networkScroll = rememberScrollState()
     val networkMenuScroll = rememberScrollState()
-    LaunchedEffect(network) { if (network != null) networkScroll.scrollTo(0) }
+    val credentialScroll = remember(page, location.networkCredentials) { ScrollState(0) }
+    val vaultFormatScroll = rememberScrollState()
+    LaunchedEffect(network, vaultKind) { if (network != null || vaultKind != null) networkScroll.scrollTo(0) }
     // This window covers the one the browser's own message bar is drawn in.
     val messages = remember { SnackbarHostState() }
     LaunchedEffect(state.message) {
@@ -81,7 +101,11 @@ internal fun SettingsScreen(
             viewModel.dismissMessage()
         }
     }
-    Dialog(onDismissRequest = leave, properties = vaultDialogProperties(usePlatformDefaultWidth = false), content = vaultDialogContent {
+    val protectWindow = vaultKind != null || page == SettingsPage.CREDENTIALS
+    ProtectDialogOverview(protectWindow)
+    val properties = if (protectWindow) DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)
+        else vaultDialogProperties(usePlatformDefaultWidth = false)
+    Dialog(onDismissRequest = leave, properties = properties, content = vaultDialogContent(if (protectWindow) true else null) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Box(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -89,7 +113,7 @@ internal fun SettingsScreen(
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = leave)
                     if (searching) SettingsSearchField(query, Modifier.weight(1f)) { query = it }
                     else {
-                        Text(location.detail?.title ?: network?.title ?: page?.title ?: "Settings",
+                        Text(if (location.networkCredentials) "Network credentials" else location.detail?.title ?: vaultKind?.displayName ?: location.vaultFormat?.title ?: network?.title ?: page?.title ?: "Settings",
                             Modifier.weight(1f).padding(start = 8.dp),
                             style = MaterialTheme.typography.titleLarge)
                         ToolIcon(Icons.Outlined.Search, "Search settings") {
@@ -111,9 +135,12 @@ internal fun SettingsScreen(
                     else Modifier.weight(1f)
                 Column(pane.fastVerticalScroll(when {
                     searchResult?.location == location -> resultScroll
+                    page == SettingsPage.HOME || page == SettingsPage.SIDEBAR -> shortcutsScroll
                     mediaCategories -> categoriesScroll
-                    network != null -> networkScroll
+                    network != null || vaultKind != null -> networkScroll
+                    location.vaultFormat != null -> vaultFormatScroll
                     page == SettingsPage.NETWORK -> networkMenuScroll
+                    page == SettingsPage.CREDENTIALS -> credentialScroll
                     else -> scroll
                 }).padding(horizontal = 20.dp)) {
                     val anchor = searchResult?.takeIf { it.location == location }?.anchor
@@ -130,6 +157,8 @@ internal fun SettingsScreen(
                             SettingsPage.ACCESS -> StorageAccessSettings(state, viewModel, actions)
                             SettingsPage.START -> StartSettings(preferences, state.directoryPath, onChange)
                             SettingsPage.APPEARANCE -> AppearanceSettings(preferences, onChange)
+                            SettingsPage.HOME -> HomeSettings(preferences, onChange)
+                            SettingsPage.SIDEBAR -> SidebarSettings(preferences, onChange)
                             // A page of its own, not an AlertDialog: a text field in a dialog nested in this
                             // Dialog never goes idle.
                             SettingsPage.FILES -> if (mediaCategories) {
@@ -144,19 +173,26 @@ internal fun SettingsScreen(
                                 Spacer(Modifier.height(32.dp))
                             } else FileSettings(
                                 state, onChange,
-                                onMediaCategories = { location = location.copy(detail = FileSettingsDetail.MEDIA) },
-                                onOpenDefaults = { location = location.copy(detail = FileSettingsDetail.DEFAULTS) },
-                                onFolderViews = { location = location.copy(detail = FileSettingsDetail.FOLDERS) },
+                                onMediaCategories = { location = location.copy(detail = SettingsDetail.MEDIA) },
+                                onOpenDefaults = { location = location.copy(detail = SettingsDetail.DEFAULTS) },
+                                onFolderViews = { location = location.copy(detail = SettingsDetail.FOLDERS) },
                             )
-                            SettingsPage.VAULTS -> VaultSettings(preferences, viewModel, onChange)
+                            SettingsPage.VAULTS -> if (vaultKind == null) {
+                                VaultSettings(preferences, viewModel, onChange, location, ::navigate)
+                            } else key(vaultKind) { RemoteVaultSettings(vaultKind, viewModel, onDismiss) }
                             SettingsPage.OPEN_WITH -> OpenWithLunaSettings(preferences, onChange)
                             SettingsPage.DOCUMENTS -> DocumentProviderSettings(preferences, viewModel, onChange)
+                            SettingsPage.CREDENTIALS -> if (location.networkCredentials) {
+                                NetworkCredentialEntries(state, viewModel, actions,
+                                    editSmb = { editing = it to false }, editB2 = { editingB2 = it to false },
+                                    editTransfer = { editingTransfer = it to false })
+                            } else CredentialVaultSettings(state, viewModel, actions,
+                                manageNetwork = { location = location.copy(networkCredentials = true) }, discard = { confirmDiscard = true })
                             SettingsPage.NETWORK -> when (network) {
-                                null -> NetworkSettings(state, viewModel, actions, onKind = { location = location.copy(network = it) },
-                                    onDiscardVault = { confirmDiscard = true })
-                                NetworkKind.SMB -> SmbSettings(state, onChange) { account, isNew -> editing = account to isNew }
-                                NetworkKind.B2 -> B2Settings(state, viewModel) { account, isNew -> editingB2 = account to isNew }
-                                NetworkKind.FTP, NetworkKind.SFTP, NetworkKind.SSH -> TransferSettings(requireNotNull(network), state, onChange) {
+                                null -> NetworkSettings(state) { location = location.copy(network = it) }
+                                NetworkKind.SMB -> SmbSettings(state, onChange, onCredentials) { account, isNew -> editing = account to isNew }
+                                NetworkKind.B2 -> B2Settings(state, viewModel, onCredentials) { account, isNew -> editingB2 = account to isNew }
+                                NetworkKind.FTP, NetworkKind.SFTP, NetworkKind.SSH -> TransferSettings(requireNotNull(network), state, onChange, onCredentials) {
                                     account, isNew -> editingTransfer = account to isNew
                                 }
                             }
@@ -177,7 +213,7 @@ internal fun SettingsScreen(
                 BackHandler(enabled = searching, onBack = leave)
                 Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
 
-                if (!searching && location.detail == FileSettingsDetail.FOLDERS) {
+                if (!searching && location.detail == SettingsDetail.FOLDERS) {
                     AlertDialog(
                         onDismissRequest = leave,
                         title = { Text("Per-folder display settings") },
@@ -189,7 +225,7 @@ internal fun SettingsScreen(
                         confirmButton = { TextButton(onClick = leave) { Text("Done") } },
                     )
                 }
-                if (!searching && location.detail == FileSettingsDetail.DEFAULTS) {
+                if (!searching && location.detail == SettingsDetail.DEFAULTS) {
                     AlertDialog(
                         onDismissRequest = leave,
                         title = { Text("Default apps") },
@@ -213,7 +249,7 @@ internal fun SettingsScreen(
                     AlertDialog(
                         onDismissRequest = { confirmDiscard = false },
                         title = { Text("Discard the vault?") },
-                        text = { Text("This removes all saved network credentials and file vault passwords.") },
+                        text = { Text("This removes saved network credentials, remembered vaults and their saved logins.") },
                         confirmButton = {
                             TextButton(onClick = { confirmDiscard = false; viewModel.runInBackground { viewModel.vault.discard() } }) { Text("Discard") }
                         },
@@ -246,8 +282,11 @@ internal enum class SettingsPage(val title: String) {
     ACCESS("Storage access"),
     START("Where Luna opens"),
     APPEARANCE("Appearance"),
+    HOME("Home screen"),
+    SIDEBAR("Sidebar"),
     FILES("Files and folders"),
     VAULTS("Vaults"),
+    CREDENTIALS("Credential vault"),
     OPEN_WITH("Open with Luna"),
     DOCUMENTS("Document provider"),
     NETWORK("Network"),
@@ -268,8 +307,10 @@ private fun summaryOf(page: SettingsPage, state: BrowserState, recordingLog: Boo
     SettingsPage.START -> if (state.preferences.startPath.isNotBlank()) "A folder of your choosing"
     else startLabel(state.preferences.startScreen)
     SettingsPage.APPEARANCE -> "Theme, colour and how big everything is"
+    SettingsPage.HOME, SettingsPage.SIDEBAR -> ""
     SettingsPage.FILES -> "Layout and sorting, what opens what, and folders that keep their own"
-    SettingsPage.VAULTS -> "Lock timeout, thumbnails and saved passwords"
+    SettingsPage.VAULTS -> "Remembered vaults, lock timeout and thumbnails"
+    SettingsPage.CREDENTIALS -> "Network credentials and saved vault logins"
     SettingsPage.OPEN_WITH -> when (val kinds = state.preferences.openWithLuna.size) {
         0 -> if (state.preferences.offerSaveFiles || state.preferences.offerSoundPicker) "No viewers" else "Off"
         1 -> "1 kind"

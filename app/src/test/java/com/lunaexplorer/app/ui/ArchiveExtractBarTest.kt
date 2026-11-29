@@ -60,10 +60,7 @@ class ArchiveExtractBarTest {
     private fun SelectedFilesBar() {
         MaterialTheme {
             val current by viewModel.state.collectAsState()
-            SelectionBar(current, viewModel, LunaActions(
-                grantFolder = {}, open = { _, _ -> }, openWith = { _, _, _ -> },
-                shareReport = {}, requestFullAccess = {}, openSystemBrowser = {},
-            ), onRename = {}, onDelete = {}, onProperties = {}, onOpenAs = {}, onArchive = {},
+            SelectionBar(current, viewModel, onRename = {}, onDelete = {}, onProperties = {}, onOpenAs = {}, onArchive = {},
                 onExtract = { viewModel.operations.copySelection(move = false) })
         }
     }

@@ -42,6 +42,7 @@ internal fun B2AccountEditor(
     var confirmRemove by remember { mutableStateOf(false) }
     var cleared by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val saved = !isNew && viewModel.vault.mayHaveCredential(NetworkCredentialType.B2, account.id)
     val scroll = rememberScrollState()
     // The result sits under the fields, which can fill the screen.
     LaunchedEffect(result) { if (result != null) scroll.animateScrollTo(scroll.maxValue) }
@@ -76,7 +77,7 @@ internal fun B2AccountEditor(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false))
                     OutlinedTextField(key, { key = it }, singleLine = true,
                         label = { Text("Application key") },
-                        placeholder = { Text(if (isNew) "" else "Unchanged") },
+                        placeholder = { if (saved) Text("Unchanged") },
                         visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         trailingIcon = {
@@ -90,6 +91,9 @@ internal fun B2AccountEditor(
                         modifier = Modifier.fillMaxWidth(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false))
 
+                    if (saved) ForgetNetworkCredentialButton(viewModel, actions, NetworkCredentialType.B2, account.id, !testing) {
+                        result = it
+                    }
                     TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "Fewer options" else "More options") }
                     if (advanced) {
                         OutlinedTextField(timeout, { timeout = it.filter { c -> c.isDigit() }.take(3) }, singleLine = true,

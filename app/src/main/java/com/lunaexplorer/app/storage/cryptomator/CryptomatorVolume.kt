@@ -1,0 +1,327 @@
+package com.lunaexplorer.app.storage.cryptomator
+
+import com.google.common.io.BaseEncoding
+import com.lunaexplorer.core.ReadBudget
+import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.validateName
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import org.cryptomator.cryptolib.api.AuthenticationFailedException
+
+internal data class CryptomatorNode(
+    val name: String,
+    val path: String,
+    val dirId: String?,
+    val cipherSize: Long?,
+    val size: Long?,
+    val modified: Long?,
+    val link: Boolean = false,
+    val version: String? = null,
+    val directory: Boolean = dirId != null,
+    val unavailable: Boolean = false,
+) {
+    val shortened: Boolean get() = path.endsWith(".c9s")
+    val payload: String get() = when {
+        directory -> "$path/dir.c9r"
+        link -> "$path/symlink.c9r"
+        shortened -> "$path/contents.c9r"
+        else -> path
+    }
+}
+
+internal class CreatedVaultNode(val node: CryptomatorNode, val initialCiphertext: ByteArray?) {
+    fun matches(current: CryptomatorNode): Boolean =
+        node == if (node.version == null) current.copy(version = null) else current
+}
+
+internal class CryptomatorVolume private constructor(
+    private val store: CryptomatorStore,
+    private val configuration: CryptomatorConfig,
+) : AutoCloseable {
+    private val cryptor = configuration.cryptor
+    val config: ByteArray get() = configuration.token.copyOf()
+    val keyFileDigest: ByteArray get() = configuration.keyDigest.copyOf()
+    val settingsId = "cryptomator:${sha256(configuration.token).toHexString()}"
+    val root = CryptomatorNode("", "", "", null, null, null)
+
+    companion object {
+        fun open(store: CryptomatorStore, password: ByteArray, create: Boolean): CryptomatorVolume {
+            try {
+                val config = CryptomatorConfig.load(store, password, create)
+                val volume = CryptomatorVolume(store, config)
+                try {
+                    if (store.stat(volume.contentDirectory(""))?.directory != true) invalidVault()
+                    return volume
+                } catch (error: Throwable) {
+                    config.cryptor.close()
+                    throw error
+                }
+            } catch (error: Throwable) {
+                store.close()
+                throw error
+            } finally { password.fill(0) }
+        }
+
+        internal fun initialize(store: CryptomatorStore, config: CryptomatorConfig) {
+            store.mkdir("d")
+            CryptomatorVolume(store, config).createContents("")
+        }
+    }
+
+    private fun contentDirectory(id: String): String {
+        val hash = cryptor.fileNameCryptor().hashDirectoryId(id)
+        return "d/${hash.take(2)}/${hash.drop(2)}"
+    }
+
+    private fun directoryId(folder: CryptomatorNode): String = folder.dirId
+        ?: throw StorageException(StorageError.NOT_FOUND, "Vault folder unavailable")
+
+    private fun createContents(id: String) {
+        val path = contentDirectory(id)
+        val prefix = path.substringBeforeLast('/')
+        if (store.stat(prefix) == null) {
+            try { store.mkdir(prefix) }
+            catch (error: StorageException) {
+                if (error.reason != StorageError.CONFLICT || store.stat(prefix)?.directory != true) throw error
+            }
+        }
+        store.mkdir(path)
+        CryptomatorOutput(store.write("$path/dirid.c9r", false), cryptor).publish(id.encodeToByteArray())
+    }
+
+    private fun encryptedName(dir: String, name: String): String {
+        name.encodeToByteArray(throwOnInvalidSequence = true)
+        return cryptor.fileNameCryptor().encryptFilename(BaseEncoding.base64Url(), name, dir.encodeToByteArray()) + ".c9r"
+    }
+
+    private fun shortName(full: String): String {
+        val hash = MessageDigest.getInstance("SHA-1").digest(full.encodeToByteArray())
+        return BaseEncoding.base64Url().encode(hash) + ".c9s"
+    }
+
+    private fun path(dir: String, full: String): String {
+        val name = if (full.length > configuration.shorteningThreshold) shortName(full) else full
+        return "${contentDirectory(dir)}/$name"
+    }
+
+    fun listBatches(parent: CryptomatorNode, browsing: Boolean = false, browseRemote: Boolean = false,
+        checkActive: () -> Unit = {}): Sequence<List<CryptomatorNode>> {
+        val id = directoryId(parent)
+        val folder = contentDirectory(id)
+        val entries = store.list(folder)
+        fun decode(entry: CipherEntry): CryptomatorNode? {
+            checkActive()
+            val shortened = entry.name.endsWith(".c9s")
+            if (entry.name == "dirid.c9r" || (!shortened && !entry.name.endsWith(".c9r"))) return null
+            if (!entry.name.substringBeforeLast('.').matches(ciphertextName)) invalidVault()
+            val nodePath = "$folder/${entry.name}"
+            val full = if (shortened) {
+                if (!entry.directory) invalidVault()
+                store.metadata("$nodePath/name.c9s", 8192).decodeToString().also {
+                    if (shortName(it) != entry.name || !it.endsWith(".c9r")) invalidVault()
+                }
+            } else entry.name
+            val name = try {
+                cryptor.fileNameCryptor().decryptFilename(BaseEncoding.base64Url(), full.dropLast(4), id.encodeToByteArray())
+            } catch (_: AuthenticationFailedException) { invalidVault() }
+            if (name.isEmpty() || name == "." || name == ".." || '/' in name || '\u0000' in name) invalidVault()
+            return describe(name, nodePath, entry, browsing)
+        }
+        return entries.asSequence().chunked(if (browseRemote) 16 else 128).map { batch ->
+            if (!browseRemote || batch.count { it.directory } < 2) batch.mapNotNull(::decode)
+            else runBlocking {
+                val directories = batch.map { entry -> if (entry.directory) async(listingIo) { decode(entry) } else null }
+                batch.mapIndexedNotNull { index, entry ->
+                    val pending = directories[index]
+                    if (pending == null) decode(entry) else pending.await()
+                }
+            }
+        }
+    }
+
+    fun child(parent: CryptomatorNode, name: String): CryptomatorNode? {
+        val id = directoryId(parent)
+        val full = encryptedName(id, name)
+        val path = path(id, full)
+        val entry = store.stat(path) ?: return null
+        if (path.endsWith(".c9s") && store.metadata("$path/name.c9s", 8192).decodeToString() != full) invalidVault()
+        return describe(name, path, entry)
+    }
+
+    fun folderChild(parent: CryptomatorNode, name: String): CryptomatorNode {
+        val id = directoryId(parent)
+        val full = encryptedName(id, name)
+        val path = path(id, full)
+        if (path.endsWith(".c9s") && store.metadata("$path/name.c9s", 8192).decodeToString() != full) invalidVault()
+        val payload = marker(store.listFolder(path)) ?: throw StorageException(StorageError.IO, "Missing or invalid Cryptomator directory file")
+        if (payload.name != "dir.c9r") throw StorageException(StorageError.NOT_FOUND, "Vault folder unavailable")
+        return directory(name, path, modified = null, resolve = true)
+    }
+
+    private fun marker(markers: List<CipherEntry>): CipherEntry? = markers.singleOrNull {
+        it.name == "dir.c9r" || it.name == "symlink.c9r" || it.name == "contents.c9r"
+    }?.takeUnless { it.directory }
+
+    private fun directory(name: String, path: String, modified: Long?, resolve: Boolean): CryptomatorNode {
+        val id = if (resolve) store.metadata("$path/dir.c9r", 36).also { bytes ->
+            if (bytes.isEmpty() || bytes.any { it.toInt() !in 32..126 })
+                throw StorageException(StorageError.IO, "Missing or invalid Cryptomator directory file")
+        }.decodeToString() else null
+        return CryptomatorNode(name, path, id, null, null, modified, directory = true)
+    }
+
+    private fun describe(name: String, path: String, entry: CipherEntry, browsing: Boolean = false): CryptomatorNode {
+        fun unavailable(): CryptomatorNode {
+            if (!browsing) throw StorageException(StorageError.IO, if (entry.directory) "Missing or invalid Cryptomator directory file"
+                else "Invalid Cryptomator file")
+            return CryptomatorNode(name, path, null, null, null, entry.modified, directory = entry.directory, unavailable = true)
+        }
+        if (!entry.directory) return file(name, path, entry) ?: unavailable()
+        val payload = marker(store.list(path)) ?: return unavailable()
+        return when (payload.name) {
+            "dir.c9r" -> if (payload.size != null && payload.size !in 1L..36L) unavailable()
+                else directory(name, path, entry.modified, resolve = !browsing)
+            "symlink.c9r" -> CryptomatorNode(name, path, null, payload.size, null, entry.modified, link = true)
+            else -> if (path.endsWith(".c9s")) file(name, path, payload) ?: unavailable() else unavailable()
+        }
+    }
+
+    private fun file(name: String, path: String, entry: CipherEntry): CryptomatorNode? {
+        val clearSize = entry.size?.let {
+            try { cryptor.fileContentCryptor().cleartextSize(it - cryptor.fileHeaderCryptor().headerSize()) }
+            catch (_: IllegalArgumentException) { return null }
+        }
+        return CryptomatorNode(name, path, null, entry.size, clearSize, entry.modified, version = entry.version)
+    }
+
+    private fun prepare(path: String, full: String, directory: Boolean, shortened: Boolean = path.endsWith(".c9s")) {
+        if (directory || shortened) store.mkdir(path)
+        if (shortened) store.write("$path/name.c9s", false).publish(full.encodeToByteArray())
+    }
+
+    fun create(parent: CryptomatorNode, name: String, directory: Boolean): CreatedVaultNode {
+        validateName(name)
+        val id = directoryId(parent)
+        val full = encryptedName(id, name)
+        val path = path(id, full)
+        val shortened = path.endsWith(".c9s")
+        val wrapped = directory || shortened
+        if (wrapped && store.stat(path) != null) throw StorageException(StorageError.CONFLICT, "Vault entry already exists")
+        val childId = if (directory) UUID.randomUUID().toString().also(::createContents) else null
+        val wrapper = if (wrapped && store.stageWrappers) "${path.substringBeforeLast('/')}/.luna-${UUID.randomUUID()}.partial" else path
+        prepare(wrapper, full, directory, shortened)
+        val header = if (childId != null) {
+            store.write("$wrapper/dir.c9r", false).publish(childId.encodeToByteArray())
+            null
+        } else {
+            val payload = if (shortened) "$wrapper/contents.c9r" else path
+            CryptomatorOutput(store.write(payload, false), cryptor).use { it.encryptedHeader }
+        }
+        if (wrapper != path) store.move(wrapper, path, directory = true)
+        return CreatedVaultNode(child(parent, name) ?: invalidVault(), header)
+    }
+
+    fun rename(node: CryptomatorNode, parent: CryptomatorNode, name: String): CryptomatorNode {
+        validateName(name)
+        if (node == root || !store.movable) unsupportedVault()
+        val id = directoryId(parent)
+        val full = encryptedName(id, name)
+        val path = path(id, full)
+        if (path == node.path) return node
+        if (!node.shortened && !path.endsWith(".c9s") && (node.payload == node.path || store.movableDirectories)) {
+            store.move(node.path, path, directory = node.payload != node.path)
+        } else {
+            try {
+                prepare(path, full, node.directory || node.link)
+                val dest = node.copy(path = path, name = name)
+                store.move(node.payload, dest.payload)
+                removeWrapper(node)
+            } catch (error: StorageException) {
+                // A wrapper spans multiple objects; the engine cannot retry this as a copy.
+                if (error.reason == StorageError.UNSUPPORTED) throw StorageException(StorageError.IO, "Vault rename incomplete")
+                throw error
+            }
+        }
+        return try { child(parent, name) ?: invalidVault() } catch (error: StorageException) {
+            throw StorageException(StorageError.IO, "Cannot read the published vault item", error)
+        }
+    }
+
+    private fun removeWrapper(node: CryptomatorNode) {
+        if (node.shortened) store.delete("${node.path}/name.c9s", false)
+        if (node.payload != node.path) store.delete(node.path, true)
+    }
+
+    fun delete(node: CryptomatorNode) {
+        if (node == root) unsupportedVault()
+        node.dirId?.let { id ->
+            val content = contentDirectory(id)
+            val children = store.list(content)
+            if (children.any { it.name != "dirid.c9r" || it.directory }) {
+                throw StorageException(StorageError.CONFLICT, "Vault folder is not empty")
+            }
+            if (children.isNotEmpty()) store.delete("$content/dirid.c9r", false)
+            store.delete(content, true)
+        }
+        store.delete(node.payload, false, node.version)
+        removeWrapper(node)
+    }
+
+    fun read(node: CryptomatorNode, offset: Long = 0, budget: ReadBudget? = null): CryptomatorInput {
+        if (node.directory || node.link) unsupportedVault()
+        return CryptomatorInput(store, node.payload, cryptor, node.cipherSize, node.version, offset, budget)
+    }
+
+    fun write(node: CryptomatorNode, initialCiphertext: ByteArray? = null): VaultOutputStream {
+        if (node.directory || node.link || !store.writable) unsupportedVault()
+        val sink = if (initialCiphertext == null) store.write(node.payload, true, node.version)
+            else store.writeCreated(node.payload, node.version, initialCiphertext)
+        return CryptomatorOutput(sink, cryptor)
+    }
+
+    fun replace(staged: CryptomatorNode, target: CryptomatorNode) {
+        if (staged.directory || target.directory || staged.link || target.link ||
+            target.version == null || staged.path == target.path) unsupportedVault()
+        val source = store.stat(staged.payload) ?: throw StorageException(StorageError.NOT_FOUND, "Vault item unavailable")
+        if (staged.version != source.version) throw StorageException(StorageError.CONFLICT, "Staged vault file changed")
+        val output = store.write(target.payload, true, target.version)
+        val expected = MessageDigest.getInstance("SHA-256")
+        try {
+            val input = store.read(staged.payload, expectedVersion = source.version)
+            val size = DigestInputStream(input, expected).use { it.copyTo(output) }
+            if ((source.size != null && size != source.size) || store.stat(staged.payload) != source) {
+                throw StorageException(StorageError.CONFLICT, "Staged vault file changed")
+            }
+            output.close()
+        } catch (error: Throwable) {
+            output.abort()
+            throw error
+        }
+        val actual = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        val published = store.stat(target.payload) ?: throw StorageException(StorageError.NOT_FOUND, "Vault item unavailable")
+        store.read(target.payload, expectedVersion = published.version).use { input ->
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                if (n == 0) invalidVault()
+                actual.update(buffer, 0, n)
+            }
+        }
+        if (!MessageDigest.isEqual(expected.digest(), actual.digest())) {
+            throw StorageException(StorageError.IO, "Vault replacement failed verification")
+        }
+    }
+
+    override fun close() {
+        try { store.close() } finally { cryptor.close() }
+    }
+}
+
+private val ciphertextName = Regex("[A-Za-z0-9_=-]+")
+private val listingIo = Dispatchers.IO.limitedParallelism(4)

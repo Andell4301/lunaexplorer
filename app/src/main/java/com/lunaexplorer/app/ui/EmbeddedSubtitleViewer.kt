@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -20,7 +21,12 @@ import kotlinx.coroutines.flow.first
 import kotlin.math.roundToInt
 
 @Composable
-internal fun EmbeddedSubtitleViewer(source: PlaybackSource, track: MediaTrack, onDismiss: () -> Unit) {
+internal fun EmbeddedSubtitleViewer(
+    source: PlaybackSource,
+    track: MediaTrack,
+    onExport: ((text: String, metadata: Boolean) -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var metadata by remember(source, track) { mutableStateOf(false) }
     val progress = remember(source, track) { MutableStateFlow<Float?>(null) }
@@ -63,6 +69,10 @@ internal fun EmbeddedSubtitleViewer(source: PlaybackSource, track: MediaTrack, o
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             FilterChip(selected = metadata, onClick = { metadata = !metadata }, label = { Text("Metadata") })
+            val document = session.document
+            if (onExport != null && document != null) {
+                TextButton(onClick = { onExport(document.text, metadata) }) { Text("Save as…") }
+            }
             if (session.document == null && session.failure == null) fraction?.let { Text("${(it * 100).roundToInt()}%") }
         }
         if (session.document == null && session.failure == null) fraction?.let {

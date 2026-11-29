@@ -24,6 +24,7 @@ data class TransferRow(
     val id: String get() = unit.id
     val missing: List<TransferItem> get() = items.filter { it.missing }
     val usable: Boolean get() = verdict != TransferVerdict.UNREADABLE
+    val hasWarning: Boolean get() = !usable || items.any { it.missing || it.refusal.isNotEmpty() }
 }
 
 data class TransferPreview(
@@ -36,7 +37,7 @@ data class TransferPreview(
         it.verdict == TransferVerdict.NEW || it.verdict == TransferVerdict.REPLACES
     }
     /** Rows ticked by default. */
-    val suggested: Set<String> get() = changing.mapTo(HashSet()) { it.id }
+    val suggested: Set<String> get() = changing.filter { it.unit.suggestOnImport }.mapTo(HashSet()) { it.id }
 }
 
 object SettingsPreviewer {
@@ -44,11 +45,15 @@ object SettingsPreviewer {
         val rows = document.values.mapNotNull { (id, incoming) ->
             val unit = SettingsRegistry.unit(id) ?: return@mapNotNull null
             val current = unit.read(source)
-            when (val attempt = unit.write(TransferValue(incoming), source)) {
+            val entries = unit.items?.invoke(incoming, source).orEmpty()
+            val available = if (entries.any { it.refusal.isNotEmpty() }) {
+                entries.filter { it.refusal.isEmpty() }.mapTo(mutableSetOf()) { it.key }.takeIf { it.isNotEmpty() }
+            } else null
+            when (val attempt = unit.write(TransferValue(incoming, available), source)) {
                 is TransferWrite.Refused -> TransferRow(
                     unit, incoming, TransferVerdict.UNREADABLE,
                     current = describe(unit, current), offered = describe(unit, incoming), refusal = attempt.why,
-                    items = unit.items?.invoke(incoming, source).orEmpty(),
+                    items = entries,
                 )
                 is TransferWrite.Applied -> {
                     // Compare the value as it reads back after the write, not the raw JSON, since
@@ -62,7 +67,7 @@ object SettingsPreviewer {
                     TransferRow(
                         unit, incoming, verdict,
                         current = describe(unit, current), offered = describe(unit, incoming),
-                        items = unit.items?.invoke(incoming, source).orEmpty(),
+                        items = entries,
                     )
                 }
             }

@@ -22,6 +22,7 @@ import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.SubtitleParser
 import com.lunaexplorer.app.playback.VaultMediaDiagnostics
 import com.lunaexplorer.app.playback.PlaybackSource
+import com.lunaexplorer.core.ReadBudget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -32,6 +33,7 @@ import java.io.EOFException
 import java.util.Locale
 import java.nio.channels.SeekableByteChannel
 import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.CoroutineContext
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun readableSubtitleFormat(format: Format): Boolean =
@@ -104,61 +106,90 @@ internal suspend fun readEmbeddedSubtitleCues(
             override fun endTracks() = Unit
             override fun seekMap(seekMap: SeekMap) { metadata?.duration(seekMap.durationUs) }
         }
-        var channel: SeekableByteChannel? = null
-        var data: DataSource? = null
-        var extractors = emptyArray<Extractor>()
-        try {
-            runBlocking(context.minusKey(ContinuationInterceptor)) { source.openChannel?.invoke()?.also { channel = it } }
-            extractors = lunaExtractorsFactory(parsers, MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES,
-                endTimeUs.takeIf { channel != null }, subtitleOnly = true).createExtractors(source.uri, emptyMap())
-            data = if (channel == null) source.dataSources.createDataSource() else null
-            val channelInput = channel?.let { SubtitleExtractorInput(it, active) }
-            val reader = DataReader { bytes, offset, length -> active(); checkNotNull(data).read(bytes, offset, length) }
-            fun open(position: Long): ExtractorInput {
-                active()
-                if (channelInput != null) return channelInput.apply { seek(position) }
-                val length = checkNotNull(data).open(DataSpec.Builder().setUri(source.uri).setPosition(position).build())
-                return DefaultExtractorInput(reader, position,
-                    if (length == C.LENGTH_UNSET.toLong()) length else position + length)
-            }
-            var input = open(0L)
-            val extractor = extractors.firstOrNull { candidate ->
-                active()
-                try {
-                    candidate.sniff(input)
-                } catch (_: EOFException) {
-                    false
-                } finally {
-                    input.resetPeekPosition()
-                }
-            } ?: error("This video's subtitles could not be read")
-            extractor.init(output)
-            val seek = PositionHolder()
-            var reported = -1f
-            onProgress(if (input.length > 0) 0f else null)
-            while (true) {
-                active()
-                when (extractor.read(input, seek)) {
-                    Extractor.RESULT_END_OF_INPUT -> break
-                    Extractor.RESULT_SEEK -> { data?.close(); input = open(seek.position) }
-                }
-                if (input.length > 0) {
-                    val progress = (input.position.toDouble() / input.length).toFloat().coerceIn(0f, 1f)
-                    if (kotlin.math.abs(progress - reported) >= 0.01f) {
-                        reported = progress
-                        onProgress(progress)
-                    }
-                }
-            }
-            onProgress(1f)
-            tracks.values.filterIsInstance<SubtitleTextOutput>().any { it.readable }
-        } finally {
+        scanSubtitleExtractor(source, context, output, onProgress) { seekable ->
+            lunaExtractorsFactory(parsers, MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES,
+                endTimeUs.takeIf { seekable }, subtitleOnly = true, ass = null).createExtractors(source.uri, emptyMap())
+        }
+        tracks.values.filterIsInstance<SubtitleTextOutput>().any { it.readable }
+    }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal fun scanSubtitleExtractor(
+    source: PlaybackSource,
+    context: CoroutineContext,
+    output: ExtractorOutput,
+    onProgress: (Float?) -> Unit,
+    streamLimit: Long? = null,
+    localReadAhead: Int? = null,
+    create: (Boolean) -> Array<Extractor>,
+) {
+    val active = { context.ensureActive() }
+    var channel: SeekableByteChannel? = null
+    var data: DataSource? = null
+    var extractors = emptyArray<Extractor>()
+    try {
+        val allowance = streamLimit?.let { ReadBudget(it, active) }
+        val budgeted = source.openBudgetedChannel?.takeIf { source.overNetwork && allowance != null }
+        runBlocking(context.minusKey(ContinuationInterceptor)) {
+            channel = if (budgeted != null) budgeted(requireNotNull(allowance)) else source.openChannel?.invoke()
+        }
+        val budget = allowance?.takeIf { channel == null || (source.overNetwork && budgeted == null) }
+        extractors = create(channel != null)
+        data = if (channel == null) source.dataSources.createDataSource() else null
+        val channelInput = channel?.let {
+            if (localReadAhead != null && !source.overNetwork) SubtitleExtractorInput(it, active, budget, localReadAhead)
+            else SubtitleExtractorInput(it, active, budget)
+        }
+        val reader = DataReader { bytes, offset, length ->
+            active()
+            val stream = checkNotNull(data)
+            budget?.read(length) { stream.read(bytes, offset, it) } ?: stream.read(bytes, offset, length)
+        }
+        fun open(position: Long): ExtractorInput {
+            active()
+            if (channelInput != null) return channelInput.apply { seek(position) }
+            if (budget != null && position != 0L) throw java.io.IOException("ASS subtitle scan requires a seekable source")
+            val length = checkNotNull(data).open(DataSpec.Builder().setUri(source.uri).setPosition(position).build())
+            return DefaultExtractorInput(reader, position,
+                if (length == C.LENGTH_UNSET.toLong()) length else position + length)
+        }
+        var input = open(0L)
+        val extractor = extractors.firstOrNull { candidate ->
+            active()
             try {
-                channel?.close()
-                data?.close()
+                candidate.sniff(input)
+            } catch (_: EOFException) {
+                false
             } finally {
-                extractors.forEach { it.release() }
+                input.resetPeekPosition()
             }
+        } ?: error("This video's subtitles could not be read")
+        extractor.init(output)
+        val seek = PositionHolder()
+        var reported = -1f
+        onProgress(if (input.length > 0) 0f else null)
+        while (true) {
+            active()
+            when (extractor.read(input, seek)) {
+                Extractor.RESULT_END_OF_INPUT -> break
+                Extractor.RESULT_SEEK -> { data?.close(); input = open(seek.position) }
+            }
+            if (input.length > 0) {
+                val progress = (input.position.toDouble() / input.length).toFloat().coerceIn(0f, 1f)
+                if (kotlin.math.abs(progress - reported) >= 0.01f) {
+                    reported = progress
+                    onProgress(progress)
+                }
+            }
+        }
+        onProgress(1f)
+    } finally {
+        try {
+            channel?.close()
+            data?.close()
+        } finally {
+            extractors.forEach { it.release() }
         }
     }
 }

@@ -14,11 +14,13 @@ for readability; release shrinking may remove unused code.
 | --- | --- | --- | --- |
 | AndroidX and Jetpack Compose, including Material icons | Compose 1.12.0, Material 3 1.4.0, icons 1.7.8; other AndroidX module versions listed in the packaged inventory | Apache-2.0 | [AndroidX](https://android.googlesource.com/platform/frameworks/support/) |
 | AndroidX Media3 / ExoPlayer, including Session, Transformer and video effects | 1.11.0 | Apache-2.0 | [Media3](https://github.com/androidx/media) |
+| libass, FreeType, HarfBuzz, FriBidi | 0.17.5, 2.14.3, 14.4.0, 1.0.16 | ISC, FreeType License, Old MIT, LGPL-2.1-or-later | [libass](https://github.com/libass/libass/tree/0.17.5), [FreeType](https://freetype.org/), [HarfBuzz](https://github.com/harfbuzz/harfbuzz/tree/14.4.0), [FriBidi](https://github.com/fribidi/fribidi/tree/v1.0.16) |
 | Kotlin standard library and JDK compatibility modules | 2.2.10; JDK 7/8 modules 1.8.22 | Apache-2.0 | [Kotlin](https://github.com/JetBrains/kotlin) |
 | Kotlin coroutines | 1.10.2 | Apache-2.0 | [kotlinx.coroutines](https://github.com/Kotlin/kotlinx.coroutines) |
 | Kotlin serialization | 1.9.0 | Apache-2.0 | [kotlinx.serialization](https://github.com/Kotlin/kotlinx.serialization) |
 | SMBJ and ASN.1 support | SMBJ 0.14.0; asn-one 0.6.0 | Apache-2.0 | [SMBJ](https://github.com/hierynomus/smbj), [asn-one](https://github.com/hierynomus/asn-one) |
 | SSHJ | 0.40.0 | Apache-2.0; bundled BSD-3-Clause and MIT notices | [SSHJ](https://github.com/hierynomus/sshj/tree/v0.40.0) |
+| OkHttp and Okio (WebDAV and S3 vault transport) | 4.12.0 and 3.6.0 | Apache-2.0, bundled Public Suffix List under MPL-2.0 | [OkHttp](https://github.com/square/okhttp), [Okio](https://github.com/square/okio) |
 | xterm.js and Fit addon (bundled assets) | 6.0.0; 0.11.0 | MIT | [xterm.js](https://github.com/xtermjs/xterm.js) |
 | SMBJ-RPC / DCE-RPC | 0.12.1 | BSD-3-Clause | [SMBJ-RPC](https://github.com/rapid7/smbj-rpc/tree/dcerpc-0.12.1) |
 | Bouncy Castle provider, PKIX and utilities | bcprov and bcutil 1.80.2; bcpkix 1.80 | Bouncy Castle License (MIT) | [Bouncy Castle](https://www.bouncycastle.org/) |
@@ -39,6 +41,8 @@ for readability; release shrinking may remove unused code.
 | Java annotations: JSR-305, Error Prone, J2ObjC, JetBrains and JSpecify | 3.0.2; 2.28.0; 3.0.0; 23.0.0; 1.0.0 | Apache-2.0 | [JSR-305](https://code.google.com/archive/p/jsr-305/), [Error Prone](https://github.com/google/error-prone), [J2ObjC](https://github.com/google/j2objc), [JetBrains](https://github.com/JetBrains/java-annotations), [JSpecify](https://github.com/jspecify/jspecify) |
 | Checker Framework qualifiers | 3.43.0 | MIT | [Checker Framework](https://github.com/typetools/checker-framework) |
 | gocryptfs native backend and desktop test fixtures | libgocryptfs 6c9b64d5; fixtures from gocryptfs v2.6.1 | MIT | [libgocryptfs](https://github.com/hardcore-sushi/libgocryptfs/tree/6c9b64d5e36919ffcad05c9287a19e4911257e4c), [gocryptfs](https://github.com/rfjakob/gocryptfs/tree/v2.6.1/tests/example_filesystems) |
+| Cryptomator cryptolib and siv-mode | 2.2.0 and 1.5.2 | AGPL-3.0 and MIT, with bundled Bouncy Castle code | [cryptolib](https://github.com/cryptomator/cryptolib/tree/2.2.0), [siv-mode](https://github.com/cryptomator/siv-mode/tree/1.5.2) |
+| Gson | 2.10.1 | Apache-2.0 | [Gson](https://github.com/google/gson/tree/gson-parent-2.10.1) |
 | Go runtime, golang.org/x/crypto and golang.org/x/sys | toolchain, v0.59.0, v0.50.0 | BSD-3-Clause | [Go](https://go.dev/), [Go cryptography](https://pkg.go.dev/golang.org/x/crypto), [Go syscalls](https://pkg.go.dev/golang.org/x/sys) |
 | EME and jacobsa-crypto | v1.1.2 and v1.1.0 | MIT and Apache-2.0 | [EME](https://github.com/rfjakob/eme), [jacobsa-crypto](https://github.com/aperturerobotics/jacobsa-crypto) |
 
@@ -50,6 +54,9 @@ libraries from source for each Android ABI.
 Commons Net supplies FTP and FTPS. SSHJ supplies SFTP and SSH authentication,
 with Bouncy Castle's PKIX and utility modules for private-key parsing.
 Media3 Transformer and effects supply clip export and subtitle burn-in.
+Libass renders authored ASS and SSA subtitles using FreeType, HarfBuzz, and
+FriBidi. The Android NDK builds them from pinned source releases. FriBidi is
+linked as a separate shared library.
 xterm.js supplies the terminal emulator. Its JavaScript, stylesheet and Fit addon
 are bundled from the official npm packages; the terminal loads no remote assets.
 

@@ -82,29 +82,27 @@ internal suspend fun exportVideoClip(
 ) {
     require(source.vaultId == null) { "Copy the video out of the vault before cutting a clip" }
     var complete = false
-    var overlay: BitmapOverlay? = null
+    var overlays: List<BitmapOverlay> = emptyList()
     try {
         if (request.burnSubtitles) {
             DebugLog.i("VideoClip") { "Reading subtitles for ${request.startMs}..${request.endMs} ms" }
             withContext(Dispatchers.Main.immediate) { onProgress(VideoClipProgress(VideoClipPhase.READING_SUBTITLES)) }
-            val subtitles = coroutineScope {
+            coroutineScope {
                 val reports = Channel<Float?>(Channel.CONFLATED)
                 val reporting = launch(Dispatchers.Main.immediate) {
                     for (fraction in reports) onProgress(VideoClipProgress(VideoClipPhase.READING_SUBTITLES,
                         fraction?.let { (it * 100).toInt().coerceIn(0, 100) }))
                 }
                 try {
-                    readVideoClipSubtitles(source, requireNotNull(request.selection.subtitle),
-                        request.startMs, request.endMs, request.selection.subtitleDelayMs) { reports.trySend(it) }
+                    overlays = prepareVideoClipSubtitleOverlays(context.applicationContext, source, request) { reports.trySend(it) }
                 } finally {
                     reports.close()
                     reporting.join()
                 }
             }
             DebugLog.i("VideoClip") { "Subtitles ready" }
-            overlay = createVideoClipSubtitleOverlay(context.applicationContext, subtitles, request.selection.appearance)
         }
-        val effects = overlay?.let { listOf(OverlayEffect(listOf(it))) }.orEmpty()
+        val effects = if (overlays.isEmpty()) emptyList() else listOf(OverlayEffect(overlays))
         val item = EditedMediaItem.Builder(MediaItem.Builder().setUri(source.uri)
             .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
                 .setStartPositionMs(request.startMs).setEndPositionMs(request.endMs).build()).build())
@@ -162,12 +160,26 @@ internal suspend fun exportVideoClip(
     } finally {
         withContext(NonCancellable + Dispatchers.IO) {
             try {
-                overlay?.release()
+                releaseVideoClipSubtitleOverlays(overlays)
             } finally {
                 if (!complete) output.delete()
             }
         }
     }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal fun releaseVideoClipSubtitleOverlays(overlays: List<BitmapOverlay>) {
+    var failure: Exception? = null
+    for (overlay in overlays) {
+        try {
+            overlay.release()
+        } catch (error: Exception) {
+            val first = failure
+            if (first == null) failure = error else if (first !== error) first.addSuppressed(error)
+        }
+    }
+    failure?.let { throw it }
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class, androidx.media3.common.util.ExperimentalApi::class)

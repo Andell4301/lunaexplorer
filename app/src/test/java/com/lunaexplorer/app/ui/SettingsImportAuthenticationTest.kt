@@ -39,7 +39,7 @@ class SettingsImportAuthenticationTest {
     private val password = " imported password "
     private var prompts = 0
     private var pendingAuthentication: ((Boolean) -> Unit)? = null
-    private val actions = LunaActions({}, { _, _ -> }, { _, _, _ -> }, {}, {}, {},
+    private val actions = LunaActions({}, { null }, { _, _, _ -> }, {}, {}, {},
         unlockVault = { done -> prompts++; pendingAuthentication = done })
 
     private fun showImport(source: TransferSource, vararg ids: String) {
@@ -205,6 +205,7 @@ class SettingsImportAuthenticationTest {
         harness.vaultKeys.personPresent = false
         showImport(protectedCredentials(), "network.smb", "network.smbPasswords", "network.vaultLocked", "appearance.theme")
         compose.onNodeWithContentDescription("Network").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Credential vault").performScrollTo().performClick()
 
         import(1)
         awaitImported()

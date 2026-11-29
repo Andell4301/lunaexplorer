@@ -1,9 +1,12 @@
 package com.lunaexplorer.app.model
 
+import java.io.File
 import java.util.UUID
 import com.lunaexplorer.core.isVaultEntry
+import com.lunaexplorer.app.storage.VaultKind
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Serializable
 data class Bookmark(
@@ -11,6 +14,8 @@ data class Bookmark(
     val destination: Destination,
     // Always written, even with encodeDefaults = false: the default is a fresh UUID and never equals it.
     val id: String = UUID.randomUUID().toString(),
+    // Older vault bookmarks infer this from their original folder or connection label.
+    val followVaultName: Boolean? = null,
 )
 
 @Serializable
@@ -20,7 +25,20 @@ sealed interface Destination {
     @Serializable
     @SerialName("vault")
     data class Vault(val backingPath: String) : Destination {
+        internal val defaultTitle get() = File(backingPath).name.ifEmpty { backingPath }
         override fun sameAs(other: Destination): Boolean = this == other
+    }
+
+    @Serializable
+    @SerialName("remoteVault")
+    data class RemoteVault(val vaultId: String, val kind: VaultKind, val endpoint: String,
+        val region: String = "", val bucket: String = "", val prefix: String = "") : Destination {
+        internal val defaultTitle get() = if (kind == VaultKind.S3) {
+            prefix.split('/').lastOrNull(String::isNotEmpty) ?: bucket
+        } else {
+            endpoint.toHttpUrlOrNull()?.let { url -> url.pathSegments.lastOrNull(String::isNotEmpty) ?: url.host } ?: "Vault"
+        }
+        override fun sameAs(other: Destination): Boolean = other is RemoteVault && other.vaultId == vaultId
     }
 
     @Serializable

@@ -4,7 +4,9 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
+import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
@@ -19,12 +21,15 @@ import java.io.File
 
 internal object ViewerFiles {
     suspend fun vaultPdf(provider: StorageProvider, entry: Entry, limit: Long = ReadingDocument.MAX_FILE_BYTES,
-        checkCancelled: () -> Unit = {}): ParcelFileDescriptor {
+        budget: ReadBudget? = null, checkCancelled: () -> Unit = {}): ParcelFileDescriptor {
         if (Build.VERSION.SDK_INT < 30) throw StorageException(StorageError.UNSUPPORTED, "Vault PDFs need Android 11 or later")
         if ((entry.size ?: 0) > limit) throw StorageException(StorageError.UNSUPPORTED, "This PDF is too large to open in memory")
         val fd = Os.memfd_create("luna-pdf", OsConstants.MFD_CLOEXEC)
         try {
-            provider.openRead(entry.ref).use { input ->
+            val source = if (budget == null) provider.openRead(entry.ref) else
+                (provider as? BudgetedReads)?.openRead(entry.ref, budget)
+                    ?: throw StorageException(StorageError.UNSUPPORTED, "This storage cannot limit preview downloads")
+            source.use { input ->
                 val buffer = ByteArray(128 * 1024)
                 var total = 0L
                 while (true) {

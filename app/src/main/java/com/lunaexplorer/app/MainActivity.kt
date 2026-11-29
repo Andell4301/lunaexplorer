@@ -26,13 +26,14 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.withResumed
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.lunaexplorer.app.storage.DeviceStorage
 import com.lunaexplorer.app.storage.ExternalStreamService
+import com.lunaexplorer.app.storage.ShareStream
+import com.lunaexplorer.app.storage.fileShareChooser
 import com.lunaexplorer.app.storage.storageUri
 import com.lunaexplorer.app.ui.ActivityPictureInPicture
 import com.lunaexplorer.app.ui.BrowserViewModel
@@ -47,6 +48,7 @@ import com.lunaexplorer.app.work.ProcedureNotifications
 import com.lunaexplorer.app.terminal.TerminalService
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -193,16 +195,6 @@ class MainActivity : FragmentActivity() {
             val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
                 if (result.resultCode == RESULT_OK) result.data?.let { data -> data.data?.let { vm.grantFolder(it, data.flags) } }
             }
-            // The file picker can outlive the Activity, so the pending request is kept in the
-            // ViewModel; a callback held by this composition would be gone when the result arrives.
-            val settingsWriter = rememberLauncherForActivityResult(
-                ActivityResultContracts.CreateDocument("application/json"),
-            ) { uri ->
-                if (uri != null) vm.transfer.onExportTarget(uri, authenticate = {
-                    lifecycle.withResumed { }
-                    authentication.authenticate("Unlock Luna's credentials")
-                }) else vm.transfer.cancelExport()
-            }
             val settingsReader = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                 if (uri != null) vm.transfer.openForImport(uri) { }
             }
@@ -242,9 +234,8 @@ class MainActivity : FragmentActivity() {
                             vm.showMessage("This device does not provide Android's folder picker")
                         }
                     },
-                    open = { entry, share -> openEntry(entry, share, vm) },
-                    shareVaultFile = ::shareVaultFile,
-                    openWith = { entry, candidate, type -> openEntry(entry, share = false, vm = vm, typeOverride = type, candidate = candidate) },
+                    shareFiles = ::shareFiles,
+                    openWith = { entry, candidate, type -> openEntry(entry, type, candidate) },
                     shareReport = { id -> shareReport(id, vm) },
                     requestNotifications = {
                         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this@MainActivity,
@@ -268,14 +259,7 @@ class MainActivity : FragmentActivity() {
                             "The passwords and keys for your accounts are kept behind this"))
                     } },
                     authenticateFileVault = { authentication.authenticate("Vault password") },
-                    saveSettings = { name ->
-                        try {
-                            settingsWriter.launch(name)
-                        } catch (_: ActivityNotFoundException) {
-                            vm.transfer.cancelExport()
-                            vm.showMessage("This device has nowhere to save the file")
-                        }
-                    },
+                    authenticateVaultHub = { authentication.authenticate("Remembered vaults") },
                     openSettings = {
                         try {
                             // Some providers hand JSON out under a generic type, so take anything.
@@ -342,36 +326,53 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private suspend fun shareVaultFile(entry: Entry): String? {
-        var pending: Uri? = null
+    private suspend fun shareFiles(entries: List<Entry>): String? {
+        if (entries.isEmpty()) return null
+        val vaultFiles = entries.filter { it.ref.isVaultEntry }
+        var vaultUris = emptyList<Uri>()
+        var handoff: Closeable? = null
         return try {
-            val uri = graph.vaultShares.create(entry)
-            pending = uri
-            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return null
-            if (entry.ref.provider !in graph.fileVaults.unlocked.value) return "Vault locked"
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = entry.mimeType
-                putExtra(Intent.EXTRA_STREAM, uri)
-                clipData = ClipData.newRawUri("Vault file", uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val ordinary = withContext(Dispatchers.IO) {
+                entries.filterNot { it.ref.isVaultEntry }.associate { entry ->
+                    val current = graph.providers.provider(entry.ref).stat(entry.ref)
+                    require(!current.directory && Capability.READ in current.capabilities) { "Choose a readable file to open or share" }
+                    entry.ref to ShareStream(current, storageUri(this@MainActivity, graph.providers, entry.ref))
+                }
             }
-            startActivity(Intent.createChooser(send, "Share vault file"))
-            pending = null
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return null
+            if (vaultFiles.isNotEmpty()) vaultUris = graph.vaultShares.create(vaultFiles)
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return null
+            handoff = ExternalStreamService.prepareShares(this, ordinary.values.map { it.uri to it.entry.name })
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return null
+            if (vaultFiles.any { it.ref.provider !in graph.fileVaults.unlocked.value }) return "Vault locked"
+            val grants = vaultUris.iterator()
+            val files = entries.map { entry ->
+                if (entry.ref.isVaultEntry) {
+                    val uri = grants.next()
+                    ShareStream(graph.vaultShares.entry(uri), uri)
+                } else ordinary.getValue(entry.ref)
+            }
+            startActivity(fileShareChooser(files))
+            vaultUris = emptyList()
+            handoff = null
             null
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: ActivityNotFoundException) { "No installed app can share this file type" }
-        catch (_: java.io.FileNotFoundException) { "Vault file unavailable. Select it again." }
-        catch (_: Exception) { "Could not share the vault file" }
-        finally { pending?.let(graph.vaultShares::revoke) }
+        catch (error: Exception) {
+            when {
+                vaultFiles.isEmpty() && entries.size == 1 -> "Could not share the file: ${error.message}"
+                vaultFiles.isEmpty() -> "Could not share the files: ${error.message}"
+                error is java.io.FileNotFoundException -> "Vault file unavailable. Select it again."
+                entries.size == 1 -> "Could not share the vault file"
+                else -> "Could not share the selected files"
+            }
+        } finally {
+            vaultUris.forEach(graph.vaultShares::revoke)
+            handoff?.close()
+        }
     }
 
-    private fun openEntry(
-        entry: Entry,
-        share: Boolean,
-        vm: BrowserViewModel,
-        typeOverride: String? = null,
-        candidate: OpenCandidate? = null,
-    ) {
+    private fun openEntry(entry: Entry, typeOverride: String?, candidate: OpenCandidate) {
         lifecycleScope.launch {
             var handoff: Closeable? = null
             try {
@@ -379,25 +380,19 @@ class MainActivity : FragmentActivity() {
                 require(!current.directory && Capability.READ in current.capabilities) { "Choose a readable file to open or share" }
                 val uri = storageUri(this@MainActivity, graph.providers, current.ref)
                 val declared = typeOverride?.takeIf { it.contains('/') } ?: current.mimeType
-                val intent = if (share) Intent(Intent.ACTION_SEND).apply {
-                    type = declared; putExtra(Intent.EXTRA_STREAM, uri)
-                } else Intent(Intent.ACTION_VIEW).setDataAndType(uri, declared)
+                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, declared)
                 intent.clipData = ClipData.newRawUri(current.name, uri)
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 val streamingType = declared.takeIf { it.startsWith("audio/") || it.startsWith("video/") }
                     ?: current.mimeType
-                handoff = ExternalStreamService.prepare(this@MainActivity, uri, current.name, streamingType, share)
-                if (candidate != null) {
-                    intent.setComponent(ComponentName(candidate.packageName, candidate.activityName))
-                    startActivity(intent)
-                } else {
-                    startActivity(Intent.createChooser(intent, if (share) "Share ${current.name}" else "Open ${current.name}"))
-                }
+                handoff = ExternalStreamService.prepare(this@MainActivity, uri, current.name, streamingType, share = false)
+                intent.setComponent(ComponentName(candidate.packageName, candidate.activityName))
+                startActivity(intent)
                 // Opening the URI acquires descriptor leases; an unused handoff expires automatically.
                 handoff = null
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: ActivityNotFoundException) { vm.showMessage("No installed app can open this file type") }
-            catch (error: Exception) { vm.showMessage("Could not ${if (share) "share" else "open"} the file: ${error.message}") }
+            catch (error: Exception) { vm.showMessage("Could not open the file: ${error.message}") }
             finally { handoff?.close() }
         }
     }

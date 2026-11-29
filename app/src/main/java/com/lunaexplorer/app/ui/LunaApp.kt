@@ -44,18 +44,16 @@ import kotlin.math.round
 
 data class LunaActions(
     val grantFolder: (String?) -> Unit,
-    val open: (Entry, Boolean) -> Unit,
+    val shareFiles: suspend (List<Entry>) -> String?,
     val openWith: (Entry, OpenCandidate, String) -> Unit,
     val shareReport: (String) -> Unit,
     val requestFullAccess: () -> Unit,
     val openSystemBrowser: (String?) -> Unit,
     val unlockVault: ((Boolean) -> Unit) -> Unit = { it(false) },
-    /** The ViewModel already holds what to export: the save dialog can outlive the composition. */
-    val saveSettings: (String) -> Unit = { },
     val openSettings: () -> Unit = { },
     val requestNotifications: () -> Unit = { },
     val authenticateFileVault: suspend () -> Boolean = { false },
-    val shareVaultFile: suspend (Entry) -> String? = { null },
+    val authenticateVaultHub: suspend () -> Boolean = authenticateFileVault,
 )
 
 internal val LocalPinching = compositionLocalOf { false }
@@ -149,11 +147,6 @@ private fun LunaScaffold(
     var filtering by rememberSaveable { mutableStateOf(false) }
     val procedureBack = remember(state.tab?.id, state.screen) { ProcedureScreenBack() }
     val show: (Overlay) -> Unit = viewModel::showOverlay
-    // open/share unlocks an encrypted archive member first.
-    val sharing = remember(actions, viewModel) {
-        actions.copy(open = { entry, share -> viewModel.requireArchivePassword(entry) { actions.open(entry, share) } })
-    }
-
     // Launched in the screen scope: a LaunchedEffect keyed on the tapped file would be cancelled
     // mid-lookup when the key is consumed.
     fun beginOpen(entry: Entry) {
@@ -182,14 +175,18 @@ private fun LunaScaffold(
     val currentActions by rememberUpdatedState(actions)
     var shareError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(viewModel) {
-        viewModel.shareRequests.collect { entry ->
-            if (entry.ref.isVaultEntry) shareError = currentActions.shareVaultFile(entry)
-            else currentActions.open(entry, true)
+        viewModel.shareRequests.collect { entries ->
+            currentActions.shareFiles(entries)?.let { error ->
+                if (entries.any { it.ref.isVaultEntry }) shareError = error else viewModel.showMessage(error)
+            }
         }
     }
 
     // The settings window covers this one and shows messages itself.
-    val covered = state.overlay == Overlay.Settings
+    val covered = when (state.overlay) {
+        Overlay.Settings, Overlay.HomeSettings, Overlay.SidebarSettings, Overlay.VaultSettings, Overlay.CredentialSettings -> true
+        else -> false
+    }
     LaunchedEffect(state.message, covered) {
         if (covered) return@LaunchedEffect
         state.message?.let {
@@ -214,12 +211,8 @@ private fun LunaScaffold(
                 LocationsPanel(state, viewModel, actions, locationsScroll,
                     onSettings = { show(Overlay.Settings) },
                     onQueue = { show(Overlay.Queue) },
-                    onRecycleBin = { viewModel.showScreen(Screen.RECYCLE_BIN) },
                     onAddBookmark = { show(Overlay.AddBookmark(viewModel.bookmarks.proposal(state))) },
                     onRenameBookmark = { bookmark, list -> show(Overlay.EditBookmark(bookmark, list)) },
-                    onStorage = { viewModel.showScreen(Screen.STORAGE) },
-                    onApps = { viewModel.showScreen(Screen.APPS) },
-                    onProcedures = { viewModel.showScreen(Screen.PROCEDURES) },
                     onNavigated = { scope.launch { drawerState.close() } })
             }
             val browser: @Composable () -> Unit = {
@@ -293,7 +286,7 @@ private fun LunaScaffold(
                                 enter = expandVertically() + fadeIn(),
                                 exit = shrinkVertically() + fadeOut(),
                             ) {
-                                SelectionBar(state, viewModel, sharing,
+                                SelectionBar(state, viewModel,
                                     onRename = {
                                         show(if (state.selected.size > 1) Overlay.BatchRename else Overlay.Rename)
                                     },
@@ -356,15 +349,22 @@ private fun LunaScaffold(
     TerminalWorkspace(state, viewModel, actions)
     when (val overlay = state.overlay) {
         null, is Overlay.Terminal -> Unit
-        is Overlay.OpenBookmarkedVault -> FileVaultDialog(overlay.folder, viewModel, existingOnly = true, dismiss = dismiss)
+        Overlay.VaultHub -> VaultHubDialog(viewModel, authenticate = actions.authenticateVaultHub)
+        is Overlay.ManageVaults -> VaultHubDialog(viewModel, overlay, actions.authenticateVaultHub)
+        is Overlay.OpenLocalVault -> FileVaultDialog(overlay.folder, viewModel, cryptomator = overlay.cryptomator, dismiss = dismiss)
+        is Overlay.OpenBookmarkedVault -> FileVaultDialog(overlay.folder, viewModel, existingOnly = true,
+            remembered = overlay.remembered, cryptomator = overlay.cryptomator, rememberedTitle = overlay.title, dismiss = dismiss)
+        is Overlay.RemoteVaultLogin -> RemoteVaultLoginDialog(overlay, viewModel, dismiss)
         is Overlay.EditBookmark -> EditBookmarkDialog(overlay.bookmark, onDismiss = dismiss) { title, path ->
             viewModel.bookmarks.edit(overlay.bookmark, title, path, overlay.list)
             dismiss()
         }
         is Overlay.AddBookmark -> AddBookmarkDialog(overlay.proposal, overlay.list, viewModel,
             state.preferences.showHidden, onDismiss = dismiss) { title, destination, list ->
+            val suggested = overlay.proposal.title.takeIf { destination.sameAs(overlay.proposal.destination) }
             when (destination) {
-                is Destination.Vault -> viewModel.bookmarks.addVault(title, destination, list)
+                is Destination.Vault -> viewModel.bookmarks.addVault(title, destination, list, suggested)
+                is Destination.RemoteVault -> viewModel.bookmarks.addRemoteVault(title, destination, list, suggested)
                 is Destination.Tool -> viewModel.bookmarks.addScreen(destination.screen, title, list)
                 is Destination.Procedure -> viewModel.bookmarks.addProcedure(destination.procedureId, title, list)
                 is Destination.Place ->
@@ -436,7 +436,14 @@ private fun LunaScaffold(
             onChange = viewModel::setViewOptions,
             onDismiss = dismiss,
         )
-        Overlay.Settings -> SettingsScreen(state, viewModel, actions,
+        Overlay.Settings, Overlay.HomeSettings, Overlay.SidebarSettings, Overlay.VaultSettings, Overlay.CredentialSettings -> SettingsScreen(state, viewModel, actions,
+            initialPage = when (overlay) {
+                Overlay.HomeSettings -> SettingsPage.HOME
+                Overlay.SidebarSettings -> SettingsPage.SIDEBAR
+                Overlay.VaultSettings -> SettingsPage.VAULTS
+                Overlay.CredentialSettings -> SettingsPage.CREDENTIALS
+                else -> null
+            },
             onRecycleBin = { viewModel.showScreen(Screen.RECYCLE_BIN) }, onDismiss = dismiss)
         Overlay.Queue -> QueueDialog(state.operations,
             includeExtension = state.preferences.renameIncludesExtension,
@@ -487,18 +494,19 @@ private fun LunaScaffold(
         AlertDialog(properties = vaultDialogProperties(), onDismissRequest = { shareError = null },
             text = { Text(message) }, confirmButton = { TextButton(onClick = { shareError = null }) { Text("OK") } })
     }
-    state.vaultShare?.let { entry ->
-        var skip by remember(entry.ref) { mutableStateOf(false) }
+    state.vaultShare?.let { entries ->
+        var skip by remember(entries) { mutableStateOf(false) }
         AlertDialog(properties = vaultDialogProperties(), onDismissRequest = viewModel::dismissVaultShare,
             title = { Text("Share outside vault?") },
             text = {
                 Column(Modifier.fastVerticalScroll(rememberScrollState())) {
-                    Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text("Opening Android’s share menu can reveal the filename and a decrypted preview before you choose an app. The receiving app can keep a copy.")
+                    Text(entries.singleOrNull()?.name ?: "${entries.size} files", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(if (entries.size == 1) "Opening Android’s share menu can reveal the filename and a decrypted preview before you choose an app. The receiving app can keep a copy."
+                        else "Opening Android’s share menu can reveal filenames and decrypted previews before you choose an app. The receiving app can keep copies.")
                     SwitchRow("Skip share warnings this session", skip) { skip = it }
                 }
             },
-            confirmButton = { TextButton(onClick = { viewModel.confirmVaultShare(entry, skip) }) { Text("Share") } },
+            confirmButton = { TextButton(onClick = { viewModel.confirmVaultShare(entries, skip) }) { Text("Share") } },
             dismissButton = { TextButton(onClick = viewModel::dismissVaultShare) { Text("Cancel") } })
     }
     }

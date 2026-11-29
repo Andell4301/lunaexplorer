@@ -23,6 +23,67 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class FileVaultInstrumentedTest : BrowserUiTest() {
+    @Test fun rememberedLocalVaultUnlocksWithTheEnteredPassword() {
+        awaitListing()
+        val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        val backing = fixture.directory.resolve("Remembered vault").apply { check(mkdir()) }
+        val ref = requireNotNull(fixture.graph.local.refFor(backing.path))
+        val password = "local vault passphrase"
+        val alreadyOpen = vm.unlockedFileVaults.value
+        try {
+            runBlocking { withContext(Dispatchers.Main) { vm.openFileVault(ref, password.encodeToByteArray(), create = true) } }
+            val mount = requireNotNull(vm.state.value.location).ref.provider
+            compose.runOnUiThread { vm.lockFileVaults(mount) }
+            awaitCondition("Vault closed", 10_000) {
+                mount !in vm.unlockedFileVaults.value && vm.state.value.location?.ref?.isVaultEntry != true
+            }
+            val folder = runBlocking { fixture.graph.providers.provider(ref).stat(ref) }
+            compose.runOnUiThread { vm.showOverlay(Overlay.OpenBookmarkedVault(folder, remembered = true, cryptomator = false)) }
+            awaitText("Password")
+            compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput(password)
+            compose.onNode(hasText("Unlock") and hasAnyAncestor(isDialog())).performClick()
+            awaitCondition("Remembered vault opened", 30_000) { vm.state.value.directory?.ref?.isVaultEntry == true }
+        } finally { compose.runOnUiThread { (vm.unlockedFileVaults.value - alreadyOpen).forEach(vm::lockFileVaults) } }
+    }
+
+    @Test fun cryptomatorFolderActionsCreateLockAndReopenTheSameVault() {
+        awaitListing()
+        val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        val backing = fixture.directory.resolve("Cryptomator folder").apply { check(mkdir()) }
+        fun prompt() {
+            compose.runOnUiThread { vm.goTo(backing.path) }
+            awaitCondition("Encrypted folder loaded", 10_000) {
+                vm.state.value.directoryPath == backing.path && !vm.state.value.loading
+            }
+            openFolderActions()
+            awaitText("Cryptomator vault…")
+            compose.onNodeWithText("Cryptomator vault…").performScrollTo().performClick()
+            awaitText("Password")
+            compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput("test passphrase")
+        }
+        fun mount(button: String): String {
+            compose.onNode(hasText(button) and hasAnyAncestor(isDialog())).performClick()
+            awaitCondition("Cryptomator mount", 30_000) { vm.state.value.directory?.ref?.isVaultEntry == true }
+            return requireNotNull(vm.state.value.directory).ref.provider
+        }
+        fun lock(mount: String) {
+            compose.runOnUiThread { vm.lockFileVaults(mount) }
+            awaitCondition("Cryptomator locked", 10_000) {
+                mount !in vm.unlockedFileVaults.value && vm.state.value.directory?.ref?.isVaultEntry != true
+            }
+        }
+        prompt()
+        compose.onNode(hasSetTextAction() and hasText("Confirm password")).performTextInput("test passphrase")
+        val created = mount("Create")
+        try {
+            assertTrue(backing.resolve("vault.cryptomator").isFile)
+            assertFalse(backing.resolve("gocryptfs.conf").exists())
+        } finally { lock(created) }
+        prompt()
+        compose.onNodeWithText("Confirm password").assertDoesNotExist()
+        lock(mount("Unlock"))
+    }
+
     @Test fun moveFromVaultSelectionToAnotherVaultSubfolder() {
         awaitListing()
         val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }

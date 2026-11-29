@@ -41,9 +41,8 @@ class StoredProcedureTransferTest {
         val transfer = harness.viewModel.transfer
         val file = File(harness.directory, "settings.json")
         val units = setOf("procedures.saved", "bookmarks.home")
-        var exported = false
-        transfer.export(Uri.fromFile(file), units, withPasswords = false) { exported = it }
-        assertTrue(harness.awaitUntil { exported })
+        val document = runBlocking { transfer.createExportDocument(units, withPasswords = false) }
+        file.writeText(TransferCodec.encode(document))
         assertTrue(requireNotNull(TransferCodec.decode(file.readText())).values.containsKey("procedures.saved"))
         runBlocking { harness.graph.procedures.remove(procedure.id) }
         harness.viewModel.bookmarks.remove(bookmark, BookmarkList.HOME)

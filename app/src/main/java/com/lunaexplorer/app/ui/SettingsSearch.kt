@@ -20,20 +20,27 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.data.SettingsRegistry
 import com.lunaexplorer.app.model.*
+import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.ViewerAdvertising
+import com.lunaexplorer.app.storage.VaultKind
 
-internal enum class FileSettingsDetail(val title: String) {
-    MEDIA("Media categories"), DEFAULTS("Default apps"), FOLDERS("Per-folder display settings")
+internal enum class SettingsDetail(val title: String, val page: SettingsPage) {
+    MEDIA("Media categories", SettingsPage.FILES),
+    DEFAULTS("Default apps", SettingsPage.FILES),
+    FOLDERS("Per-folder display settings", SettingsPage.FILES),
 }
 
 internal data class SettingsLocation(
     val page: SettingsPage? = null,
     val network: NetworkKind? = null,
-    val detail: FileSettingsDetail? = null,
+    val detail: SettingsDetail? = null,
     val exportCategory: String? = null,
+    val vaultKind: VaultKind? = null,
+    val vaultFormat: VaultFormat? = null,
+    val networkCredentials: Boolean = false,
 ) {
     val path = if (exportCategory != null) "Export › $exportCategory"
-        else listOfNotNull(page?.title, network?.title, detail?.title).joinToString(" › ")
+        else listOfNotNull(page?.title, network?.title, vaultFormat?.title, vaultKind?.storageName, detail?.title).joinToString(" › ")
 }
 
 internal data class SettingsHit(
@@ -53,13 +60,17 @@ private fun searchText(text: String) = text.lowercase().replace("colour", "color
 private val settingsIndex by lazy {
     buildList<SettingsHit> {
         fun addHit(page: SettingsPage, title: String, anchor: String = title, keywords: String = "",
-            network: NetworkKind? = null, detail: FileSettingsDetail? = null, exportCategory: String? = null) {
-            add(SettingsHit(title, SettingsLocation(page, network, detail, exportCategory), anchor, keywords))
+            network: NetworkKind? = null, detail: SettingsDetail? = null, exportCategory: String? = null, vaultKind: VaultKind? = null,
+            vaultFormat: VaultFormat? = vaultKind?.format) {
+            add(SettingsHit(title, SettingsLocation(page, network, detail, exportCategory, vaultKind, vaultFormat), anchor, keywords))
         }
 
-        for (page in SettingsPage.entries) addHit(page, page.title,
-            keywords = if (page == SettingsPage.VAULTS) "encrypted gocryptfs" else "")
-        for (detail in FileSettingsDetail.entries) addHit(SettingsPage.FILES, detail.title, detail = detail)
+        for (page in SettingsPage.entries) addHit(page, page.title, keywords = when (page) {
+            SettingsPage.VAULTS -> "encrypted gocryptfs Cryptomator"
+            SettingsPage.SIDEBAR -> "drawer navigation"
+            else -> ""
+        })
+        for (detail in SettingsDetail.entries) addHit(detail.page, detail.title, detail = detail)
         for (kind in NetworkKind.entries) {
             addHit(SettingsPage.NETWORK, kind.title, network = kind)
             if (kind != NetworkKind.SSH) addHit(SettingsPage.NETWORK, "Network thumbnails",
@@ -70,16 +81,28 @@ private val settingsIndex by lazy {
                 network = kind)
         }
         addHit(SettingsPage.NETWORK, "Clear cached lists", "Cached lists", "cache", NetworkKind.B2)
+        addHit(SettingsPage.VAULTS, "Remembered vaults", keywords = "vault hub credentials gocryptfs Cryptomator")
+        addHit(SettingsPage.VAULTS, "Cryptomator", anchor = "Storage", vaultFormat = VaultFormat.CRYPTOMATOR)
+        for (kind in VaultKind.entries) {
+            val remote = kind == VaultKind.WEBDAV || kind == VaultKind.S3
+            val title = if (kind == VaultKind.GOCRYPTFS) kind.formatName else kind.storageName
+            addHit(SettingsPage.VAULTS, title, anchor = if (remote) "Cryptomator vault" else title,
+                vaultKind = kind.takeIf { remote }, vaultFormat = kind.format.takeIf { it == VaultFormat.CRYPTOMATOR },
+                keywords = "${kind.displayName} open unlock create encrypted vault password")
+        }
+        addHit(SettingsPage.VAULTS, "Remembered certificate approvals", vaultKind = VaultKind.WEBDAV,
+            keywords = "Cryptomator HTTPS TLS trust forget fingerprint")
         addHit(SettingsPage.NETWORK, "Deleting on B2", "Deleting",
             VersionedDelete.entries.joinToString(" ") { it.label }, NetworkKind.B2)
-        addHit(SettingsPage.NETWORK, "Lock behind biometrics or device credential", keywords = "network credential vault fingerprint PIN")
-        addHit(SettingsPage.VAULTS, "Vault thumbnails", keywords = "optional gocryptfs previews")
-        addHit(SettingsPage.VAULTS, "Forget saved vault passwords", keywords = "gocryptfs credentials fingerprint")
+        addHit(SettingsPage.CREDENTIALS, "Manage network credentials", keywords = "SMB B2 FTP SSH keys passwords")
+        addHit(SettingsPage.CREDENTIALS, "Manage vault credentials", keywords = "Cryptomator gocryptfs WebDAV S3 passwords")
+        addHit(SettingsPage.CREDENTIALS, "Discard the vault", keywords = "clear credentials")
+        addHit(SettingsPage.VAULTS, "Vault thumbnails", keywords = "optional gocryptfs Cryptomator previews")
         addHit(SettingsPage.ACCESS, "Turn on full access", keywords = "storage permission")
         addHit(SettingsPage.ACCESS, "Add a location", keywords = "storage grant")
         addHit(SettingsPage.TRANSFER, "Export settings", anchor = "Export", keywords = "backup settings file")
         addHit(SettingsPage.TRANSFER, "Import settings", anchor = "Import",
-            keywords = "restore backup settings file credentials gocryptfs " +
+            keywords = "restore backup settings file credentials gocryptfs Cryptomator " +
                 SettingsRegistry.units.filter { it.sensitive }.joinToString(" ") { it.label })
         addHit(SettingsPage.ABOUT, "Reset all settings")
         addHit(SettingsPage.LOGS, "View log")
@@ -88,23 +111,23 @@ private val settingsIndex by lazy {
         for (unit in SettingsRegistry.units) {
             if (unit.sensitive || unit.page == "Bookmarks") {
                 addHit(SettingsPage.TRANSFER, unit.label, exportCategory = unit.page, keywords = when (unit.page) {
-                    "Vaults" -> "gocryptfs encrypted vault credentials"
+                    "Vaults" -> "gocryptfs Cryptomator encrypted vault credentials"
                     "Network" -> "network account credentials"
                     else -> ""
                 })
                 continue
             }
             val detail = when (unit.page) {
-                "Media categories" -> FileSettingsDetail.MEDIA
-                "Default apps" -> FileSettingsDetail.DEFAULTS
+                "Media categories" -> SettingsDetail.MEDIA
+                "Default apps" -> SettingsDetail.DEFAULTS
                 else -> null
             }
             val page = when {
-                detail != null -> SettingsPage.FILES
+                detail != null -> detail.page
                 unit.page == "Subtitles" -> SettingsPage.PLAYER
                 else -> SettingsPage.entries.firstOrNull { it.title == unit.page } ?: continue
             }
-            if (page == SettingsPage.NETWORK || unit.id == "files.folderViews") continue
+            if (page == SettingsPage.NETWORK || unit.id == "files.folderViews" || unit.id == "network.webDavCertificates") continue
             val title = when (unit.id) {
                 "files.vaultThumbnailsMaxMb" -> "Maximum vault file size (MB)"
                 "subtitles.enabled" -> "Custom appearance"
@@ -125,13 +148,17 @@ private val settingsIndex by lazy {
                 else -> title
             }
             val keywords = when (unit.id) {
+                "network.vaultLocked" -> "biometrics fingerprint PIN network credentials"
                 "openWith.offerSoundPicker" -> "alarm ringtone notification"
-                "files.vaultLockTimeoutMinutes" -> "gocryptfs automatic background autolock"
-                "files.vaultThumbnailsMaxMb" -> "gocryptfs thumbnails preview limit"
-                "vaults.thumbnailOverrides" -> "gocryptfs thumbnail previews override per vault"
+                "files.vaultLockTimeoutMinutes" -> "gocryptfs Cryptomator automatic background autolock"
+                "files.vaultThumbnailsMaxMb" -> "gocryptfs Cryptomator thumbnails preview limit"
+                "vaults.thumbnailOverrides" -> "gocryptfs Cryptomator thumbnail previews override per vault"
                 "appearance.theme" -> "dark light follow system"
                 "appearance.accentSeed" -> "custom hex hue saturation lightness"
                 "appearance.syntaxScheme" -> SyntaxScheme.entries.joinToString(" ") { it.label }
+                "home.tools", "sidebar.tools" -> HomeTool.entries.joinToString(" ", prefix = "reorder hide show ") { it.label }
+                "home.categories", "sidebar.categories" -> MediaCategory.entries.joinToString(" ", prefix = "reorder hide show ") { it.label }
+                "sidebar.recentCount" -> "recents count history"
                 "files.view" -> ViewMode.entries.joinToString(" ") { it.label }
                 "files.sort" -> SortOrder.entries.joinToString(" ") { it.label }
                 "files.dropAction" -> DropAction.entries.joinToString(" ") { it.label }

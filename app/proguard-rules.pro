@@ -75,6 +75,12 @@
 # account can be authorized.
 -keep class com.backblaze.b2.client.B2StorageClientWebifierImpl$Empty { *; }
 
+# Gson reads and writes the Cryptomator key file through its annotated fields.
+-keep class org.cryptomator.cryptolib.common.MasterkeyFile {
+    public <init>();
+    @com.google.gson.annotations.SerializedName <fields>;
+}
+
 # Shizuku
 # Shizuku starts the helper in a process of its own, finding the class by name and building it by
 # reflection: with a Context where its version offers one, otherwise with nothing.
@@ -99,7 +105,9 @@
 
 # JNI resolves these methods by class and method name.
 -keep class com.lunaexplorer.app.terminal.NativePty { native <methods>; }
+-keep class com.lunaexplorer.app.storage.cryptomator.LocalVaultFd { native <methods>; }
 -keep class com.lunaexplorer.app.storage.gocryptfs.NativeVolume { native <methods>; }
+-keep class com.lunaexplorer.app.ui.LibassNative { native <methods>; }
 
 # The offline terminal calls these methods through the WebView JavaScript bridge.
 -keep class com.lunaexplorer.app.ui.TerminalBridge {

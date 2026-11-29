@@ -15,10 +15,13 @@ import com.lunaexplorer.app.storage.DeviceStorage
 import com.lunaexplorer.app.storage.FileInspector
 import com.lunaexplorer.app.storage.FileVaults
 import com.lunaexplorer.app.storage.FileVaultPasswords
+import com.lunaexplorer.app.storage.RemoteVaultCredentials
+import com.lunaexplorer.app.storage.RememberedVaults
 import com.lunaexplorer.app.storage.IncomingStorageProvider
 import com.lunaexplorer.app.storage.KeystoreVaultKeys
 import com.lunaexplorer.app.storage.LocalRoot
 import com.lunaexplorer.app.storage.LocalStorageProvider
+import com.lunaexplorer.app.storage.MemoryOperationInputs
 import com.lunaexplorer.app.storage.MediaIndex
 import com.lunaexplorer.app.storage.OpenTargets
 import com.lunaexplorer.app.storage.PathProbe
@@ -29,6 +32,7 @@ import com.lunaexplorer.app.storage.SystemNames
 import com.lunaexplorer.app.storage.SystemProbe
 import com.lunaexplorer.app.storage.ThumbnailLoader
 import com.lunaexplorer.app.storage.VaultShares
+import com.lunaexplorer.app.storage.VaultSubtitleInputs
 import com.lunaexplorer.app.storage.VaultKeys
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.b2.B2Connector
@@ -96,6 +100,8 @@ class AppGraph(
     val insideArchives: ArchiveProvider = ArchiveProvider({ providers }, stagingDirectory = archiveStaging)
     val vault = CredentialVault(File(application.filesDir, "vault/credentials"), vaultKeys)
     internal val fileVaultPasswords = FileVaultPasswords(File(application.noBackupFilesDir, "vault-passwords"), vaultKeys)
+    internal val remoteVaultCredentials = RemoteVaultCredentials(File(application.noBackupFilesDir, "remote-vault-credentials"), vaultKeys)
+    internal val rememberedVaults = RememberedVaults(File(application.noBackupFilesDir, "remembered-vaults"), vaultKeys, fileVaultPasswords, remoteVaultCredentials)
     @Volatile var smbAccounts: List<SmbAccount> = emptyList()
     val smb = SmbStorageProvider(
         accounts = { smbAccounts },
@@ -126,16 +132,27 @@ class AppGraph(
     // [local] stays the plain provider for callers that only map paths; everything that opens files goes through the registry.
     private val assistedLocal = AssistedLocalProvider(local, application.packageName) { shizuku.files }
     internal val clipFiles = ClipFiles(File(application.filesDir, "video-clips"), probe)
-    val providers: ProviderRegistry = ProviderRegistry(listOf(assistedLocal, saf, insideArchives, smb, b2, ftp, sftp, incoming, clipFiles.provider))
+    internal val vaultSubtitleInputs = VaultSubtitleInputs { it in fileVaults.unlocked.value }
+    internal val settingsExportInputs = MemoryOperationInputs("settings-export-inputs", "Settings")
+    val providers: ProviderRegistry = ProviderRegistry(listOf(assistedLocal, saf, insideArchives, smb, b2, ftp, sftp, incoming,
+        clipFiles.provider, vaultSubtitleInputs, settingsExportInputs))
 
     /** Whether Android closes [ref] to file managers (Android/data and Android/obb since Android 11). */
     fun closedToApps(ref: NodeRef): Boolean = assistedLocal.closes(ref)
     val database = LunaDatabase(application)
     val procedures = ProcedureStore(application)
     val procedureScheduler = ProcedureScheduler(application, procedures)
-    val queue = OperationQueue(application, database) { incoming.discardFinishedCopies(database::pendingSources) }
+    val queue = OperationQueue(application, database) {
+        incoming.discardFinishedCopies(database::pendingSources)
+        vaultSubtitleInputs.discardFinished(database::pendingSources)
+        settingsExportInputs.discardFinished(database::pendingSources)
+    }
     internal val vaultShares = VaultShares(application, providers)
-    val fileVaults = FileVaults(providers, { id -> vaultShares.revokeMount(id); queue.closeVault(id) }, VaultNotifications(application)::post,
+    val fileVaults: FileVaults = FileVaults(providers, { id ->
+        vaultSubtitleInputs.revoke(id)
+        vaultShares.revokeMount(id)
+        queue.closeVault(id)
+    }, VaultNotifications(application)::post,
         alarm = VaultTimeoutAlarm(application))
     val archives = ArchiveEngine(providers, stagingDirectory = archiveStaging)
     val engine = OperationEngine(providers, archives = archives)

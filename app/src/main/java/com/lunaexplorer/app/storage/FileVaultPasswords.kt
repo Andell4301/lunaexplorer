@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.storage
 
+import com.lunaexplorer.app.storage.cryptomator.cryptomatorPasswordDigest
 import com.lunaexplorer.app.storage.gocryptfs.gocryptfsConfigDigest
 import kotlinx.serialization.Serializable
 import java.io.DataInputStream
@@ -22,6 +23,11 @@ internal fun vaultPasswordFolderId(canonicalPath: String): String? = try {
     sha256(canonicalPath.encodeToByteArray(throwOnInvalidSequence = true)).toHexString()
 } catch (_: CharacterCodingException) { null }
 
+private fun cryptomatorFolder(folder: File): Boolean =
+    !Files.isRegularFile(folder.resolve("gocryptfs.conf").toPath(), NOFOLLOW_LINKS) &&
+        Files.isRegularFile(folder.resolve("vault.cryptomator").toPath(), NOFOLLOW_LINKS)
+
+private const val CRYPTOMATOR = "cryptomator"
 private const val GOCRYPTFS = "gocryptfs"
 private const val MAX_PASSWORD = 1 shl 20
 private val DIGEST_HEX = Regex("[0-9a-f]{64}")
@@ -29,7 +35,7 @@ private val DIGEST_HEX = Regex("[0-9a-f]{64}")
 @Serializable
 data class VaultPasswordTransfer(val format: String, val folderId: String, val configDigest: String, val password: String) {
     fun valid(): Boolean {
-        if (format != GOCRYPTFS || !DIGEST_HEX.matches(folderId) || !DIGEST_HEX.matches(configDigest) ||
+        if (format !in setOf(GOCRYPTFS, CRYPTOMATOR) || !DIGEST_HEX.matches(folderId) || !DIGEST_HEX.matches(configDigest) ||
             password.length !in 1..MAX_PASSWORD) return false
         val bytes = try { password.encodeToByteArray(throwOnInvalidSequence = true) }
         catch (_: CharacterCodingException) { return false }
@@ -42,19 +48,22 @@ data class VaultPasswordTransfer(val format: String, val folderId: String, val c
 internal class VaultPasswordImportException(val imported: Int, cause: IOException) :
     IOException("Imported $imported vault passwords before the write failed", cause)
 
-internal class SavedFileVaultPassword(val password: ByteArray, val configDigest: ByteArray) {
+internal class SavedFileVaultPassword(val password: ByteArray, val configDigest: ByteArray, val format: String = GOCRYPTFS) {
     fun matchesConfig(contents: ByteArray): Boolean = MessageDigest.isEqual(configDigest, sha256(contents))
 }
 
 internal class FileVaultPasswords(
     private val directory: File,
     private val keys: VaultKeys,
-    private val currentConfig: (File) -> ByteArray = ::gocryptfsConfigDigest,
+    private val currentConfig: (File) -> ByteArray = { if (cryptomatorFolder(it)) cryptomatorPasswordDigest(it) else gocryptfsConfigDigest(it) },
 ) {
     private fun record(backing: File): File = File(directory,
         requireNotNull(vaultPasswordFolderId(backing.canonicalPath)) { "Invalid vault folder" })
 
     @Synchronized fun hasSaved(backing: File): Boolean = Files.isRegularFile(record(backing).toPath(), NOFOLLOW_LINKS)
+
+    @Synchronized fun hasSavedAt(canonicalPath: String): Boolean =
+        Files.isRegularFile(File(directory, requireNotNull(vaultPasswordFolderId(canonicalPath))).toPath(), NOFOLLOW_LINKS)
 
     @Synchronized fun hasAny(includeStaged: Boolean = true): Boolean = directory.list()?.any {
         if (includeStaged) recordId(it) != null else DIGEST_HEX.matches(it)
@@ -66,15 +75,15 @@ internal class FileVaultPasswords(
         val file = record(folder)
         val config = sha256(configContents)
         checkConfig(folder, config)
-        val staging = stage(file, config, password)
+        val staging = stage(file, config, password, if (cryptomatorFolder(folder)) CRYPTOMATOR else GOCRYPTFS)
         try { publish(staging, file) } finally { Files.deleteIfExists(staging) }
     }
 
-    private fun stage(file: File, config: ByteArray, password: ByteArray): Path {
-        val bytes = withCipher(Cipher.ENCRYPT_MODE, null, file, config) { cipher ->
+    private fun stage(file: File, config: ByteArray, password: ByteArray, format: String): Path {
+        val bytes = withCipher(Cipher.ENCRYPT_MODE, null, file, config, format) { cipher ->
             val iv = cipher.iv
             check(iv.size == IV_BYTES) { "Invalid vault cipher" }
-            byteArrayOf(VERSION.toByte()) + config + iv + cipher.doFinal(password)
+            byteArrayOf(if (format == GOCRYPTFS) 1 else 2) + config + iv + cipher.doFinal(password)
         }
         Files.createDirectories(directory.toPath())
         val staging = Files.createTempFile(directory.toPath(), file.name + "-", ".writing")
@@ -105,25 +114,32 @@ internal class FileVaultPasswords(
         Files.newByteChannel(file.toPath(), StandardOpenOption.READ, NOFOLLOW_LINKS).use { channel ->
             val input = DataInputStream(Channels.newInputStream(channel))
             val length = channel.size()
-            if (length !in (HEADER + TAG_BYTES + 1L)..(HEADER + TAG_BYTES + MAX_PASSWORD.toLong()) ||
-                input.read() != VERSION) throw IOException("Invalid saved vault password")
+            if (length !in (HEADER + TAG_BYTES + 1L)..(HEADER + TAG_BYTES + MAX_PASSWORD.toLong())) throw IOException("Invalid saved vault password")
+            val format = when (input.read()) {
+                1 -> GOCRYPTFS
+                2 -> CRYPTOMATOR
+                else -> throw IOException("Invalid saved vault password")
+            }
             val config = ByteArray(DIGEST_BYTES).also(input::readFully)
             if (backing != null) checkConfig(backing, config)
             val iv = ByteArray(IV_BYTES).also(input::readFully)
             val ciphertext = ByteArray(length.toInt() - HEADER).also(input::readFully)
             if (input.read() != -1) throw IOException("Invalid saved vault password")
-            return SavedFileVaultPassword(withCipher(Cipher.DECRYPT_MODE, iv, file, config) { it.doFinal(ciphertext) }, config)
+            return SavedFileVaultPassword(withCipher(Cipher.DECRYPT_MODE, iv, file, config, format) { it.doFinal(ciphertext) }, config, format)
         }
     }
 
-    @Synchronized fun exportCredentials(): List<VaultPasswordTransfer> {
+    @Synchronized fun exportCredentials(locations: List<RememberedVault>? = null): List<VaultPasswordTransfer> {
         if (!directory.exists()) return emptyList()
         val files = directory.listFiles() ?: throw IOException("Cannot read saved vault passwords")
-        return files.filter { DIGEST_HEX.matches(it.name) }.sortedBy { it.name }.map { file ->
+        val included = locations?.filter { it.local }?.groupBy { vaultPasswordFolderId(it.path) }
+        return files.filter { DIGEST_HEX.matches(it.name) && (included == null || it.name in included) }.sortedBy { it.name }.mapNotNull { file ->
             val saved = readRecord(file)
             try {
-                VaultPasswordTransfer(GOCRYPTFS, file.name, saved.configDigest.toHexString(),
-                    saved.password.decodeToString(throwOnInvalidSequence = true))
+                VaultPasswordTransfer(saved.format, file.name, saved.configDigest.toHexString(),
+                    saved.password.decodeToString(throwOnInvalidSequence = true)).takeIf { transfer ->
+                    included == null || included[file.name].orEmpty().any { it.matches(transfer) }
+                }
             } finally { saved.password.fill(0) }
         }
     }
@@ -137,7 +153,7 @@ internal class FileVaultPasswords(
             for (record in records) {
                 val file = File(directory, record.folderId)
                 val password = record.password.encodeToByteArray(throwOnInvalidSequence = true)
-                try { staged.add(stage(file, record.configDigest.hexToByteArray(), password) to file) }
+                try { staged.add(stage(file, record.configDigest.hexToByteArray(), password, record.format) to file) }
                 finally { password.fill(0) }
             }
             for ((staging, file) in staged) {
@@ -155,9 +171,9 @@ internal class FileVaultPasswords(
         if (!MessageDigest.isEqual(config, currentConfig(folder))) throw IOException("Vault configuration changed. Enter the vault password.")
     }
 
-    private fun <T> withCipher(mode: Int, iv: ByteArray?, file: File, config: ByteArray, block: (Cipher) -> T): T = try {
+    private fun <T> withCipher(mode: Int, iv: ByteArray?, file: File, config: ByteArray, format: String, block: (Cipher) -> T): T = try {
         val cipher = keys.cipher(mode, locked = true, iv = iv)
-        cipher.updateAAD(DOMAIN + file.name.toByteArray(Charsets.US_ASCII) + config)
+        cipher.updateAAD((if (format == GOCRYPTFS) DOMAIN else CRYPTOMATOR_DOMAIN) + file.name.toByteArray(Charsets.US_ASCII) + config)
         block(cipher)
     } catch (error: Exception) {
         if (keys.needsPerson(error)) throw VaultLocked()
@@ -165,6 +181,20 @@ internal class FileVaultPasswords(
     }
 
     @Synchronized fun forget(backing: File) = removeRecords(record(backing).name)
+
+    @Synchronized fun snapshot(canonicalPath: String): () -> Unit {
+        val file = VaultRecordFile(File(directory, requireNotNull(vaultPasswordFolderId(canonicalPath))))
+        val previous = file.read()
+        return {
+            synchronized(this) {
+                if (!previous.contentEquals(file.read())) {
+                    if (previous == null) file.delete() else file.write(previous)
+                }
+            }
+        }
+    }
+
+    @Synchronized fun forgetAt(canonicalPath: String) = removeRecords(requireNotNull(vaultPasswordFolderId(canonicalPath)))
 
     @Synchronized fun forgetAll() = removeRecords(null)
 
@@ -182,7 +212,7 @@ internal class FileVaultPasswords(
 
     private companion object {
         val DOMAIN = "luna.filevault.password.v1".toByteArray(Charsets.US_ASCII)
-        const val VERSION = 1
+        val CRYPTOMATOR_DOMAIN = "luna.filevault.cryptomator.password.v1".toByteArray(Charsets.US_ASCII)
         const val DIGEST_BYTES = 32
         const val IV_BYTES = 12
         const val TAG_BYTES = 16

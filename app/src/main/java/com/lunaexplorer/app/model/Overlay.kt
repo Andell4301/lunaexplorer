@@ -20,11 +20,21 @@ sealed interface Overlay {
     data object ViewOptions : Overlay
     data class Terminal(val directory: NodeRef? = null, val entries: List<Entry> = emptyList()) : Overlay
     data object Settings : Overlay
+    data object HomeSettings : Overlay
+    data object SidebarSettings : Overlay
+    data object VaultSettings : Overlay
+    data object CredentialSettings : Overlay
+    data class ManageVaults(val fromCredentialSettings: Boolean = false) : Overlay
+    data object VaultHub : Overlay
+    data class OpenLocalVault(val folder: Entry, val cryptomator: Boolean) : Overlay
     data object Queue : Overlay
     data class Overwrite(val operationId: String, val policy: ConflictPolicy, val inVault: Boolean = false) : Overlay
     data class EditBookmark(val bookmark: Bookmark, val list: BookmarkList) : Overlay
     data class AddBookmark(val proposal: Bookmark, val list: BookmarkList = BookmarkList.SIDEBAR) : Overlay
-    data class OpenBookmarkedVault(val folder: Entry) : Overlay
+    data class OpenBookmarkedVault(val folder: Entry, val remembered: Boolean = false, val cryptomator: Boolean? = null, val title: String? = null) : Overlay
+    data class RemoteVaultLogin(val target: Destination.RemoteVault, val remembered: Boolean = false, val account: String = "", val title: String? = null) : Overlay {
+        override fun toString() = "RemoteVaultLogin"
+    }
     data class Properties(val entries: List<Entry>) : Overlay
     data class Viewer(val entry: Entry, val kind: ViewerKind) : Overlay
     data class Package(val entry: Entry) : Overlay

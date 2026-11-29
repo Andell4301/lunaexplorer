@@ -41,7 +41,7 @@ class TransferAccountEditorTest {
     private var open by mutableStateOf(true)
     private var prompts = 0
     private var prove = true
-    private val actions = LunaActions({}, { _, _ -> }, { _, _, _ -> }, {}, {}, {},
+    private val actions = LunaActions({}, { null }, { _, _, _ -> }, {}, {}, {},
         unlockVault = { done -> prompts++; if (prove) harness.vaultKeys.personPresent = true; done(prove) })
 
     private fun edit(account: TransferAccount, isNew: Boolean) {
@@ -52,6 +52,18 @@ class TransferAccountEditorTest {
     }
 
     private fun field(label: String) = compose.onNode(hasText(label) and hasSetTextAction())
+
+    @Test fun `forgetting a server login removes the password key and passphrase and keeps the trusted host`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        assertNull(harness.viewModel.servers.save(held, TransferCredentials(password = "password", privateKey = "private", passphrase = "passphrase")))
+        edit(held, isNew = false)
+        compose.onNodeWithText("Forget saved credential").performScrollTo().performClick()
+        compose.onNodeWithText("Forget").performClick()
+        compose.onNodeWithText("Forget saved credential").assertDoesNotExist()
+        assertEquals(emptyMap<String, TransferCredentials>(), harness.viewModel.vault.secrets.value?.transferCredentials)
+        assertEquals(held, harness.state.transferAccounts.single())
+        assertTrue(open)
+    }
 
     @Test fun `SFTP requires explicit host key acceptance before saving`() {
         edit(held.copy(id = "new", hostKeyFingerprint = ""), true)

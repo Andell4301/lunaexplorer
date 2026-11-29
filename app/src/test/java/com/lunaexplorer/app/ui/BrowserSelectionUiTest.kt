@@ -1,7 +1,10 @@
 package com.lunaexplorer.app.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import org.junit.Assert.assertEquals
@@ -9,6 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -70,6 +74,24 @@ class BrowserSelectionUiTest : RobolectricBrowserUiTest() {
         }
         compose.onNodeWithText("Look inside").performScrollTo().assertIsNotEnabled()
         compose.onNodeWithText("Go to location").performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun sharingSelectedFilesOpensOneChooserForBoth() {
+        awaitListing()
+        compose.onNodeWithContentDescription("Select beta.txt").performClick()
+        compose.onNodeWithContentDescription("Select alpha").performClick()
+        compose.onNodeWithText("Share").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Deselect alpha").performClick()
+        compose.onNodeWithContentDescription("Select gamma.txt").performClick()
+        compose.onNodeWithText("Share").assertIsEnabled().performClick()
+
+        val activity = shadowOf(compose.activity)
+        awaitCondition("Share chooser", 10_000) { activity.peekNextStartedActivity()?.action == Intent.ACTION_CHOOSER }
+        val send = requireNotNull(IntentCompat.getParcelableExtra(activity.nextStartedActivity, Intent.EXTRA_INTENT, Intent::class.java))
+        assertEquals(Intent.ACTION_SEND_MULTIPLE, send.action)
+        val files = requireNotNull(IntentCompat.getParcelableArrayListExtra(send, Intent.EXTRA_STREAM, Uri::class.java))
+        assertEquals(2, files.distinct().size)
     }
 
     @Test

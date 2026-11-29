@@ -2,10 +2,13 @@ package com.lunaexplorer.app.storage
 
 import android.graphics.Bitmap
 import android.net.Uri
+import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.StorageProvider
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.runBlocking
@@ -22,6 +25,43 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [35])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class VaultThumbnailTest {
+    @Test fun `remote vault image passes reuse one handle with the smaller ciphertext allowance`() = runBlocking {
+        val memory = MemoryStorageProvider("vault-remote")
+        val ref = memory.file(memory.root, "private.png", "")
+        val bitmap = Bitmap.createBitmap(5, 3, Bitmap.Config.ARGB_8888)
+        val bytes = ByteArrayOutputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            out.toByteArray()
+        }
+        val size = bytes.size.toLong()
+        val entry = memory.stat(ref).copy(size = size, mimeType = "image/png")
+        val budgets = mutableListOf<ReadBudget>()
+        var unbudgeted = 0
+        val provider = object : StorageProvider by memory, BudgetedReads {
+            override val features = setOf(Feature.NETWORK, Feature.RANGE_READ)
+            override suspend fun stat(ref: NodeRef): Entry { unbudgeted++; return entry }
+            override suspend fun openChannel(ref: NodeRef) = SeekableInMemoryByteChannel(bytes).also { unbudgeted++ }
+            override suspend fun openRead(ref: NodeRef) = bytes.inputStream().also { unbudgeted++ }
+            override suspend fun openRead(ref: NodeRef, budget: ReadBudget) = error("Expected seekable image access")
+            override suspend fun openChannel(ref: NodeRef, budget: ReadBudget): SeekableInMemoryByteChannel {
+                budgets += budget
+                budget.read(bytes.size) { allowed -> check(allowed == bytes.size); allowed }
+                return SeekableInMemoryByteChannel(bytes)
+            }
+        }
+        val loader = ThumbnailLoader(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider)))
+        assertNull(loader.load(entry, 32, networkBudget = 0, vaultLimit = size * 2))
+        assertTrue(budgets.isEmpty())
+        for ((network, vault) in listOf(size to size * 2, size * 2 to size)) {
+            assertNotNull(loader.load(entry, 32, networkBudget = network, vaultLimit = vault))
+            assertEquals(size, budgets.single().max)
+            budgets.clear()
+        }
+        assertNotNull(loader.load(entry, 32, networkBudget = size * 2, vaultLimit = size * 2))
+        assertEquals(0, unbudgeted)
+        assertNull(loader.cached(entry, 32))
+    }
+
     @Test fun `vault previews honor current size and bypass the system provider and shared cache`() = runBlocking {
         val memory = MemoryStorageProvider("vault-test")
         val ref = memory.file(memory.root, "private.png", "")

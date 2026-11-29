@@ -69,9 +69,15 @@ private fun ExportTree(
 ) {
     val defaults by viewModel.transfer.openDefaults.collectAsState()
     val hasVaultPasswords by viewModel.transfer.hasVaultPasswords.collectAsState()
-    val source = remember(state, defaults, hasVaultPasswords) { viewModel.transfer.snapshot() }
+    val hasRememberedVaults by viewModel.transfer.hasRememberedVaults.collectAsState()
+    val hasRemoteVaultCredentials by viewModel.transfer.hasRemoteVaultCredentials.collectAsState()
+    val source = remember(state, defaults, hasVaultPasswords, hasRememberedVaults, hasRemoteVaultCredentials) {
+        viewModel.transfer.snapshot()
+    }
     val scope = rememberCoroutineScope()
     var authenticating by remember { mutableStateOf(false) }
+    var choosingFolder by remember { mutableStateOf(false) }
+    var writingToFolder by remember { mutableStateOf(false) }
     // Sensitive units read as null while the vault is closed, so offer them whenever there are
     // accounts and a vault that can carry their passwords.
     val available = remember(source) {
@@ -87,11 +93,26 @@ private fun ExportTree(
         mutableStateOf(available.filterNot { it.sensitive }.map { it.id }.toSet())
     }
     var page by rememberSaveable(initialCategory) { mutableStateOf(initialCategory) }
+    val selectedSecrets = chosen.intersect(secretIds)
+    val carryingSecrets = selectedSecrets.isNotEmpty()
+    val canExport = chosen.isNotEmpty() && !authenticating && !writingToFolder
+
+    fun confirmExport(write: (Set<String>, Boolean) -> Unit) {
+        val selection = chosen.toSet()
+        if (!carryingSecrets) {
+            write(selection, false)
+            return
+        }
+        authenticating = true
+        actions.unlockVault { allowed ->
+            authenticating = false
+            if (scope.isActive && allowed && viewModel.transfer.unlockForExport(selection)) write(selection, true)
+        }
+    }
 
     val pages = remember(available) { SettingsRegistry.pages.filter { p -> available.any { it.page == p } } }
     val open = page
 
-    // The file picker outlives this composable, so watch the export counter instead of awaiting it.
     val exports by viewModel.transfer.exported.collectAsState()
     val started = rememberSaveable { exports }
     LaunchedEffect(exports) { if (exports != started) onClose() }
@@ -114,29 +135,21 @@ private fun ExportTree(
                     })
             }
             Spacer(Modifier.height(16.dp))
-            val carryingSecrets = chosen.any { it in secretIds }
             Button(
-                onClick = {
-                    val selection = chosen.toSet()
-                    val write = { withPasswords: Boolean ->
-                        viewModel.transfer.prepareExport(selection, withPasswords)
-                        actions.saveSettings(suggestedName())
-                    }
-                    if (!carryingSecrets) write(false)
-                    else {
-                        authenticating = true
-                        actions.unlockVault { allowed ->
-                            authenticating = false
-                            if (scope.isActive && allowed && viewModel.transfer.unlockForExport(selection)) write(true)
-                        }
-                    }
-                },
-                enabled = chosen.isNotEmpty() && !authenticating,
+                onClick = { choosingFolder = true },
+                enabled = canExport,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text(if (carryingSecrets) "Confirm and export ${chosen.size}" else "Export ${chosen.size}") }
+            ) {
+                Text(when {
+                    writingToFolder -> "Exporting…"
+                    carryingSecrets -> "Confirm and export ${chosen.size}"
+                    else -> "Export ${chosen.size}"
+                })
+            }
             if (carryingSecrets) {
                 Spacer(Modifier.height(6.dp))
-                Text("Includes stored passwords, in a file anything can read.",
+                val included = if (selectedSecrets.singleOrNull() == REMEMBERED_VAULTS) "remembered vault locations" else "stored passwords"
+                Text("Includes $included, in a file anything can read.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
             if (proved) {
@@ -167,6 +180,18 @@ private fun ExportTree(
             Spacer(Modifier.height(24.dp))
         }
     }
+    if (choosingFolder) {
+        FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = { choosingFolder = false },
+            deviceOnly = true) { folder, _ ->
+            choosingFolder = false
+            confirmExport { selection, withPasswords ->
+                writingToFolder = true
+                viewModel.transfer.exportToFolder(folder.ref, suggestedName(), selection, withPasswords) {
+                    writingToFolder = false
+                }
+            }
+        }
+    }
 }
 
 private fun describe(value: JsonElement?): String {
@@ -182,7 +207,9 @@ private fun suggestedName(): String {
 @Composable
 private fun ImportTree(preview: TransferPreview, viewModel: BrowserViewModel, actions: LunaActions, onClose: () -> Unit) {
     var chosen by rememberSaveable { mutableStateOf(preview.suggested) }
-    var dropped by rememberSaveable { mutableStateOf(mapOf<String, Set<String>>()) }
+    var dropped by rememberSaveable { mutableStateOf(preview.rows.associate { row ->
+        row.id to row.items.filter { it.refusal.isNotEmpty() }.map { it.key }.toSet()
+    }.filterValues { it.isNotEmpty() }) }
     var page by rememberSaveable { mutableStateOf<String?>(null) }
     var onlyChanges by rememberSaveable { mutableStateOf(false) }
     var onlyWarnings by rememberSaveable { mutableStateOf(false) }
@@ -190,7 +217,7 @@ private fun ImportTree(preview: TransferPreview, viewModel: BrowserViewModel, ac
     val shown = remember(preview, onlyChanges, onlyWarnings) {
         preview.rows.filter {
             (!onlyChanges || it.verdict != TransferVerdict.IDENTICAL) &&
-                (!onlyWarnings || it.missing.isNotEmpty() || !it.usable)
+                (!onlyWarnings || it.hasWarning)
         }
     }
     val open = page
@@ -228,7 +255,7 @@ private fun ImportTree(preview: TransferPreview, viewModel: BrowserViewModel, ac
                 val usableIds = here.filter { it.usable }.map { it.id }
                 PageRow(
                     name, usableIds.count { it in chosen }, usableIds.size,
-                    warnings = here.count { it.missing.isNotEmpty() || !it.usable },
+                    warnings = here.count { it.hasWarning },
                     onOpen = { page = name },
                     onToggle = { on -> chosen = if (on) chosen + usableIds else chosen - usableIds.toSet() },
                 )
@@ -355,9 +382,10 @@ private fun ImportRow(
         if (open) {
             row.items.forEach { item ->
                 Row(Modifier.fillMaxWidth().padding(start = 32.dp).heightIn(min = 48.dp)
-                    .combinedClickable(onClick = { onItem(item.key, item.key in excluded) }, role = Role.Checkbox),
+                    .combinedClickable(enabled = item.refusal.isEmpty(),
+                        onClick = { onItem(item.key, item.key in excluded) }, role = Role.Checkbox),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = item.key !in excluded,
+                    Checkbox(checked = item.key !in excluded, enabled = item.refusal.isEmpty(),
                         onCheckedChange = { keep -> onItem(item.key, keep) })
                     Column(Modifier.weight(1f)) {
                         Text(item.label, style = MaterialTheme.typography.bodyMedium,
@@ -369,6 +397,10 @@ private fun ImportRow(
                         }
                         if (item.missing) {
                             Text("Not on this device", style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error)
+                        }
+                        if (item.refusal.isNotEmpty()) {
+                            Text(item.refusal, style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error)
                         }
                     }

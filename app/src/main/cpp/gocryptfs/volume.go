@@ -7,6 +7,7 @@ package main
 import "C"
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/cgo"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -46,12 +48,29 @@ func openBacking(path string) (int, error) {
 	return unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 }
 
+func unlockMasterKey(cfg *configfile.ConfFile, password []byte) ([]byte, error) {
+	if cfg.IsFeatureFlagSet(configfile.FlagFIDO2) {
+		return nil, syscall.ENOTSUP
+	}
+	master, _, err := cfg.DecryptMasterKey(password, false)
+	if err != nil {
+		clear(master)
+		return nil, syscall.EACCES
+	}
+	if len(master) != cryptocore.KeyLen {
+		clear(master)
+		return nil, syscall.EINVAL
+	}
+	return master, nil
+}
+
 func openVolume(path string, password []byte, create bool) (*volume, error) {
 	fd, err := openBacking(path)
 	if err != nil {
 		return nil, err
 	}
-	dir := os.NewFile(uintptr(fd), "")
+	// JNI lends the path bytes only for the mount call.
+	dir := os.NewFile(uintptr(fd), strings.Clone(path))
 	success := false
 	defer func() {
 		if !success {
@@ -88,17 +107,11 @@ func openVolume(path string, password []byte, create bool) (*volume, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.IsFeatureFlagSet(configfile.FlagFIDO2) {
-		return nil, syscall.ENOTSUP
-	}
-	master, _, err := cfg.DecryptMasterKey(password, false)
+	master, err := unlockMasterKey(cfg, password)
 	if err != nil {
-		return nil, syscall.EACCES
+		return nil, err
 	}
 	defer clear(master)
-	if len(master) != cryptocore.KeyLen {
-		return nil, syscall.EINVAL
-	}
 	backend, err := cfg.ContentEncryption()
 	if err != nil {
 		return nil, err
@@ -131,6 +144,30 @@ func lv_mount(path string, password []byte, create bool) C.longlong {
 		return errno(err)
 	}
 	return C.longlong(cgo.NewHandle(v))
+}
+
+//export lv_verify_password
+func lv_verify_password(h C.longlong, password []byte) C.longlong {
+	v := cgo.Handle(h).Value().(*volume)
+	fd, err := openBacking(v.dir.Name())
+	if err != nil {
+		return errno(err)
+	}
+	defer unix.Close(fd)
+	current, err := configfile.ReadAt(fd, configfile.ConfDefaultName)
+	if err != nil {
+		return errno(err)
+	}
+	if !bytes.Equal(current, v.config) {
+		return -C.longlong(syscall.ESTALE)
+	}
+	cfg, err := configfile.Parse(configfile.ConfDefaultName, v.config)
+	if err != nil {
+		return errno(err)
+	}
+	master, err := unlockMasterKey(cfg, password)
+	clear(master)
+	return errno(err)
 }
 
 //export lv_config

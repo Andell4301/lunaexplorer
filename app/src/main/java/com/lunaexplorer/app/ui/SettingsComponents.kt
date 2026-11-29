@@ -25,7 +25,7 @@ internal fun ChoiceRow(label: String, selected: Boolean, onSelect: () -> Unit) {
 
 @Composable
 internal fun SettingsLink(title: String, subtitle: String, onOpen: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+    Row(Modifier.fillMaxWidth().settingsSearchAnchor(title).heightIn(min = 56.dp)
         .combinedClickable(onClick = onOpen, role = Role.Button),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {

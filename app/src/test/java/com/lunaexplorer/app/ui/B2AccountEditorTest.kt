@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.ui
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -9,6 +10,10 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -38,7 +43,7 @@ class B2AccountEditorTest {
     private var open by mutableStateOf(true)
     private var prompts = 0
     private var prove = true
-    private val actions = LunaActions({}, { _, _ -> }, { _, _, _ -> }, {}, {}, {},
+    private val actions = LunaActions({}, { null }, { _, _, _ -> }, {}, {}, {},
         unlockVault = { done -> prompts++; if (prove) harness.vaultKeys.personPresent = true; done(prove) })
 
     private fun edit(account: B2Account, isNew: Boolean) {
@@ -46,6 +51,62 @@ class B2AccountEditorTest {
         compose.setContent {
             MaterialTheme { if (open) B2AccountEditor(account, isNew, harness.viewModel, actions) { open = false } }
         }
+    }
+
+    @Test fun `the credential vault edits accounts and forgets only the selected key after authentication`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val vm = harness.viewModel
+        assertEquals(null, vm.b2.save(held, "secret"))
+        vm.vault.write { it.copy(smbPasswords = mapOf(held.id to "other credential")) }
+        assertTrue(vm.vault.setLocked(true))
+        vm.vault.close()
+        harness.vaultKeys.personPresent = false
+        prove = false
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            MaterialTheme { SettingsScreen(state, vm, actions, {}, initialPage = SettingsPage.CREDENTIALS) {} }
+        }
+        compose.onNodeWithText("Manage network credentials").performScrollTo().performClick()
+        assertEquals(1, prompts)
+        compose.onNodeWithText(held.name).assertDoesNotExist()
+        prove = true
+        compose.onNodeWithText("Manage network credentials").performScrollTo().performClick()
+        compose.onNodeWithText(held.name).performScrollTo().performClick()
+        compose.onNodeWithText("Application key").assertExists()
+        compose.onNodeWithText("secret").assertDoesNotExist()
+        compose.onAllNodesWithContentDescription("Back").onLast().performClick()
+        harness.vaultKeys.personPresent = false
+        compose.onNodeWithContentDescription("Forget Cloud").performScrollTo().performClick()
+        compose.onNodeWithText("Forget").performClick()
+        compose.waitUntil(10_000) { vm.vault.secrets.value?.b2Keys?.isEmpty() == true }
+        assertEquals(3, prompts)
+        assertEquals("other credential", vm.vault.secrets.value?.smbPasswords?.get(held.id))
+        assertTrue(harness.state.b2Accounts.contains(held))
+    }
+
+    @Test fun `forgetting the key in the account editor requires authentication and keeps the account`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val vm = harness.viewModel
+        assertEquals(null, vm.b2.save(held, "key"))
+        assertTrue(vm.vault.setLocked(true))
+        vm.vault.close()
+        harness.vaultKeys.personPresent = false
+        prove = false
+        edit(held, isNew = false)
+        fun forget() {
+            compose.onNodeWithText("Forget saved credential").performScrollTo().performClick()
+            compose.onNodeWithText("Forget").performClick()
+        }
+        forget()
+        assertEquals(1, prompts)
+        compose.onNodeWithTag("editorResult").assertExists()
+        prove = true
+        forget()
+        assertEquals(2, prompts)
+        compose.onNodeWithText("Forget saved credential").assertDoesNotExist()
+        assertEquals(emptyMap<String, String>(), vm.vault.secrets.value?.b2Keys)
+        assertTrue(held in harness.state.b2Accounts)
+        assertTrue(open)
     }
 
     @Test fun `a new account cannot be saved without both halves of its key`() {

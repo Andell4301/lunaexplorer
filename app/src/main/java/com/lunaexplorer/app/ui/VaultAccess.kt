@@ -86,11 +86,22 @@ class VaultAccess(
         return true
     }
 
+    internal fun forgetCredential(type: NetworkCredentialType, id: String): String? {
+        openOrWhy()?.let { return it }
+        return write {
+            when (type) {
+                NetworkCredentialType.SMB -> it.copy(smbPasswords = it.smbPasswords - id)
+                NetworkCredentialType.B2 -> it.copy(b2Keys = it.b2Keys - id)
+                NetworkCredentialType.TRANSFER -> it.copy(transferCredentials = it.transferCredentials - id)
+            }
+        }
+    }
+
     suspend fun discard() {
         try {
             withContext(Dispatchers.IO) {
-                synchronized(graph.fileVaultPasswords) {
-                    graph.fileVaultPasswords.forgetAll()
+                synchronized(graph.rememberedVaults) {
+                    graph.rememberedVaults.forgetAll()
                     graph.vault.discard()
                 }
             }
@@ -102,7 +113,7 @@ class VaultAccess(
         DebugLog.i(VAULT) { "Discarded" }
         state.update { it.copy(vaultLocked = false) }
         persist()
-        message("The vault was discarded. Enter each account's password or key again to connect.")
+        message("Credential vault discarded")
     }
 }
 

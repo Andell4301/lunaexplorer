@@ -81,7 +81,8 @@ internal class SubtitleMetadata {
                 appendLine("Layer: ${cue.zIndex}")
                 if (cue.windowColorSet) appendLine("Window color: ${color(cue.windowColor)}")
                 val text = cue.text
-                if (text is Spanned) text.getSpans(0, text.length, Any::class.java).forEach { span ->
+                if (text is Spanned) text.getSpans(0, text.length, Any::class.java).forEach span@{ span ->
+                    if (span is Annotation && span.key == AUTHORED_ASS_CUE) return@span
                     val value = when (span) {
                         is Annotation -> "${span.key}=${span.value}"
                         is StyleSpan -> "style=${span.style}"

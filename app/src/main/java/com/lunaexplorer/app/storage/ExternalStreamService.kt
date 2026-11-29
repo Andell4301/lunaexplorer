@@ -112,26 +112,33 @@ open class ExternalStreamService : Service() {
         private val instances = mutableMapOf<ExternalStreamLeases.Purpose, ExternalStreamService>()
 
         /** Returns a handle that cancels the handoff; close it only if launching the other app fails. */
-        suspend fun prepare(context: Context, uri: Uri, name: String, mimeType: String, share: Boolean): Closeable? =
+        suspend fun prepare(context: Context, uri: Uri, name: String, mimeType: String, share: Boolean): Closeable? {
+            val media = !share && (mimeType.startsWith("video/") || mimeType.startsWith("audio/"))
+            return prepare(context, listOf(uri to name), if (media) ExternalStreamLeases.Purpose.MEDIA else ExternalStreamLeases.Purpose.TRANSFER)
+        }
+
+        internal suspend fun prepareShares(context: Context, files: List<Pair<Uri, String>>): Closeable? =
+            prepare(context, files, ExternalStreamLeases.Purpose.TRANSFER)
+
+        private suspend fun prepare(context: Context, files: List<Pair<Uri, String>>, purpose: ExternalStreamLeases.Purpose): Closeable? =
             withContext(Dispatchers.Main.immediate) {
-                if (uri.authority != "${context.packageName}.stream") return@withContext null
-                val media = !share && (mimeType.startsWith("video/") || mimeType.startsWith("audio/"))
-                val id = leases.prepare(uri.toString(), name,
-                    if (media) ExternalStreamLeases.Purpose.MEDIA else ExternalStreamLeases.Purpose.TRANSFER)
+                val streams = files.filter { it.first.authority == "${context.packageName}.stream" }
+                if (streams.isEmpty()) return@withContext null
                 val foreground = CompletableDeferred<Unit>()
-                ready[id] = foreground
+                val ids = streams.map { (uri, name) -> leases.prepare(uri.toString(), name, purpose).also { ready[it] = foreground } }
                 val cancel = Closeable {
-                    leases.cancel(id)
+                    ids.forEach(leases::cancel)
                     main.post {
-                        ready.remove(id)?.cancel()
+                        ids.forEach(ready::remove)
+                        foreground.cancel()
                         instances.values.toList().forEach { it.updateForeground() }
                     }
                 }
                 try {
-                    val serviceClass = if (media) ExternalStreamService::class.java else ExternalTransferService::class.java
+                    val serviceClass = if (purpose == ExternalStreamLeases.Purpose.MEDIA) ExternalStreamService::class.java else ExternalTransferService::class.java
                     ContextCompat.startForegroundService(context, Intent(context, serviceClass))
                     withTimeout(5_000) { foreground.await() }
-                    DebugLog.i(TAG) { "Foreground streaming ready for $name" }
+                    DebugLog.i(TAG) { "Foreground streaming ready for ${streams.size} file(s)" }
                     cancel
                 } catch (error: TimeoutCancellationException) {
                     cancel.close()

@@ -119,6 +119,43 @@ class StreamProviderTest {
         } finally { shares.revoke(uri) }
     }
 
+    @Test fun `preparing a slow vault file preserves the handoff window for every selected file`(): Unit = runBlocking {
+        val local = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-test")
+        val files = listOf("first", "second").map { local.stat(requireNotNull(local.referenceTo(temporary.newFile(it).path))) }
+        var now = 0L
+        val provider = object : StorageProvider by local {
+            override suspend fun openChannel(ref: NodeRef): SeekableByteChannel {
+                if (ref == files.last().ref) now += ExternalStreamLeases.HANDOFF_TIMEOUT_MS + 1
+                return local.openChannel(ref)
+            }
+        }
+        val shares = VaultShares(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider))) { now }
+        val uris = shares.create(files)
+        try {
+            assertEquals(files, uris.map(shares::entry))
+            shares.revokeMount(provider.id)
+            for (uri in uris) assertThrows(FileNotFoundException::class.java) { shares.entry(uri) }
+        } finally { uris.forEach(shares::revoke) }
+    }
+
+    @Test fun `failure to prepare a later vault file closes the earlier pinned handle`(): Unit = runBlocking {
+        val local = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-test")
+        val files = listOf("first", "second").map { local.stat(requireNotNull(local.referenceTo(temporary.newFile(it).path))) }
+        val closed = CountDownLatch(1)
+        val provider = object : StorageProvider by local {
+            override suspend fun openChannel(ref: NodeRef): SeekableByteChannel {
+                if (ref == files.last().ref) throw FileNotFoundException()
+                val source = local.openChannel(ref)
+                return object : SeekableByteChannel by source {
+                    override fun close() { source.close(); closed.countDown() }
+                }
+            }
+        }
+        val shares = VaultShares(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider)))
+        assertThrows(FileNotFoundException::class.java) { runBlocking { shares.create(files) } }
+        assertTrue(closed.await(5, TimeUnit.SECONDS))
+    }
+
     @Test fun `sharing refuses a replacement at the path the user originally chose`(): Unit = runBlocking {
         val provider = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-test")
         val file = temporary.newFile("original").apply { writeText("first") }

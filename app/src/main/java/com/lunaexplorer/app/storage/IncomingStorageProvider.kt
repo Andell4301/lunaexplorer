@@ -125,15 +125,16 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     internal suspend fun metadata(ref: NodeRef, checkReadable: Boolean): Entry = withContext(Dispatchers.IO) {
         queuedFile(ref)?.let { file ->
             if (!file.isFile) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
-            return@withContext entry(ref, "Shared file", file.length(), file.lastModified(), ref.key.substringAfter('/'))
+            val name = if (ref.key.startsWith(SUBTITLE)) "Subtitles" else "Shared file"
+            return@withContext entry(ref, name, file.length(), file.lastModified(), ref.key.substringAfter('/'))
         }
         val uri = uriOf(ref)
         if (uri.scheme == ContentResolver.SCHEME_FILE) fileEntry(ref, uri) else contentEntry(ref, uri, checkReadable)
     }
 
     private fun queuedFile(ref: NodeRef): File? {
-        if (ref.provider != id || !ref.key.startsWith(SAVED)) return null
-        val token = ref.key.substringAfter(SAVED).substringBefore('/')
+        if (ref.provider != id || !(ref.key.startsWith(SAVED) || ref.key.startsWith(SUBTITLE))) return null
+        val token = ref.key.substringAfter(':').substringBefore('/')
         if (!validToken(token)) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
         return File(queued, "$FILE_PREFIX$token")
     }
@@ -142,8 +143,22 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
 
     // A sender's grant can expire while the copy is queued or waiting for a conflict decision.
     internal suspend fun withQueuedCopy(entry: Entry, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (NodeRef) -> Unit) = withContext(Dispatchers.IO) {
+        enqueue: suspend (NodeRef) -> Unit) {
         require(!entry.directory && entry.ref.provider == id && queuedFile(entry.ref) == null)
+        val types = MimeTypeMap.getSingleton()
+        val extension = types.getExtensionFromMimeType(entry.mimeType.substringBefore(';').lowercase())
+        val mime = extension?.let(types::getMimeTypeFromExtension) ?: "application/octet-stream"
+        withQueuedInput(SAVED, entry.size, mime, pending, enqueue) { openRead(entry.ref) }
+    }
+
+    internal suspend fun withQueuedSubtitle(text: String, pending: suspend () -> Set<NodeRef>, enqueue: suspend (NodeRef) -> Unit) =
+        withContext(Dispatchers.IO) {
+            val bytes = text.encodeToByteArray()
+            withQueuedInput(SUBTITLE, bytes.size.toLong(), "text/plain", pending, enqueue) { bytes.inputStream() }
+        }
+
+    private suspend fun withQueuedInput(prefix: String, size: Long?, mime: String, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (NodeRef) -> Unit, open: suspend () -> InputStream) = withContext(Dispatchers.IO) {
         val token = UUID.randomUUID().toString()
         val file = File(queued, "$FILE_PREFIX$token")
         copyLock.withLock {
@@ -153,19 +168,15 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         }
         try {
             val expected = MessageDigest.getInstance("SHA-256")
-            openRead(entry.ref).use { input ->
+            open().use { input ->
                 file.outputStream().use { output -> input.digestTo(expected, output) }
             }
-            val size = file.length()
-            check(entry.size == null || size == entry.size) { "The shared file changed size" }
+            check(size == null || file.length() == size) { "The shared file changed size" }
             val actual = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { it.digestTo(actual, null) }
             check(actual.digest().contentEquals(expected.digest())) { "The saved input could not be verified" }
             currentCoroutineContext().ensureActive()
-            val types = MimeTypeMap.getSingleton()
-            val extension = types.getExtensionFromMimeType(entry.mimeType.substringBefore(';').lowercase())
-            val mime = extension?.let(types::getMimeTypeFromExtension) ?: "application/octet-stream"
-            enqueue(NodeRef(id, "$SAVED$token/$mime"))
+            enqueue(NodeRef(id, "$prefix$token/$mime"))
         } finally {
             withContext(NonCancellable) {
                 copyLock.withLock { preparing -= file }
@@ -300,6 +311,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
 
     private companion object {
         const val SAVED = "saved:"
+        const val SUBTITLE = "subtitle:"
         const val FILE_PREFIX = "luna-input-"
         const val NO_GRANT = "Luna was not given access to this file"
         const val NOT_OPENED = "The app that shared this file could not open it"

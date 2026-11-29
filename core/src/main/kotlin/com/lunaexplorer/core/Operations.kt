@@ -62,6 +62,7 @@ data class ItemOutcome(
     val sourceDirectory: Boolean = false,
     val conflictName: String? = null,
     val errno: StorageErrno? = null,
+    val detail: StorageFailureDetail? = null,
 )
 
 data class OperationResult(val requestId: String, val outcomes: List<ItemOutcome>) {
@@ -180,7 +181,7 @@ class OperationEngine(
                         ItemOutcome(source, session.published, if (conflict != null) ItemStatus.CONFLICT else ItemStatus.FAILED,
                             failure.message ?: "Storage operation failed", reason, artifacts,
                             sourceDirectory = conflict?.directory == true, conflictName = conflict?.name,
-                            errno = (failure as? StorageException)?.errno)
+                            errno = (failure as? StorageException)?.errno, detail = failure.storageFailureDetail)
                     }
                     outcomes += outcome
                     onEvent(OperationEvent.ItemFinished(request.id, outcome))
@@ -414,7 +415,8 @@ class OperationEngine(
                     val artifacts = withContext(NonCancellable) { nested.cleanup() }
                     nestedArtifacts += artifacts
                     ItemOutcome(child.ref, nested.published, ItemStatus.FAILED,
-                        failure.message ?: "Merge failed", classify(failure), artifacts, errno = (failure as? StorageException)?.errno)
+                        failure.message ?: "Merge failed", classify(failure), artifacts, errno = (failure as? StorageException)?.errno,
+                        detail = failure.storageFailureDetail)
                 }
                 emit(OperationEvent.ItemFinished(request.id, outcome))
                 when (outcome.status) {
@@ -643,7 +645,7 @@ class OperationEngine(
                         } catch (failure: Exception) {
                             if (reportChildren) emit(OperationEvent.ItemFinished(request.id,
                                 ItemOutcome(child.ref, status = ItemStatus.FAILED, message = failure.message,
-                                    error = classify(failure), errno = (failure as? StorageException)?.errno)))
+                                    error = classify(failure), errno = (failure as? StorageException)?.errno, detail = failure.storageFailureDetail)))
                             throw failure
                         }
                     }

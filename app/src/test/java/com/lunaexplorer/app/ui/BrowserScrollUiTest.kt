@@ -35,7 +35,7 @@ class BrowserScrollUiTest {
     @get:Rule val rules: RuleChain = RuleChain.outerRule(harness).around(compose)
     private val viewModel get() = harness.viewModel
     private val state get() = harness.state
-    private val actions = LunaActions(grantFolder = {}, open = { _, _ -> }, openWith = { _, _, _ -> },
+    private val actions = LunaActions(grantFolder = {}, shareFiles = { null }, openWith = { _, _, _ -> },
         shareReport = {}, requestFullAccess = {}, openSystemBrowser = {})
 
     private fun show(mode: ViewMode = ViewMode.GRID_MEDIUM) {

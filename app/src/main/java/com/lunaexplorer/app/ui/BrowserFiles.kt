@@ -80,6 +80,26 @@ class BrowserFiles internal constructor(
         graph.providers.provider(ref).stat(ref).takeIf { it.directory && Capability.CREATE in it.capabilities }
     }
 
+    internal suspend fun createPickerFolder(parent: NodeRef, name: String): Entry = withContext(Dispatchers.IO) {
+        validateName(name)
+        val provider = graph.providers.provider(parent)
+        val collision = "An item named $name already exists here"
+        require(provider.child(parent, name) == null) { collision }
+        val request = OperationRequest(type = OperationType.CREATE_FOLDER, destination = parent, name = name,
+            conflictPolicy = ConflictPolicy.SKIP)
+        graph.queue.enqueue(request, "Create folder $name")
+        val rows = graph.database.queue.first { items ->
+            items.none { it.id == request.id && (it.status == "QUEUED" || it.status == "RUNNING") }
+        }
+        val result = checkNotNull(rows.find { it.id == request.id }) { "Folder creation result is unavailable" }
+        check(result.status == "SUCCEEDED") {
+            if (result.status == "FAILED") result.results.lastOrNull() ?: result.detail else result.detail
+        }
+        // CREATE_FOLDER journals the new directory as its only artifact. A skipped collision has none.
+        val created = checkNotNull(result.artifacts.singleOrNull()) { collision }
+        provider.stat(created)
+    }
+
     suspend fun createClipFile(): File {
         var created: File? = null
         try {
@@ -112,6 +132,52 @@ class BrowserFiles internal constructor(
             }
         }
         request.id
+    }
+
+    internal suspend fun saveSubtitle(text: String, destination: NodeRef, name: String, sourceVault: String?,
+        vaultConfirmed: Boolean): String = withContext(Dispatchers.IO) {
+        checkSubtitleDestination(destination, name, sourceVault, vaultConfirmed)
+        val id = UUID.randomUUID().toString()
+        val enqueue: suspend (NodeRef) -> Unit = { source ->
+            // The queued input has its own provider, but closing the original vault must stop the copy.
+            queueSubtitle(OperationRequest(id = id, type = OperationType.COPY, sources = listOf(source), destination = destination,
+                name = name, vaultConfirmed = vaultConfirmed || sourceVault != null, retryVaults = setOfNotNull(sourceVault)))
+        }
+        if (sourceVault == null) graph.incoming.withQueuedSubtitle(text, graph.database::pendingSources, enqueue)
+        else graph.vaultSubtitleInputs.withQueuedSubtitle(sourceVault, text, graph.database::pendingSources, enqueue)
+        id
+    }
+
+    internal suspend fun saveSubtitleFile(entry: Entry, destination: NodeRef, name: String,
+        vaultConfirmed: Boolean): String = withContext(Dispatchers.IO) {
+        require(entry.ref.provider != graph.incoming.id && !entry.directory && Capability.READ in entry.capabilities)
+        val sourceVault = entry.ref.provider.takeIf { entry.ref.isVaultEntry }
+        checkSubtitleDestination(destination, name, sourceVault, vaultConfirmed)
+        val request = OperationRequest(type = OperationType.COPY, sources = listOf(entry.ref), destination = destination,
+            name = name, vaultConfirmed = vaultConfirmed)
+        queueSubtitle(request)
+        request.id
+    }
+
+    private suspend fun checkSubtitleDestination(destination: NodeRef, name: String, sourceVault: String?, vaultConfirmed: Boolean) {
+        validateName(name)
+        val destinationVault = destination.provider.takeIf { destination.isVaultEntry }
+        require(sourceVault == destinationVault || vaultConfirmed) { "Confirm the vault transfer" }
+        check(sourceVault == null || sourceVault in graph.fileVaults.unlocked.value) { "Vault locked" }
+        requireNotNull(folderForSaving(destination)) { "This folder is read-only" }
+        val path = (graph.providers.provider(destination) as? PathAddressable)?.pathOf(destination)
+        require(path == null || !graph.incoming.ownsDirectory(path)) { "Choose a folder outside Luna’s temporary files" }
+    }
+
+    private suspend fun queueSubtitle(request: OperationRequest) {
+        try {
+            graph.queue.enqueue(request, "Save ${request.name}")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (graph.database.request(request.id) == null) throw error
+        }
     }
 
     internal suspend fun chooserEntries(ref: NodeRef, hidden: Boolean, includeFiles: Boolean): List<Entry> = withContext(Dispatchers.IO) {

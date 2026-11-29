@@ -23,28 +23,34 @@ class FileVaultPasswordsTest {
     private fun vault(name: String): File = folder.newFolder(name).apply { resolve("gocryptfs.conf").writeText("sample config") }
     private fun contents(vault: File) = vault.resolve("gocryptfs.conf").readBytes()
 
-    @Test fun `a saved password reopens the same native vault and decrypts its files`() = runBlocking {
+    @Test fun `a remembered local vault reopens with its separately saved password`() = runBlocking {
         assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
         val backing = folder.newFolder("encrypted")
         val credentials = FileVaultPasswords(records, keys)
+        val catalog = RememberedVaults(folder.root.resolve("hub"), keys, credentials, RemoteVaultCredentials(folder.root.resolve("remote"), keys))
         val provider = GocryptfsStorageProvider()
         val password = "enrollment passphrase".encodeToByteArray()
         try {
             val root = provider.unlock(backing, password.copyOf(), create = true)
             val entry = provider.create(root, "inside.txt", directory = false)
             provider.openWrite(entry.ref).use { it.write("inside".encodeToByteArray()) }
-            credentials.save(backing, provider.configContents(), password)
+            val config = provider.configContents()
+            catalog.enroll(RememberedVault(VaultKind.GOCRYPTFS, backing.name, RememberedVault.digest(config), path = backing.canonicalPath)) {
+                credentials.save(backing, config, password)
+            }
         } finally { password.fill(0); provider.lockAll() }
 
         val registry = ProviderRegistry(emptyList())
         val mounts = FileVaults(registry, { false }, {}, { 0L })
-        val saved = FileVaultPasswords(records, keys).read(backing)
+        val remembered = catalog.list().single()
+        val saved = FileVaultPasswords(records, keys).read(File(remembered.path))
         try {
             val root = mounts.open(backing, saved.password, create = false, acceptConfig = saved::matchesConfig).root
             val opened = registry.provider(root.ref)
             val entry = opened.list(root.ref).toList().flatten().single()
             assertEquals("inside.txt", entry.name)
             assertEquals("inside", opened.openRead(entry.ref).use { it.readBytes().decodeToString() })
+            assertTrue(credentials.hasSaved(backing))
         } finally { saved.password.fill(0); mounts.lock() }
     }
 

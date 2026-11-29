@@ -13,13 +13,14 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun VaultConfigDialog(id: String, viewModel: BrowserViewModel, dismiss: () -> Unit) {
     val unlocked by viewModel.unlockedFileVaults.collectAsState()
-    if (id !in unlocked) {
+    val filename = remember(id, unlocked) { if (id in unlocked) viewModel.fileVaultConfigName(id) else null }
+    if (filename == null) {
         LaunchedEffect(id) { dismiss() }
         return
     }
     val scope = rememberCoroutineScope()
     val session = remember(id, viewModel) {
-        TextEditorSession.forText(id, "gocryptfs.conf", scope, "Cannot read vault configuration", CodeLanguage.PLAIN_TEXT) {
+        TextEditorSession.forText(id, filename, scope, "Cannot read vault configuration", CodeLanguage.PLAIN_TEXT) {
             withContext(Dispatchers.Default) {
                 val config = viewModel.fileVaultConfig(id)
                 try { config.decodeToString() } finally { config.fill(0) }

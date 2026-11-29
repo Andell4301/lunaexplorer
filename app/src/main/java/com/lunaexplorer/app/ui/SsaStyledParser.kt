@@ -22,12 +22,13 @@ internal class SsaStyledParser(
     initialization: List<ByteArray>,
 ) : SubtitleParser {
     private val styles = linkedMapOf<String, AssStyle>()
+    private val layout = AssCaptionLayout()
     private var eventFormat: List<String> = emptyList()
     private var baseline = AssStyle()
 
     init {
         initialization.getOrNull(1)?.let { readHeader(String(it, Charsets.UTF_8)) }
-        initialization.firstOrNull()?.let { eventFormat = fields(String(it, Charsets.UTF_8)) }
+        initialization.firstOrNull()?.let { eventFormat = assFields(String(it, Charsets.UTF_8)) }
     }
 
     override fun getCueReplacementBehavior(): Int = delegate.cueReplacementBehavior
@@ -40,21 +41,22 @@ internal class SsaStyledParser(
         val styled = mutableMapOf<String, StyledEvent>()
         val rewritten = source.lineSequence().joinToString("\n") { line ->
             when {
-                line.startsWith("Format:") && isEventFormat(fields(line)) -> {
-                    eventFormat = fields(line)
+                line.startsWith("Format:") && isEventFormat(assFields(line)) -> {
+                    eventFormat = assFields(line)
                     line
                 }
                 line.startsWith("Dialogue:") && eventFormat.isNotEmpty() -> {
                     val values = line.substringAfter(':').split(',', limit = eventFormat.size).toMutableList()
                     val textIndex = eventFormat.indexOf("text")
                     if (values.size != eventFormat.size || textIndex < 0) return@joinToString line
-                    val styleIndex = eventFormat.indexOf("style")
-                    val style = values.getOrNull(styleIndex)?.trim()?.let(styles::get) ?: baseline
+                    val styleName = values.getOrNull(eventFormat.indexOf("style"))?.trim()
+                    val style = styleName?.let(styles::get) ?: baseline
                     val raw = values[textIndex]
                     val marker = "luna-ass-${styled.size}"
-                    styled[marker] = styledEvent(raw, style)
+                    styled[marker] = styledEvent(raw, style, layout.isAuthored(raw, styleName,
+                        values.getOrNull(eventFormat.indexOf("effect"))))
                     // Media3 supplies timing and placement; markers keep identical dialogue lines distinct.
-                    values[textIndex] = overrides.findAll(raw).joinToString("") { it.value } + marker
+                    values[textIndex] = assOverrideBlocks.findAll(raw).joinToString("") { it.value } + marker
                     "Dialogue:" + values.joinToString(",")
                 }
                 else -> line
@@ -70,6 +72,7 @@ internal class SsaStyledParser(
                         text.setSpan(BackgroundColorSpan(span.backgroundColor), 0, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                 }
+                if (event.authored) text.setSpan(Annotation(AUTHORED_ASS_CUE, "true"), 0, text.length, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
                 val builder = cue.buildUpon().setText(text)
                 if (event.vertical) {
                     builder.setVerticalType(Cue.VERTICAL_TYPE_RL)
@@ -85,6 +88,7 @@ internal class SsaStyledParser(
     }
 
     private fun readHeader(source: String) {
+        layout.readStyles(source)
         styles.clear()
         var section = ""
         var styleFormat = emptyList<String>()
@@ -92,7 +96,7 @@ internal class SsaStyledParser(
             val line = raw.removePrefix("\uFEFF")
             when {
                 line.startsWith('[') -> section = line.trim().lowercase()
-                section == "[v4+ styles]" && line.startsWith("Format:") -> styleFormat = fields(line)
+                section == "[v4+ styles]" && line.startsWith("Format:") -> styleFormat = assFields(line)
                 section == "[v4+ styles]" && line.startsWith("Style:") -> {
                     val values = line.substringAfter(':').split(',').map(String::trim)
                     if (values.size != styleFormat.size) return@forEach
@@ -109,7 +113,7 @@ internal class SsaStyledParser(
                         alignment = value("alignment")?.toIntOrNull() ?: 2,
                     )
                 }
-                section == "[events]" && line.startsWith("Format:") -> eventFormat = fields(line)
+                section == "[events]" && line.startsWith("Format:") -> eventFormat = assFields(line)
             }
         }
         val dialogue = styles.values.filter { it.alignment == 2 && !it.bold && !it.italic && it.size > 0f }
@@ -119,7 +123,7 @@ internal class SsaStyledParser(
             ?: styles["Default"] ?: styles.values.firstOrNull() ?: AssStyle()
     }
 
-    private fun styledEvent(raw: String, original: AssStyle): StyledEvent {
+    private fun styledEvent(raw: String, original: AssStyle, authored: Boolean): StyledEvent {
         val text = SpannableStringBuilder()
         var current = original
         var explicitColor = false
@@ -146,7 +150,7 @@ internal class SsaStyledParser(
             }
         }
         var cursor = 0
-        overrides.findAll(raw).forEach { block ->
+        assOverrideBlocks.findAll(raw).forEach { block ->
             append(raw.substring(cursor, block.range.first))
             overrideCommands(block.value).forEach { command ->
                 val tag = command.takeWhile { !it.isDigit() && it != '-' && it != '+' && it != '&' }.trim()
@@ -196,10 +200,10 @@ internal class SsaStyledParser(
             text.setSpan(Annotation("luna.subtitle.relativeSize", (original.size / baseline.size).toString()),
                 0, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
-        return StyledEvent(text, vertical == true)
+        return StyledEvent(text, vertical == true, authored)
     }
 
-    private data class StyledEvent(val text: CharSequence, val vertical: Boolean)
+    private data class StyledEvent(val text: CharSequence, val vertical: Boolean, val authored: Boolean)
     private data class AssStyle(
         val font: String = "", val size: Float = 0f, val color: Int? = null,
         val bold: Boolean = false, val italic: Boolean = false, val underline: Boolean = false,
@@ -207,7 +211,6 @@ internal class SsaStyledParser(
     )
 }
 
-private fun fields(line: String): List<String> = line.substringAfter(':').split(',').map { it.trim().lowercase() }
 private fun isEventFormat(fields: List<String>): Boolean = fields.containsAll(listOf("start", "end", "text"))
 
 private fun assColor(value: String): Int? {
@@ -235,5 +238,3 @@ private fun overrideCommands(block: String): List<String> {
     if (start >= 0) commands.add(block.substring(start, block.length - 1))
     return commands
 }
-
-private val overrides = Regex("\\{[^}]*\\}")

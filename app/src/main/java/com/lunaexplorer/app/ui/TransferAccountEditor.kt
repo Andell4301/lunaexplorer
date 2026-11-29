@@ -69,6 +69,7 @@ internal fun TransferAccountEditor(
     var confirmRemove by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val saved = !isNew && viewModel.vault.mayHaveCredential(NetworkCredentialType.TRANSFER, account.id)
     val scroll = rememberScrollState()
     val busy = testing || importing
     val credentialsChanged = passwordEdited || passphraseEdited || importedKey != null
@@ -200,14 +201,17 @@ internal fun TransferAccountEditor(
                             }
                         }
                         if (!sftp || authentication == TransferAuthentication.PASSWORD) {
-                            TransferSecretField(password, { password = it; passwordEdited = true }, "Password", !busy, !isNew)
+                            TransferSecretField(password, { password = it; passwordEdited = true }, "Password", !busy, saved)
                         } else {
                             OutlinedButton(enabled = !busy, onClick = { keyPicker.launch(arrayOf("*/*")) }) {
                                 Text(if (importing) "Loading…" else if (importedKey != null) "Replace private key" else "Import private key")
                             }
                             if (importedKey != null) Text("Private key loaded", style = MaterialTheme.typography.bodySmall)
-                            TransferSecretField(passphrase, { passphrase = it; passphraseEdited = true }, "Passphrase", !busy, !isNew && importedKey == null)
+                            TransferSecretField(passphrase, { passphrase = it; passphraseEdited = true }, "Passphrase", !busy, saved && importedKey == null)
                         }
+                    }
+                    if (saved) ForgetNetworkCredentialButton(viewModel, actions, NetworkCredentialType.TRANSFER, account.id, !busy) {
+                        connected = false; result = it
                     }
                     TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "Fewer options" else "More options") }
                     if (advanced) {

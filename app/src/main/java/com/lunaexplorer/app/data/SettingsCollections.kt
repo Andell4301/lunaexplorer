@@ -3,6 +3,8 @@ package com.lunaexplorer.app.data
 import com.lunaexplorer.app.model.*
 import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
+import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
 import com.lunaexplorer.app.storage.vaultPasswordFolderId
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import com.lunaexplorer.app.storage.b2.B2Account
@@ -54,6 +56,54 @@ internal fun vaultThumbnailOverrides() = TransferUnit(
 )
 
 internal const val VAULT_PASSWORDS = "vaults.passwords"
+internal const val REMEMBERED_VAULTS = "vaults.remembered"
+internal const val REMOTE_VAULT_CREDENTIALS = "vaults.remoteCredentials"
+
+internal fun rememberedVaults() = TransferUnit(
+    id = REMEMBERED_VAULTS, page = "Vaults", label = "Remembered vault locations", sensitive = true,
+    claims = setOf("rememberedVaults"), mayHold = { it.hasRememberedVaults },
+    read = { source -> source.rememberedVaults.takeIf { it.isNotEmpty() }?.let {
+        codec.encodeToJsonElement(ListSerializer(RememberedVault.serializer()), it)
+    } },
+    items = { json, _ -> readRememberedVaults(json).orEmpty().map { record ->
+        TransferItem(record.id, record.title, probe = "")
+    } },
+    write = { value, source ->
+        val incoming = readRememberedVaults(value.json)
+        if (incoming == null) TransferWrite.Refused("Invalid remembered vaults")
+        else TransferWrite.Applied(source.copy(rememberedVaults = (source.rememberedVaults + incoming.filter { value.keeps(it.id) })
+            .associateBy { it.id }.values.toList()))
+    },
+)
+
+private fun readRememberedVaults(json: JsonElement): List<RememberedVault>? {
+    val records = try { codec.decodeFromJsonElement(ListSerializer(RememberedVault.serializer()), json) }
+        catch (_: IllegalArgumentException) { return null }
+    return records.takeIf { it.all(RememberedVault::valid) && it.distinctBy(RememberedVault::id).size == it.size }
+}
+
+internal fun remoteVaultCredentials() = TransferUnit(
+    id = REMOTE_VAULT_CREDENTIALS, page = "Vaults", label = "Saved remote vault credentials", sensitive = true,
+    mayHold = { it.hasRemoteVaultCredentials }, suggestOnImport = false,
+    read = { source -> source.remoteVaultCredentials.takeIf { it.isNotEmpty() }?.let {
+        codec.encodeToJsonElement(ListSerializer(SavedRemoteVaultCredentials.serializer()), it)
+    } },
+    items = { json, _ -> readRemoteVaultCredentials(json).orEmpty().map { record ->
+        TransferItem(record.id, record.title, probe = "")
+    } },
+    write = { value, source ->
+        val incoming = readRemoteVaultCredentials(value.json)
+        if (incoming == null) TransferWrite.Refused("Invalid saved remote vault credentials")
+        else TransferWrite.Applied(source.copy(remoteVaultCredentials =
+            (source.remoteVaultCredentials + incoming.filter { value.keeps(it.id) }).associateBy { it.id }.values.toList()))
+    },
+)
+
+private fun readRemoteVaultCredentials(json: JsonElement): List<SavedRemoteVaultCredentials>? {
+    val records = try { codec.decodeFromJsonElement(ListSerializer(SavedRemoteVaultCredentials.serializer()), json) }
+        catch (_: IllegalArgumentException) { return null }
+    return records.takeIf { it.all(SavedRemoteVaultCredentials::valid) && it.distinctBy { record -> record.id }.size == it.size }
+}
 
 private val VaultPasswordTransfer.itemKey: String get() = "$format:$folderId"
 
@@ -151,6 +201,7 @@ internal fun bookmarks(id: String, label: String, list: BookmarkList) = Transfer
                 detail = when (val destination = bookmark.destination) {
                     is Destination.Place, is Destination.Vault -> path.orEmpty()
                     is Destination.Tool -> destination.screen.title
+                    is Destination.RemoteVault -> "Remote vault"
                     is Destination.Procedure -> "Stored procedure"
                 },
                 missing = path != null && !transferPathCheck.exists(path),

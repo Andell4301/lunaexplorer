@@ -2,11 +2,19 @@ package com.lunaexplorer.app.ui
 
 import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.*
+import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.MediaCategory
+import com.lunaexplorer.app.storage.cryptomator.WebDavTlsIdentity
+import com.lunaexplorer.app.storage.cryptomator.WebDavTlsServer
+import com.lunaexplorer.app.storage.cryptomator.serveWebDavVault
+import java.security.MessageDigest
+import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -18,6 +26,181 @@ import org.robolectric.shadows.ShadowDialog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class)
 class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
+
+    private fun cryptomatorStorage(storage: String) {
+        openSettingsPage("Vaults")
+        compose.onNodeWithText("Cryptomator").performScrollTo().performClick()
+        compose.onNode(hasText(storage) and hasClickAction()).performScrollTo().performClick()
+    }
+
+    @Test
+    fun vaultSettingsCanChooseALocalFolderAndItsFormat() {
+        awaitListing()
+        val backing = fixture.directory.resolve(" New vault folder ")
+        val otherFormat = fixture.directory.resolve("Other format").apply { mkdir() }
+        otherFormat.resolve("gocryptfs.conf").writeText("{}")
+        val cryptomator = fixture.directory.resolve("Recognized vault").apply { mkdir() }
+        cryptomator.resolve("vault.cryptomator").writeText("config")
+        cryptomator.resolve("masterkey.cryptomator").writeText("key")
+        val hidden = fixture.directory.resolve("Looks empty").apply { mkdir() }
+        hidden.resolve(".existing").writeText("")
+        cryptomatorStorage("Local")
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Test fixture").fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodesWithText("Test fixture").onLast().performClick()
+        val testDirectory = hasText(fixture.token) and hasClickAction() and hasAnyAncestor(isDialog())
+        compose.waitUntil(10_000) { compose.onAllNodes(testDirectory).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(testDirectory).performClick()
+        val choose = compose.onNodeWithText("Choose this folder")
+        fun visit(name: String) {
+            awaitText(name)
+            compose.onNode(hasText(name) and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
+        }
+        visit(hidden.name)
+        awaitText("Folder must be empty to create a vault")
+        choose.assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Up").performClick()
+        visit(otherFormat.name)
+        awaitText("gocryptfs vault · Cryptomator required")
+        choose.assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Up").performClick()
+        visit(cryptomator.name)
+        compose.waitUntil(10_000) { compose.onAllNodes(hasText("Choose this folder") and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Cryptomator vault").assertExists()
+        val newFolder = hasContentDescription("New folder") and hasAnyAncestor(isDialog())
+        compose.onNode(newFolder).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Up").performClick()
+        awaitCondition("Create folder action", 10_000) { compose.onAllNodes(newFolder).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(newFolder).performClick()
+        val folderName = compose.onNodeWithText("Folder name")
+        folderName.performTextInput(hidden.name)
+        compose.onNodeWithText("Create").performClick()
+        awaitText("An item named ${hidden.name} already exists here")
+        folderName.performTextReplacement(backing.name)
+        compose.onNodeWithText("Create").performClick()
+        awaitCondition("Created vault folder", 30_000) { backing.isDirectory }
+        awaitText(backing.name)
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(hasText("Choose this folder") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Choose this folder").performClick()
+        awaitText("Create Cryptomator vault")
+        compose.onNodeWithText("Confirm password").assertExists()
+    }
+
+    @Test
+    fun webDavCredentialsAreSentOnlyAfterTrustingThePresentedCertificate() {
+        awaitListing()
+        val identity = WebDavTlsIdentity()
+        val fingerprint = MessageDigest.getInstance("SHA-256").digest(identity.certificate.encoded)
+            .joinToString(":") { "%02X".format(it) }
+        serveWebDavVault(identity).use { server ->
+            cryptomatorStorage("WebDAV")
+            compose.onNodeWithText("Vault folder URL").performScrollTo().performTextInput(server.url)
+            compose.onNodeWithText("Username").performScrollTo().performTextInput("reader")
+            fun unlock() {
+                compose.onNodeWithText("Server password").performScrollTo().performTextInput("server-secret")
+                compose.onNodeWithText("Vault password").performScrollTo().performTextInput("interop")
+                compose.onNodeWithText("Unlock").performScrollTo().performClick()
+                awaitText("Trust for this session")
+            }
+            unlock()
+            compose.onNodeWithText(server.origin).assertExists()
+            compose.onNodeWithText(fingerprint, ignoreCase = true).assertExists()
+            compose.onNodeWithText("View certificate").performScrollTo().performClick()
+            awaitCondition("Certificate details", 15_000) {
+                compose.onAllNodesWithTag("certificateRows").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithTag("certificateRows").performScrollToNode(hasText("WebDAV test server", substring = true))
+            compose.onNodeWithText("PEM").performClick()
+            awaitText("-----BEGIN CERTIFICATE-----")
+            val rows = compose.onNodeWithTag("certificateRows")
+            val pem = Base64.getEncoder().encodeToString(identity.certificate.encoded).chunked(64)
+            for (line in listOf("-----BEGIN CERTIFICATE-----") + pem + "-----END CERTIFICATE-----") {
+                rows.performScrollToNode(hasText(line))
+            }
+            val dialog = ShadowDialog.getLatestDialog() as OnBackPressedDispatcherOwner
+            compose.runOnUiThread { dialog.onBackPressedDispatcher.onBackPressed() }
+            assertTrue(server.requests.isEmpty())
+            compose.onNodeWithText("Cancel").performScrollTo().performClick()
+            compose.onNodeWithText("Unlock").assertIsNotEnabled()
+            unlock()
+            assertTrue(server.requests.isEmpty())
+            compose.onNodeWithText("Trust for this session").performScrollTo().performClick()
+            awaitCondition("Decrypted WebDAV folder is visible", 15_000) {
+                compose.onAllNodesWithContentDescription("Select Folder").fetchSemanticsNodes().isNotEmpty()
+            }
+        }
+    }
+
+    @Test
+    fun rememberedWebDavApprovalCanBeInspectedAndForgottenAfterAnUnlockError() {
+        awaitListing()
+        WebDavTlsServer().use { server ->
+            cryptomatorStorage("WebDAV")
+            compose.onNodeWithText("Vault folder URL").performScrollTo().performTextInput(server.url)
+            fun unlock() {
+                compose.onNodeWithText("Vault password").performScrollTo().performTextInput("vault-password")
+                compose.onNodeWithText("Unlock").performScrollTo().performClick()
+            }
+            fun awaitMissingFile(after: Int) = awaitCondition("Missing WebDAV vault file", 15_000) {
+                server.requests.size > after && compose.onAllNodesWithText("404", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            unlock()
+            awaitText("Remember approval")
+            compose.onNodeWithText("Remember approval").performScrollTo().performClick()
+            awaitMissingFile(0)
+            val requests = server.requests.size
+            unlock()
+            awaitMissingFile(requests)
+            compose.onNode(hasText(server.origin) and hasClickAction()).performScrollTo().performClick()
+            compose.onNodeWithText("PEM").performClick()
+            awaitText("-----BEGIN CERTIFICATE-----")
+            compose.onNodeWithText("Forget approval").performClick()
+            awaitCondition("Approval removed", 15_000) {
+                compose.onAllNodes(hasText(server.origin) and hasClickAction()).fetchSemanticsNodes().isEmpty()
+            }
+            val beforeUnlock = server.requests.size
+            unlock()
+            awaitText("Trust for this session")
+            assertEquals(beforeUnlock, server.requests.size)
+        }
+    }
+
+    @Test
+    fun remoteVaultFormsKeepDraftsAcrossBackgroundingAndDiscardThemWhenClosed() {
+        awaitListing()
+        fun setField(label: String, value: String) = compose.onNode(hasText(label) and hasSetTextAction())
+            .performSemanticsAction(SemanticsActions.SetText) { set -> set(androidx.compose.ui.text.AnnotatedString(value)) }
+        for (kind in listOf(VaultKind.WEBDAV, VaultKind.S3)) {
+            cryptomatorStorage(kind.storageName)
+            compose.onNodeWithText("New vault").performScrollTo().performClick()
+            if (kind == VaultKind.WEBDAV) {
+                setField("Vault folder URL", "https://example.test/vault")
+            } else {
+                setField("Bucket", "vault")
+                setField("Access key ID", "account")
+                setField("Secret access key", "key")
+            }
+            setField("Vault password", "secret")
+            val dialog = ShadowDialog.getLatestDialog()
+            assertTrue(dialog.window!!.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)
+            compose.onNodeWithText("Create").assertIsNotEnabled()
+            compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+            compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+            setField("Confirm password", "secret")
+            compose.onNodeWithText("Create").assertIsEnabled()
+            val back = compose.onNode(hasContentDescription("Back") and hasAnyAncestor(isDialog()))
+            back.performClick()
+            compose.onNode(hasText(kind.storageName) and hasClickAction()).performScrollTo().performClick()
+            val field = compose.onNodeWithText("Vault password").fetchSemanticsNode()
+            assertEquals("", field.config[SemanticsProperties.EditableText].text)
+            compose.onNodeWithText("Confirm password").assertDoesNotExist()
+            back.performClick()
+            back.performClick()
+            back.performClick()
+            back.performClick()
+        }
+    }
 
     @Test
     fun settingsCanEditAndRemoveAThumbnailOverrideForAClosedVault() {
@@ -31,7 +214,7 @@ class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
         val row = compose.onNodeWithText(vaultSettingsLabel(id))
         row.performScrollTo().performClick()
         compose.onNodeWithText("Custom").performScrollTo().performClick()
-        compose.onNodeWithText("Limit (MB)").performTextReplacement("24")
+        compose.onNodeWithText("Limit (MB)").performScrollTo().performTextReplacement("24")
         compose.onNodeWithText("Save").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(24L shl 20, vm.state.value.preferences.vaultThumbnailBytes(id)) }
         row.performScrollTo().performClick()
@@ -84,14 +267,15 @@ class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
         awaitListing()
         val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
         openSettingsPage("Vaults")
-        compose.onNodeWithText("Background vault lock timeout (minutes)").performTextReplacement("7")
-        compose.onNodeWithText("Vault thumbnails").performClick()
-        compose.onNodeWithText("Maximum vault file size (MB)").performTextReplacement("23")
+        compose.onNodeWithText("Background vault lock timeout (minutes)").performScrollTo().performTextReplacement("7")
+        val thumbnails = compose.onNodeWithContentDescription("Vault thumbnails")
+        thumbnails.performScrollTo().performClick()
+        compose.onNodeWithText("Maximum vault file size (MB)").performScrollTo().performTextReplacement("23")
         compose.runOnIdle {
             assertEquals(7, vm.state.value.preferences.vaultLockTimeoutMinutes)
             assertEquals(23, vm.state.value.preferences.vaultThumbnailsMaxMb)
         }
-        compose.onNodeWithText("Vault thumbnails").performClick()
+        thumbnails.performScrollTo().performClick()
         compose.onNodeWithText("Maximum vault file size (MB)").assertDoesNotExist()
         compose.runOnIdle { assertEquals(0, vm.state.value.preferences.vaultThumbnailsMaxMb) }
     }
@@ -179,7 +363,7 @@ class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
     fun eachNetworkProviderHasAPageOfItsOwnAndBackLeavesThroughTheNetworkPage() {
         awaitListing()
         openSettingsPage("Network")
-        compose.onNodeWithText("Credential vault", ignoreCase = true).assertExists()
+        compose.onNodeWithText("Discard the vault").assertDoesNotExist()
 
         compose.onNodeWithText("Backblaze B2").performClick()
         compose.onNodeWithText("Add a B2 account").assertExists()
@@ -188,6 +372,10 @@ class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
 
         // The browser behind the settings window has a Back of its own.
         val back = hasContentDescription("Back") and hasAnyAncestor(isDialog())
+        compose.onNodeWithText("Credential vault").performScrollTo().performClick()
+        compose.onNodeWithText("Manage network credentials").assertExists()
+        compose.onNode(back).performClick()
+        compose.onNodeWithText("Add a B2 account").assertExists()
         compose.onNode(back).performClick()
         compose.onNodeWithText("SMB").performClick()
         compose.onNodeWithText("Add an SMB server").assertExists()

@@ -33,7 +33,7 @@ internal fun BookmarkRow(
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
             LocationRow(title, when (bookmark.destination) {
-                is Destination.Vault -> Icons.Outlined.Lock
+                is Destination.Vault, is Destination.RemoteVault -> Icons.Outlined.Lock
                 is Destination.Procedure -> Icons.Outlined.PlayArrow
                 else -> Icons.Outlined.BookmarkBorder
             },
@@ -72,7 +72,9 @@ internal fun Bookmarks.proposal(state: BrowserState): Bookmark {
     val picked = state.selectedEntries.singleOrNull()
     val folder = state.directoryPath
     val here = state.location
-    if (here != null && state.proposesVaultRoot) vaultProposal(here.ref)?.let { return it }
+    if (here != null && state.proposesVaultRoot) {
+        return vaultProposal(here.ref) ?: Bookmark("", Destination.Place())
+    }
     // A path is preferred because it survives root ref changes; crumbs are for providers without paths.
     return when {
         picked != null -> Bookmark(picked.name, Destination.Place(
@@ -175,8 +177,10 @@ private fun BookmarkFields(
                     destination is Destination.Tool -> Text("This bookmark opens ${destination.screen.title}.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    destination is Destination.RemoteVault -> Text(listOf(destination.endpoint, destination.bucket,
+                        destination.prefix).filter { it.isNotEmpty() }.joinToString("/"))
                 }
-                if (viewModel != null) {
+                if (viewModel != null && destination !is Destination.RemoteVault) {
                     AssistChip(onClick = { choosing = true }, label = { Text("Browse") },
                         leadingIcon = { Icon(Icons.Outlined.FolderOpen, null, Modifier.size(18.dp)) })
                 }

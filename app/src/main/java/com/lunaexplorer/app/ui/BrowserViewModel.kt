@@ -15,6 +15,15 @@ import com.lunaexplorer.app.storage.LunaDocumentsProvider
 import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.ThumbnailLoader
 import com.lunaexplorer.app.storage.ViewerAdvertising
+import com.lunaexplorer.app.storage.MountedFileVault
+import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.VaultLocked
+import com.lunaexplorer.app.storage.VaultUnreadable
+import com.lunaexplorer.app.storage.cryptomator.KEY_FILE
+import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
+import com.lunaexplorer.app.storage.cryptomator.VAULT_FILE
+import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
+import com.lunaexplorer.app.storage.cryptomator.cryptomatorSettingsId
 import com.lunaexplorer.app.storage.gocryptfs.gocryptfsConfigDigest
 import com.lunaexplorer.app.storage.gocryptfs.gocryptfsSettingsId
 import com.lunaexplorer.app.storage.shizuku.HelperState
@@ -39,6 +48,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private var generation = 0L
     private var accessJob: Job? = null
     private var accessGeneration = 0L
+    private var vaultNameGeneration = 0L
     private var allEntries = emptyList<Entry>()
     private val resolver = PathResolver(graph.providers) { _state.value.roots }
     val bookmarks = Bookmarks(_state, viewModelScope, resolver, graph.providers, ::persist, ::showMessage) {
@@ -88,7 +98,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     private var resortToken = 0L
 
-    private val _shareRequests = MutableSharedFlow<Entry>(extraBufferCapacity = 4)
+    private val _shareRequests = MutableSharedFlow<List<Entry>>(extraBufferCapacity = 4)
     val shareRequests = _shareRequests.asSharedFlow()
 
     private var pendingReveal: NodeRef? = null
@@ -355,6 +365,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         graph.appDataVisible = preferences.showAppData
         graph.refreshRoots(preferences.showDeviceRoot)
         graph.providers.roots()
+    }.let { roots ->
+        val mounts = graph.providers.all.filterIsInstance<MountedFileVault>().associateBy { it.id }
+        roots.map { root -> mounts[root.ref.provider]?.let { root.copy(title = it.vaultTitle) } ?: root }
     }
 
     /** 0 as root, 2000 as the adb shell; null until the helper is up. */
@@ -511,7 +524,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         val locked = entries.firstOrNull {
             it.ref.provider == graph.insideArchives.id && graph.insideArchives.needsPassword(it.ref)
         }
-        if (locked == null) then() else requireArchivePassword(locked, then)
+        if (locked == null) then() else requireArchivePassword(locked) { requireArchivePassword(entries, then) }
     }
 
     fun unlockArchive(password: String) {
@@ -555,20 +568,59 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     fun isLocalFolder(ref: NodeRef) = ref.provider == graph.local.id
 
     internal val fileVaultPasswords get() = graph.fileVaultPasswords
+    internal val remoteVaultCredentials get() = graph.remoteVaultCredentials
+    internal val rememberedVaults get() = graph.rememberedVaults
+
+    internal suspend fun localVaultFolder(path: String) = withContext(Dispatchers.IO) {
+        require(File(path).isAbsolute) { "Invalid vault folder" }
+        val ref = requireNotNull(graph.local.refFor(path)) { "Vault folder unavailable" }
+        graph.providers.provider(ref).stat(ref).also { require(it.directory) { "Vault folder unavailable" } }
+    }
+
+    internal suspend fun localVaultLocation(path: String): Location {
+        val folder = localVaultFolder(path)
+        return resolver.locate(path)?.location?.takeIf { it.ref == folder.ref }
+            ?: Location(listOf(Crumb(folder.ref, folder.name)))
+    }
+
+    internal val webDavApprovals = state.map { it.webDavCertificates }.distinctUntilChanged().map { saved ->
+        saved.toSortedMap().mapNotNull { (origin, der) -> WebDavCertificate.fromSaved(origin, der) }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(), emptyList())
+
+    internal fun rememberWebDavApproval(certificate: WebDavCertificate) {
+        _state.update { current ->
+            val saved = current.webDavCertificates[certificate.origin]
+            check(saved == null || saved == certificate.base64Der) { "A different WebDAV certificate is remembered for this server" }
+            current.copy(webDavCertificates = current.webDavCertificates + (certificate.origin to certificate.base64Der))
+        }
+        persist()
+    }
+
+    internal fun forgetWebDavApproval(certificate: WebDavCertificate) {
+        _state.update { current ->
+            if (current.webDavCertificates[certificate.origin] != certificate.base64Der) current
+            else current.copy(webDavCertificates = current.webDavCertificates - certificate.origin)
+        }
+        persist()
+    }
 
     internal fun mountedVaultSettings(): Map<String, VaultThumbnailTarget> = graph.providers.all.mapNotNull { provider ->
         val vault = provider as? LocalVaultBacking ?: return@mapNotNull null
-        val backing = vault.backingDirectory ?: return@mapNotNull null
+        val title = (vault as? MountedFileVault)?.vaultTitle ?: vault.backingDirectory?.name ?: return@mapNotNull null
         val id = vault.vaultSettingsId ?: return@mapNotNull null
-        provider.id to VaultThumbnailTarget(id, backing.name.ifEmpty { backing.path })
+        provider.id to VaultThumbnailTarget(id, title)
     }.toMap()
 
     internal suspend fun thumbnailVaultAt(path: String): VaultThumbnailTarget = withContext(Dispatchers.IO) {
         require(File(path).isAbsolute)
         val ref = requireNotNull(graph.local.refFor(path))
         val backing = fileVaultBacking(ref)
-        VaultThumbnailTarget(gocryptfsSettingsId(gocryptfsConfigDigest(backing)), backing.name.ifEmpty { backing.path })
+        val id = if (fileVaultAction(ref) == FileVaultAction.CRYPTOMATOR_UNLOCK) cryptomatorSettingsId(backing)
+            else gocryptfsSettingsId(gocryptfsConfigDigest(backing))
+        VaultThumbnailTarget(id, backing.name.ifEmpty { backing.path })
     }
+    internal fun fileVaultConfigName(id: String) = graph.fileVaults.configName(id)
+    internal suspend fun fileVaultPasswordConfig(id: String) = graph.fileVaults.passwordConfig(id)
     internal suspend fun fileVaultConfig(id: String) = graph.fileVaults.configContents(id)
 
     internal suspend fun enterOpenFileVault(folder: NodeRef): Boolean {
@@ -582,42 +634,109 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         File(requireNotNull(resolver.pathOf(folder)) { "Choose a directly accessible folder" })
     }
 
-    internal suspend fun fileVaultAction(folder: NodeRef): FileVaultAction? = withContext(Dispatchers.IO) {
-        if (!isLocalFolder(folder)) return@withContext null
-        val directory = resolver.pathOf(folder)?.let { File(it).toPath() } ?: return@withContext null
+    internal suspend fun fileVaultAction(folder: NodeRef) = inspectLocalVaultFolder(folder).action
+
+    internal suspend fun inspectLocalVaultFolder(folder: NodeRef): LocalVaultFolder = withContext(Dispatchers.IO) {
+        if (!isLocalFolder(folder)) return@withContext LocalVaultFolder.INDIRECT
+        val directory = resolver.pathOf(folder)?.let { File(it).toPath() } ?: return@withContext LocalVaultFolder.INDIRECT
         try {
-            if (Files.isRegularFile(directory.resolve("gocryptfs.conf"), NOFOLLOW_LINKS)) FileVaultAction.UNLOCK
-            else Files.newDirectoryStream(directory).use {
-                if (!it.iterator().hasNext() && Files.isWritable(directory)) FileVaultAction.CREATE else null
+            val config = directory.resolve(VAULT_FILE)
+            val key = directory.resolve(KEY_FILE)
+            when {
+                Files.isRegularFile(directory.resolve("gocryptfs.conf"), NOFOLLOW_LINKS) -> LocalVaultFolder.GOCRYPTFS
+                Files.isRegularFile(config, NOFOLLOW_LINKS) -> if (Files.isRegularFile(key, NOFOLLOW_LINKS))
+                    LocalVaultFolder.CRYPTOMATOR else LocalVaultFolder.MISSING_KEY
+                Files.isRegularFile(key, NOFOLLOW_LINKS) -> LocalVaultFolder.MISSING_CONFIG
+                else -> Files.newDirectoryStream(directory).use {
+                    when {
+                        it.iterator().hasNext() -> LocalVaultFolder.NOT_EMPTY
+                        Files.isWritable(directory) -> LocalVaultFolder.EMPTY
+                        else -> LocalVaultFolder.READ_ONLY
+                    }
+                }
             }
-        } catch (_: IOException) { null }
-        catch (_: java.nio.file.DirectoryIteratorException) { null }
-        catch (_: SecurityException) { null }
+        } catch (_: IOException) { LocalVaultFolder.UNREADABLE }
+        catch (_: java.nio.file.DirectoryIteratorException) { LocalVaultFolder.UNREADABLE }
+        catch (_: SecurityException) { LocalVaultFolder.UNREADABLE }
     }
 
-    suspend fun openFileVault(folder: NodeRef, password: ByteArray, create: Boolean,
-        acceptConfig: ((ByteArray) -> Boolean)? = null,
-        verified: suspend (File, String) -> Unit = { _, _ -> }) {
+    suspend fun openFileVault(folder: NodeRef, password: ByteArray, create: Boolean, cryptomator: Boolean = false,
+        acceptConfig: ((ByteArray) -> Boolean)? = null, verifyExisting: Boolean = false,
+        rememberedTitle: String? = null, verified: suspend (File, String) -> Unit = { _, _ -> }) {
         var opening: StorageRoot? = null
         try {
             val backing = fileVaultBacking(folder)
-            val opened = graph.fileVaults.open(backing, password, create, acceptConfig)
+            val opened = graph.fileVaults.open(backing, password, create, cryptomator, verifyExisting, acceptConfig)
             val root = opened.root
-            if (opened.newlyOpened) {
-                opening = root
-                verified(backing, root.ref.provider)
-            }
-            currentCoroutineContext().ensureActive()
-            check(root.ref.provider in unlockedFileVaults.value) { "Vault locked" }
-            accessJob?.cancel()
-            accessGeneration++
-            _state.update { state -> state.copy(roots = state.roots.filterNot { it.ref == root.ref } + root) }
-            navigateRoot(root)
+            if (opened.newlyOpened) opening = root
+            if (opened.newlyOpened || verifyExisting) verified(backing, root.ref.provider)
+            enterVault(root, rememberedTitle)
             opening = null
         } finally {
             password.fill(0)
             opening?.let { graph.fileVaults.lock(it.ref.provider) }
         }
+    }
+
+    internal suspend fun testLocalVault(directory: File, password: ByteArray, cryptomator: Boolean): ByteArray =
+        graph.fileVaults.testLocal(directory, password, cryptomator)
+
+    private val remoteVaultCache get() = File(getApplication<Application>().cacheDir, "cryptomator")
+
+    private suspend fun approvedVaultConnection(connection: RemoteVaultConnection) =
+        if (connection is RemoteVaultConnection.WebDav) withContext(Dispatchers.Default) {
+            connection.withRememberedApproval(_state.value.webDavCertificates)
+        } else connection
+
+    internal suspend fun testRemoteVault(connection: RemoteVaultConnection, password: ByteArray): ByteArray = try {
+        graph.fileVaults.testRemote(approvedVaultConnection(connection), remoteVaultCache, password)
+    } finally { password.fill(0) }
+
+    internal suspend fun openRemoteFileVault(connection: RemoteVaultConnection, password: ByteArray, create: Boolean,
+        acceptConfig: ((ByteArray) -> Boolean)? = null, verifyExisting: Boolean = false, rememberedTitle: String? = null,
+        verified: suspend (String) -> Unit = {}) {
+        val opened = try {
+            graph.fileVaults.openRemote(approvedVaultConnection(connection), remoteVaultCache, password, create,
+                verifyExisting = verifyExisting, acceptConfig = acceptConfig)
+        } finally { password.fill(0) }
+        try {
+            if (opened.newlyOpened || verifyExisting) verified(opened.root.ref.provider)
+            enterVault(opened.root, rememberedTitle)
+        } catch (error: Throwable) {
+            if (opened.newlyOpened) graph.fileVaults.lock(opened.root.ref.provider)
+            throw error
+        }
+    }
+
+    private suspend fun enterVault(root: StorageRoot, rememberedTitle: String?) {
+        val mount = graph.providers.provider(root.ref) as MountedFileVault
+        val generation = vaultNameGeneration
+        val destination = mount.remoteBookmark ?: mount.backingDirectory?.let { Destination.Vault(it.path) }
+        val fallback = rememberedTitle ?: mount.rememberedTitle ?: destination?.let(bookmarks::knownVaultTitle)
+        val name = withContext(Dispatchers.IO) {
+            try { mount.rememberedVaultId?.let(rememberedVaults::titleOf) }
+            catch (_: VaultLocked) { fallback }
+            catch (_: VaultUnreadable) { fallback }
+            catch (_: IOException) { fallback }
+        }
+        currentCoroutineContext().ensureActive()
+        check(root.ref.provider in unlockedFileVaults.value) { "Vault locked" }
+        if (generation == vaultNameGeneration) mount.rememberedTitle = name
+        val named = root.copy(title = mount.vaultTitle)
+        accessJob?.cancel()
+        accessGeneration++
+        _state.update { state -> state.copy(roots = state.roots.filterNot { it.ref == root.ref } + named) }
+        navigateRoot(named)
+    }
+
+    private fun applyVaultNames(locations: List<RememberedVault>) {
+        vaultNameGeneration++
+        val byId = locations.associate { it.id to it.title }
+        val mounts = graph.providers.all.filterIsInstance<MountedFileVault>()
+        for (mount in mounts) mount.rememberedTitle = byId[mount.rememberedVaultId]
+        val titles = mounts.associate { it.id to it.vaultTitle }
+        _state.update { it.withMountedVaultNames(titles) }
+        bookmarks.applyVaultNames(locations)
     }
 
     fun lockFileVaults(id: String) = graph.fileVaults.lock(id)
@@ -680,7 +799,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 recent = it.recent.filterNot(::privateLocation), bookmarks = it.bookmarks.filter(::retained),
                 homeBookmarks = it.homeBookmarks.filter(::retained), overlay = it.overlay.takeUnless { closeOverlay },
                 clipboard = it.clipboard?.takeUnless { clip -> clip.entries.any { closed(it.ref) } },
-                vaultShare = it.vaultShare?.takeUnless { entry -> closed(entry.ref) },
+                vaultShare = it.vaultShare?.takeUnless { entries -> entries.any { entry -> closed(entry.ref) } },
                 screen = active?.screen ?: Screen.HOME, backStack = active?.backStack.orEmpty())
         }
         if (leaving) showFrontTab()
@@ -716,7 +835,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             } else it
             opening.copy(tabs = if (it.tabs.isEmpty()) listOf(updated) else it.tabs.map { tab -> if (tab.id == current.id) updated else tab },
                 activeTabId = current.id,
-                recent = (listOf(location) + it.recent.filter { old -> old.ref != location.ref }).take(30))
+                recent = (listOf(location) + it.recent.filter { old -> old.ref != location.ref }).take(RECENT_LOCATION_LIMIT))
                 // Push the source screen even if BROWSER is already in the back stack: opening a result is a
                 // forward step.
                 .showing(Screen.BROWSER, if (entering) it.backStack + it.screen else it.backStack)
@@ -781,6 +900,17 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     fun openBookmark(bookmark: Bookmark, showVaultDirectory: Boolean = false) {
         bookmarkJob?.cancel()
         val place = when (val destination = bookmark.destination) {
+            is Destination.RemoteVault -> {
+                bookmarkJob = viewModelScope.launch {
+                    val from = state.value
+                    val opened = graph.fileVaults.openedRemoteRoot(destination.vaultId)
+                    val now = state.value
+                    if (now.activeTabId != from.activeTabId || now.location != from.location || now.overlay != from.overlay) return@launch
+                    if (opened != null) navigateRoot(opened)
+                    else showOverlay(Overlay.RemoteVaultLogin(destination))
+                }
+                return
+            }
             is Destination.Vault -> {
                 bookmarkJob = viewModelScope.launch { openBookmarkedVault(destination, showVaultDirectory) }
                 return
@@ -821,11 +951,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             val directory = File(destination.backingPath)
             require(directory.isAbsolute)
             if (showDirectory) {
-                val ref = requireNotNull(graph.local.refFor(destination.backingPath))
-                val entry = withContext(Dispatchers.IO) { graph.providers.provider(ref).stat(ref) }
-                require(entry.directory)
-                val location = resolver.locate(destination.backingPath)?.location?.takeIf { it.ref == ref }
-                    ?: Location(listOf(Crumb(ref, entry.name)))
+                val location = localVaultLocation(destination.backingPath)
                 if (stillHere()) navigate(location)
                 return
             }
@@ -834,7 +960,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             if (opened != null) { navigateRoot(opened); return }
             val entry = withContext(Dispatchers.IO) {
                 val ref = requireNotNull(graph.local.refFor(destination.backingPath))
-                require(fileVaultAction(ref) == FileVaultAction.UNLOCK)
+                require(fileVaultAction(ref) in setOf(FileVaultAction.UNLOCK, FileVaultAction.CRYPTOMATOR_UNLOCK))
                 graph.providers.provider(ref).stat(ref)
             }
             if (stillHere()) showOverlay(Overlay.OpenBookmarkedVault(entry))
@@ -1433,24 +1559,31 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     fun shareFromViewer(entry: Entry) {
-        if (entry.ref.isVaultEntry) { requestVaultShare(entry); return }
-        _state.update { it.copy(selected = setOf(entry.ref)) }
-        _shareRequests.tryEmit(entry)
+        if (!entry.ref.isVaultEntry) _state.update { it.copy(selected = setOf(entry.ref)) }
+        shareEntries(listOf(entry))
     }
 
-    internal fun requestVaultShare(entry: Entry) {
-        if (!entry.ref.isVaultEntry || entry.ref.provider !in unlockedFileVaults.value ||
-            entry.directory || Capability.READ !in entry.capabilities) return
-        if (_state.value.session.skipVaultShareWarning) _shareRequests.tryEmit(entry)
-        else _state.update { it.copy(vaultShare = entry) }
+    internal fun shareEntries(entries: List<Entry>) {
+        val selection = entries.toList()
+        if (selection.isEmpty() || selection.any { it.directory || Capability.READ !in it.capabilities }) return
+        requireArchivePassword(selection) {
+            if (!vaultsAvailableForShare(selection)) return@requireArchivePassword
+            if (selection.any { it.ref.isVaultEntry } && !_state.value.session.skipVaultShareWarning) {
+                _state.update { it.copy(vaultShare = selection) }
+            } else _shareRequests.tryEmit(selection)
+        }
     }
+
+    private fun vaultsAvailableForShare(entries: List<Entry>) =
+        entries.none { it.ref.isVaultEntry && it.ref.provider !in unlockedFileVaults.value }
 
     internal fun dismissVaultShare() { _state.update { it.copy(vaultShare = null) } }
 
-    internal fun confirmVaultShare(entry: Entry, skip: Boolean) {
-        if (_state.value.vaultShare != entry || entry.ref.provider !in unlockedFileVaults.value) return
+    internal fun confirmVaultShare(entries: List<Entry>, skip: Boolean) {
+        val pending = _state.value.vaultShare ?: return
+        if (pending != entries || !vaultsAvailableForShare(pending)) return
         _state.update { it.copy(vaultShare = null, session = it.session.copy(skipVaultShareWarning = skip)) }
-        _shareRequests.tryEmit(entry)
+        _shareRequests.tryEmit(pending)
     }
 
     fun siblingsOf(entry: Entry, predicate: (Entry) -> Boolean): List<Entry> {
@@ -1928,6 +2061,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     // Startup can resume immediately, so all fields must be initialized before launching it.
     init {
+        viewModelScope.launch { rememberedVaults.changes.collect(::applyVaultNames) }
+        viewModelScope.launch { bookmarks.observeVaultBookmarks(rememberedVaults) }
         viewModelScope.launch {
             state.map { it.screenshotVault }.distinctUntilChanged().collect { active ->
                 for (id in vaultScreenshotExceptions.value) if (id != active) allowVaultScreenshots(id, false)
