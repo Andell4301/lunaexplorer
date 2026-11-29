@@ -14,7 +14,6 @@ import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.SubtitleParser
 import com.lunaexplorer.app.playback.MAX_SUBTITLE_BYTES
 import com.lunaexplorer.app.playback.PlaybackSource
-import com.lunaexplorer.app.playback.VaultMediaDiagnostics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -43,9 +42,9 @@ internal suspend fun readAssSubtitles(
     identity: MediaTrackIdentity,
     endTimeUs: Long? = null,
     onProgress: (Float?) -> Unit = {},
-): AssSubtitleData = VaultMediaDiagnostics.protect(source.vaultId != null) {
+): AssSubtitleData {
     val context = currentCoroutineContext()
-    runInterruptible(Dispatchers.IO) {
+    return runInterruptible(Dispatchers.IO) {
         val ass = MatroskaAssTrack(identity, endTimeUs, onProgress)
         val output = object : ExtractorOutput {
             override fun track(id: Int, type: Int): TrackOutput = DiscardingTrackOutput()

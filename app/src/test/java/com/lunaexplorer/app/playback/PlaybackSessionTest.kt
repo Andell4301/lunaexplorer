@@ -1,8 +1,10 @@
 package com.lunaexplorer.app.playback
 
+import android.content.Context
 import android.os.Bundle
 import android.os.Looper
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.analytics.MediaMetricsListener
 import androidx.media3.session.MediaSession
 import com.lunaexplorer.app.LunaApplication
 import org.junit.After
@@ -43,6 +45,13 @@ class PlaybackSessionTest {
         assertNull(BackgroundPlayback.session)
         assertTrue("Nothing to carry, so nothing to refuse", playback.start())
         assertNull(shadowOf(context).nextStartedService)
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun `Media3 cannot open a platform diagnostics session`() {
+        shadowOf(context).setSystemService(Context.MEDIA_METRICS_SERVICE, Any())
+        assertNull(MediaMetricsListener.create(context.applicationContext))
     }
 
     @Test fun `the service is asked for again once it has gone`() {

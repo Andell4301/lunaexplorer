@@ -15,11 +15,7 @@ import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
-import android.util.Base64
-import android.view.ViewGroup
-import android.webkit.WebView
 import androidx.media3.common.text.Cue
-import androidx.media3.ui.SubtitleView
 import com.lunaexplorer.app.model.SubtitleAppearance
 import com.lunaexplorer.app.model.SubtitlePosition
 import org.junit.Assert.*
@@ -27,7 +23,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -139,24 +135,9 @@ class SubtitlePreservationTest {
         assertEquals("Dialogue", result[1].text.toString())
     }
 
-    @Test fun `vertical cues reuse their writing mode renderer between lines and release it on close`() {
-        val view = LunaSubtitleView(RuntimeEnvironment.getApplication())
-        view.layout(0, 0, 1280, 720)
-        view.setCues(listOf(Cue.Builder().setText("縦書き").setVerticalType(Cue.VERTICAL_TYPE_RL).build()))
-        val vertical = view.getChildAt(1) as SubtitleView
-        val output = vertical.getChildAt(0) as ViewGroup
-        val web = (0 until output.childCount).map { output.getChildAt(it) }.filterIsInstance<WebView>().single()
-        val html = String(Base64.decode(shadowOf(web).lastLoadData.data, Base64.DEFAULT), Charsets.UTF_8)
-        assertTrue(html.contains("writing-mode:vertical-rl"))
-        view.setCues(emptyList())
-        assertEquals(2, view.childCount)
-        assertEquals(android.view.View.INVISIBLE, vertical.visibility)
-        assertFalse(shadowOf(web).wasDestroyCalled())
-        view.setCues(listOf(Cue.Builder().setText("続き").setVerticalType(Cue.VERTICAL_TYPE_RL).build()))
-        assertSame(vertical, view.getChildAt(1))
-        assertEquals(android.view.View.VISIBLE, vertical.visibility)
-        view.setCues(null)
-        assertEquals(1, view.childCount)
-        assertTrue(shadowOf(web).wasDestroyCalled())
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `vertical subtitles lay out graphemes and ruby in both column directions`() {
+        checkVerticalSubtitleColumns(RuntimeEnvironment.getApplication())
     }
 }

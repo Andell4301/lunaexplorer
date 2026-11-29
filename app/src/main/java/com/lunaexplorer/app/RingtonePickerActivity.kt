@@ -175,10 +175,12 @@ class RingtonePickerActivity : ComponentActivity() {
                 }
             }
             LaunchedEffect(Unit) {
+                val app = application as LunaApplication
                 try {
-                    val saved = withContext(Dispatchers.IO) { (application as LunaApplication).graph.database.loadSession() }
+                    val saved = withContext(Dispatchers.IO) { app.graph.database.loadSession() }
                     if (saved != null) preferences = saved.preferences
                 } catch (_: Exception) { ensureActive() }
+                app.configureStartupEmojiFont(preferences.requestEmojiFontOnStartup)
             }
             LaunchedEffect(request) {
                 val tones = try { withContext(Dispatchers.IO) { installedSounds(applicationContext, request.type) } }

@@ -158,6 +158,7 @@ data class Preferences(
     val sidebarTools: List<HomeTool> = HomeTool.sidebarDefaults,
     val sidebarCategories: List<MediaCategory> = MediaCategory.entries,
     val sidebarRecentCount: Int = 4,
+    val requestEmojiFontOnStartup: Boolean = false,
 ) {
     fun thumbnailsOn(provider: String): NetworkThumbnails = networkThumbnails.on(provider)
 

@@ -34,6 +34,8 @@ internal fun PdfSelectablePage(
     modifier: Modifier = Modifier,
     findMatches: List<PdfFindMatch> = emptyList(),
     currentMatch: PdfFindMatch? = null,
+    drawStartHandle: Boolean = true,
+    drawEndHandle: Boolean = true,
 ) {
     var drawnSize by remember(image) { mutableStateOf(IntSize.Zero) }
     val coordinates = PdfPageCoordinates(widthPoints, heightPoints, drawnSize)
@@ -106,6 +108,7 @@ internal fun PdfSelectablePage(
                     drawRect(highlight, rect.topLeft, rect.size)
                 }
                 listOf(true, false).forEach { start ->
+                    if ((start && !drawStartHandle) || (!start && !drawEndHandle)) return@forEach
                     selected.handleAnchor(start)?.let { point ->
                         val anchor = coordinates.toScreen(point)
                         val circle = anchor + Offset(0f, handleStem / currentScale)

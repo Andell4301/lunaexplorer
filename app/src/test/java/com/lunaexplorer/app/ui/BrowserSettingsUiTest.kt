@@ -27,6 +27,18 @@ import org.robolectric.shadows.ShadowDialog
 @Config(sdk = [35], application = LunaApplication::class)
 class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
 
+    @Test
+    fun startupEmojiRequestsCanBeEnabledAndDisabledFromAdvancedSettings() {
+        awaitListing()
+        openSettingsPage("Advanced")
+        val viewModel = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        val toggle = compose.onNodeWithText("Request updated emoji font on startup")
+        toggle.performClick()
+        awaitCondition("Emoji font request enabled", 10_000) { viewModel.state.value.preferences.requestEmojiFontOnStartup }
+        toggle.performClick()
+        awaitCondition("Emoji font request disabled", 10_000) { !viewModel.state.value.preferences.requestEmojiFontOnStartup }
+    }
+
     private fun cryptomatorStorage(storage: String) {
         openSettingsPage("Vaults")
         compose.onNodeWithText("Cryptomator").performScrollTo().performClick()

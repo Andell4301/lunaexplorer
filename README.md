@@ -30,6 +30,14 @@ I'm primarily a Python and Rust developer. I'm very new to Kotlin. I'm learning,
 - **Tools:** storage analysis, duplicate detection, installed-app inspection, APK extraction, package installation, checksums and file metadata.
 - **Appearance:** light and dark themes, accent colors, colorful icons, adjustable sizing, and a tablet sidebar.
 
+## Diagnostics
+
+Luna does not send analytics or crash reports. **Settings → Debug log** lets you record a local log and choose whether to copy or save it. Recording is off by default.
+
+Luna uses native renderers for the terminal, document previews and subtitles on all supported Android versions. On Android 9 and later, Luna also blocks Android System WebView from starting in its process, including through a library. This prevents WebView’s own crash reporter from starting. [Android WebView reporting](https://developer.android.com/develop/ui/views/layout/webapps/webview-privacy)
+
+When an EPUB chapter references external content, the reader shows the addresses and asks which to load. **Keep offline** reads the packaged content. Approval lasts until you close the book.
+
 ## Build
 
 Requirements:

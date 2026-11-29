@@ -1,6 +1,5 @@
 package com.lunaexplorer.app.ui
 
-import com.lunaexplorer.app.playback.VaultMediaDiagnostics
 import com.lunaexplorer.app.playback.MAX_SUBTITLE_BYTES
 import android.net.Uri
 import android.media.AudioManager
@@ -171,37 +170,35 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
     }
 
     LaunchedEffect(entry.ref) {
-        VaultMediaDiagnostics.protect(privateMedia) {
-            var session: MediaPlayback? = null
-            val directory = File(context.cacheDir, "subtitles/${UUID.randomUUID()}")
-            try {
-                val source = withContext(Dispatchers.IO) {
-                    viewModel.files.playbackSource(entry)
+        var session: MediaPlayback? = null
+        val directory = File(context.cacheDir, "subtitles/${UUID.randomUUID()}")
+        try {
+            val source = withContext(Dispatchers.IO) {
+                viewModel.files.playbackSource(entry)
+            }
+            val opened = MediaPlayback(context, source, directory, entry.name)
+            session = opened
+            viewModel.takePlayback(entry.ref)?.let { opened.startAt(it) }
+            playback = opened
+            viewModel.awaitViewerClose(entry.ref)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            failure = error.message ?: "This file could not be played"
+        } catch (error: LinkageError) {
+            failure = "The media player is unavailable on this device"
+        } finally {
+            playback = null
+            val open = session
+            if (open != null) {
+                // A recreation only: this ViewModel survives one, and the same viewer comes back.
+                if (activity?.isChangingConfigurations == true) {
+                    open.refreshPosition()
+                    viewModel.rememberPlayback(PlaybackResume(entry.ref, open.position, open.playing))
                 }
-                val opened = MediaPlayback(context, source, directory, entry.name)
-                session = opened
-                viewModel.takePlayback(entry.ref)?.let { opened.startAt(it) }
-                playback = opened
-                viewModel.awaitViewerClose(entry.ref)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                failure = error.message ?: "This file could not be played"
-            } catch (error: LinkageError) {
-                failure = "The media player is unavailable on this device"
-            } finally {
-                playback = null
-                val open = session
-                if (open != null) {
-                    // A recreation only: this ViewModel survives one, and the same viewer comes back.
-                    if (activity?.isChangingConfigurations == true) {
-                        open.refreshPosition()
-                        viewModel.rememberPlayback(PlaybackResume(entry.ref, open.position, open.playing))
-                    }
-                    open.close()
-                } else withContext(NonCancellable + Dispatchers.IO) {
-                    directory.deleteRecursively()
-                }
+                open.close()
+            } else withContext(NonCancellable + Dispatchers.IO) {
+                directory.deleteRecursively()
             }
         }
     }

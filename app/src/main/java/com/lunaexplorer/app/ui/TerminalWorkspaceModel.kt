@@ -45,7 +45,6 @@ internal class TerminalWorkspaceModel(application: Application) : AndroidViewMod
             connect(columns, rows)
         }
         protection.onDisconnect = session::close
-        surface.onFailure = session::fail
         active = LiveTerminal(session, surface, protection)
         viewModelScope.launch {
             try {

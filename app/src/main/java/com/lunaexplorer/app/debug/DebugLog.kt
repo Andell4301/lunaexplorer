@@ -2,7 +2,6 @@ package com.lunaexplorer.app.debug
 
 import android.content.Context
 import android.os.Build
-import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,7 +19,6 @@ import java.util.concurrent.atomic.AtomicInteger
 class DebugLog(
     private val directory: File,
     val maxChars: Int = DEFAULT_MAX_CHARS,
-    private val mirror: ((Level, String) -> Unit)? = null,
 ) {
     enum class Level(val letter: Char) { DEBUG('D'), INFO('I'), WARN('W'), ERROR('E') }
 
@@ -74,7 +72,6 @@ class DebugLog(
             }
             _changes.value = _changes.value + 1
         }
-        mirror?.let { runCatching { it(level, entry) } }
     }
 
     fun setRecording(on: Boolean, about: String? = null) {
@@ -243,7 +240,7 @@ class DebugLog(
         fun install(context: Context): DebugLog {
             // Must be set before SLF4J's first logger lookup.
             System.setProperty("slf4j.provider", LunaSlf4jProvider::class.java.name)
-            val log = DebugLog(File(context.applicationContext.filesDir, "logs"), mirror = ::logcat)
+            val log = DebugLog(File(context.applicationContext.filesDir, "logs"))
             installed?.close()
             installed = log
             val previous = Thread.getDefaultUncaughtExceptionHandler()
@@ -277,16 +274,6 @@ class DebugLog(
 
         private fun lineCount(text: String): Int =
             text.count { it == '\n' } + if (text.isNotEmpty() && !text.endsWith('\n')) 1 else 0
-
-        private fun logcat(level: Level, entry: String) {
-            val priority = when (level) {
-                Level.DEBUG -> Log.DEBUG
-                Level.INFO -> Log.INFO
-                Level.WARN -> Log.WARN
-                Level.ERROR -> Log.ERROR
-            }
-            Log.println(priority, TAG, entry.trimEnd())
-        }
 
         inline fun d(tag: String, message: () -> String) = emit(Level.DEBUG, tag, null, message)
         inline fun i(tag: String, message: () -> String) = emit(Level.INFO, tag, null, message)

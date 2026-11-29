@@ -7,6 +7,7 @@ import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lunaexplorer.app.AppGraph
+import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.model.*
 import com.lunaexplorer.app.storage.ShellAddressable
@@ -2106,6 +2107,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 sessionError = "Saved navigation could not be restored: ${e.message}"; null
             }
             val initial = restored ?: BrowserState()
+            getApplication<LunaApplication>().configureStartupEmojiFont(initial.preferences.requestEmojiFontOnStartup)
             // Accounts must be in place before their roots are enumerated.
             graph.restoreAccounts(initial)
             val roots = try { loadRoots(initial.preferences) }

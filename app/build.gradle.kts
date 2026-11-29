@@ -33,14 +33,16 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "1.10.0"
+        versionCode = 22
+        versionName = "1.11.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
         }
     }
     buildFeatures { compose = true; aidl = true }
+    // The terminal renderer uses Luna's existing PTY.
+    packaging.jniLibs.excludes += "**/libtermux.so"
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -89,8 +91,11 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("androidx.activity:activity-compose:1.11.0")
     implementation("androidx.core:core-ktx:1.17.0")
+    implementation("androidx.emoji2:emoji2:1.4.0")
     implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+    implementation("com.github.termux.termux-app:terminal-view:v0.118.3")
+    implementation("com.artifex.mupdf:fitz:1.28.5")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.3")
     implementation("androidx.work:work-runtime-ktx:2.10.4")
@@ -257,21 +262,6 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         require(missingHandlers.isEmpty()) {
             "Release DEX is missing smbj event handlers in ${missingHandlers.keys}; closed trees would stay cached"
         }
-        val terminalCallbacks = listOf(
-            "ready" to "()V",
-            "tapped" to "()V",
-            "screenReaderEnabled" to "()Z",
-            "input" to "(Ljava/lang/String;)V",
-            "resize" to "(II)V",
-            "written" to "(I)V",
-            "directory" to "(Ljava/lang/String;)V",
-        )
-        val missingTerminalCallbacks = terminalCallbacks.filterNot { (name, signature) ->
-            hasMethod("Lcom/lunaexplorer/app/ui/TerminalBridge;", name, signature)
-        }
-        require(missingTerminalCallbacks.isEmpty()) {
-            "Release DEX is missing terminal JavaScript callbacks: $missingTerminalCallbacks"
-        }
         val nativeMethods = mapOf(
             "open" to "([B[[BII)[I",
             "read" to "(II[BII)I",
@@ -310,6 +300,15 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         )
         require(assMethods.all { (name, sig) -> hasMethod("Lcom/lunaexplorer/app/ui/LibassNative;", name, sig) }) {
             "Release DEX is missing ASS renderer JNI entry points"
+        }
+        val documentMethods = listOf(
+            Triple("Context", "initNative", "()I"),
+            Triple("Document", "layout", "(FFF)V"),
+            Triple("SeekableInputStream", "read", "([B)I"),
+            Triple("Link", "getURI", "()Ljava/lang/String;"),
+        )
+        require(documentMethods.all { (cls, name, sig) -> hasMethod("Lcom/artifex/mupdf/fitz/$cls;", name, sig) }) {
+            "Release DEX is missing MuPDF JNI entry points"
         }
         val fields = mapOf(
             "Lorg/cryptomator/cryptolib/common/MasterkeyFile;" to "encMasterKey",

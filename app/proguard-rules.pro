@@ -1,5 +1,8 @@
 # R8 rules for reflective entry points and optional dependencies.
 
+# Libraries' Android logs can otherwise be included in system diagnostics.
+-maximumremovedandroidloglevel 7
+
 -keep class com.lunaexplorer.app.work.ProcedureScheduleWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
@@ -109,7 +112,5 @@
 -keep class com.lunaexplorer.app.storage.gocryptfs.NativeVolume { native <methods>; }
 -keep class com.lunaexplorer.app.ui.LibassNative { native <methods>; }
 
-# The offline terminal calls these methods through the WebView JavaScript bridge.
--keep class com.lunaexplorer.app.ui.TerminalBridge {
-    @android.webkit.JavascriptInterface <methods>;
-}
+# MuPDF initializes its Java wrappers, fields and stream callbacks by name from JNI.
+-keep class com.artifex.mupdf.fitz.** { *; }

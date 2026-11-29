@@ -17,7 +17,6 @@ import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.SubscriptSpan
 import android.text.style.SuperscriptSpan
-import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import android.util.TypedValue
 import android.widget.FrameLayout
@@ -37,7 +36,7 @@ internal class LunaSubtitleView @JvmOverloads constructor(
     private val previewTextSizeSp: Float? = null,
 ) : FrameLayout(context) {
     private val subtitleView = SubtitleView(context)
-    private var verticalView: SubtitleView? = null
+    private var verticalView: VerticalSubtitleView? = null
     private var originalCues: List<Cue> = emptyList()
 
     var appearance: SubtitleAppearance = SubtitleAppearance()
@@ -60,7 +59,6 @@ internal class LunaSubtitleView @JvmOverloads constructor(
 
     private fun applyAppearance() {
         applyAppearance(subtitleView)
-        verticalView?.let(::applyAppearance)
         renderCues()
     }
 
@@ -92,36 +90,18 @@ internal class LunaSubtitleView @JvmOverloads constructor(
         val (vertical, horizontal) = positioned.partition { it.bitmap == null && it.verticalType != Cue.TYPE_UNSET }
         subtitleView.setCues(outlinedSubtitleCues(horizontal, appearance))
         if (vertical.isEmpty()) {
-            verticalView?.let { it.setCues(emptyList()); it.visibility = INVISIBLE }
+            verticalView?.update(emptyList(), appearance)
         } else {
-            val view = verticalView ?: SubtitleView(context).also {
-                it.setViewType(SubtitleView.VIEW_TYPE_WEB)
+            val view = verticalView ?: VerticalSubtitleView(context, previewTextSizeSp).also {
                 addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
                 verticalView = it
-                applyAppearance(it)
             }
-            view.visibility = VISIBLE
-            view.setCues(vertical.map { cue ->
-                if (!appearance.enabled) cue else {
-                    val text = SpannableStringBuilder(cue.text)
-                    val family = when (appearance.font) {
-                        SubtitleFont.DEFAULT, SubtitleFont.SANS_SERIF -> "sans-serif"
-                        SubtitleFont.SERIF -> "serif"
-                        SubtitleFont.MONOSPACE -> "monospace"
-                    }
-                    text.setSpan(TypefaceSpan(family), 0, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    if (appearance.bold) text.setSpan(StyleSpan(Typeface.BOLD), 0, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    cue.buildUpon().setText(text).build()
-                }
-            })
+            view.update(vertical, appearance)
         }
     }
 
     private fun releaseVerticalView() {
-        verticalView?.let {
-            removeView(it)
-            it.setViewType(SubtitleView.VIEW_TYPE_CANVAS)
-        }
+        verticalView?.let(::removeView)
         verticalView = null
     }
 
@@ -179,7 +159,7 @@ internal fun styledSubtitleCues(cues: List<Cue>, appearance: SubtitleAppearance)
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-private fun subtitleCaptionStyle(appearance: SubtitleAppearance): CaptionStyleCompat {
+internal fun subtitleCaptionStyle(appearance: SubtitleAppearance): CaptionStyleCompat {
     val typeface = when (appearance.font) {
         SubtitleFont.DEFAULT -> Typeface.DEFAULT
         SubtitleFont.SANS_SERIF -> Typeface.SANS_SERIF

@@ -3,6 +3,7 @@ package com.lunaexplorer.app.ui
 import com.lunaexplorer.app.terminal.TerminalConnection
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
@@ -176,7 +177,7 @@ class TerminalSessionTest {
         } finally { release.countDown(); parent.cancel(); terminal.close() }
     }
 
-    @Test fun `input is copied before the caller can reuse its byte array`() = runBlocking {
+    @Test fun `a burst of keys waits for the writer even when the caller reuses its buffer`() = runBlocking {
         val terminal = FakeConnection()
         val parent = parent()
         val started = CountDownLatch(1)
@@ -189,11 +190,17 @@ class TerminalSessionTest {
             }
             assertTrue(started.await(5, TimeUnit.SECONDS))
             val bytes = byteArrayOf(27, 91, 65)
-            session.input(bytes)
+            val expected = ByteArrayOutputStream()
+            repeat(160) { index ->
+                bytes[2] = (65 + index % 4).toByte()
+                session.input(bytes)
+                expected.write(bytes)
+            }
             bytes.fill(0)
             release.countDown()
             assertTrue(terminal.wrote.await(5, TimeUnit.SECONDS))
-            assertArrayEquals(byteArrayOf(27, 91, 65), terminal.written.toByteArray())
+            withTimeout(5_000) { while (terminal.written.size() < expected.size()) delay(5) }
+            assertArrayEquals(expected.toByteArray(), terminal.written.toByteArray())
             session.close()
         } finally { release.countDown(); parent.cancel(); terminal.close() }
     }

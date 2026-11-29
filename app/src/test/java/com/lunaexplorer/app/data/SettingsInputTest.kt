@@ -1,13 +1,31 @@
 package com.lunaexplorer.app.data
 
+import com.lunaexplorer.app.model.BrowserState
+import com.lunaexplorer.app.model.Preferences
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsInputTest {
+    @Test fun `the emoji font opt-in survives a selective settings import and a restart`() {
+        val ids = setOf("advanced.requestEmojiFontOnStartup")
+        val enabled = TransferSource(preferences = Preferences(requestEmojiFontOnStartup = true))
+        val document = TransferCodec.export(enabled, ids, "test", 0)
+        val previous = SessionCodec.decode("""{"preferences":{"showHidden":true}}""")
+        val current = TransferSource(preferences = previous.preferences)
+        val preview = SettingsPreviewer.of(document, current)
+
+        assertFalse(SettingsPreviewer.apply(preview, current, emptySet()).source.preferences.requestEmojiFontOnStartup)
+        val imported = SettingsPreviewer.apply(preview, current, ids).source.preferences
+        val reopened = SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported)))
+        assertTrue(reopened.preferences.requestEmojiFontOnStartup)
+        assertTrue(reopened.preferences.showHidden)
+    }
+
     @Test fun `an import replaces existing defaults in place and appends new entries in file order`() {
         val id = "defaults.apps"
         val kept = OpenDefault("ext:md", "reader", "", "")

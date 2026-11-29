@@ -12,7 +12,6 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
-import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
@@ -46,7 +45,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -57,7 +55,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
-import kotlin.coroutines.resume
 
 @RunWith(AndroidJUnit4::class)
 class TerminalInputInstrumentedTest {
@@ -67,10 +64,10 @@ class TerminalInputInstrumentedTest {
         val controller = withContext(Dispatchers.Main) {
             TerminalSurfaceController().apply { setTapOpensKeyboard(false) }
         }
-        lateinit var web: WebView
+        lateinit var surface: NativeTerminalView
         var container: View? = null
         suspend fun visible() = withContext(Dispatchers.Main) {
-            ViewCompat.getRootWindowInsets(web)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+            ViewCompat.getRootWindowInsets(surface)?.isVisible(WindowInsetsCompat.Type.ime()) == true
         }
         suspend fun awaitKeyboard(shown: Boolean, stage: String) {
             val reached = withTimeoutOrNull(5_000) {
@@ -88,10 +85,10 @@ class TerminalInputInstrumentedTest {
                         val visible = Rect()
                         val frame = Rect()
                         val origin = IntArray(2)
-                        if (!web.hasWindowFocus() || !web.getLocalVisibleRect(visible)) null else {
-                            web.getLocationOnScreen(origin)
+                        if (!surface.hasWindowFocus() || !surface.getLocalVisibleRect(visible)) null else {
+                            surface.getLocationOnScreen(origin)
                             visible.offset(origin[0], origin[1])
-                            web.getWindowVisibleDisplayFrame(frame)
+                            surface.getWindowVisibleDisplayFrame(frame)
                             visible.takeIf { it.intersect(frame) && it.width() > 4 && it.height() > 4 }
                         }
                     }
@@ -129,8 +126,8 @@ class TerminalInputInstrumentedTest {
                 }
             }
             withTimeout(30_000) {
-                web = withContext(Dispatchers.Main) {
-                    var view: WebView? = null
+                surface = withContext(Dispatchers.Main) {
+                    var view: NativeTerminalView? = null
                     while (view == null) {
                         view = terminalView(container)
                         if (view == null) delay(20)
@@ -139,7 +136,7 @@ class TerminalInputInstrumentedTest {
                 }
                 controller.write("$ ".toByteArray())
                 withContext(Dispatchers.Main) {
-                    web.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(web.windowToken, 0)
+                    surface.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(surface.windowToken, 0)
                 }
                 awaitKeyboard(false, "Keyboard starts hidden")
                 tap()
@@ -149,13 +146,13 @@ class TerminalInputInstrumentedTest {
                 tap()
                 awaitKeyboard(true, "Tap enabled opens keyboard")
                 withContext(Dispatchers.Main) {
-                    web.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(web.windowToken, 0)
+                    surface.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(surface.windowToken, 0)
                 }
                 awaitKeyboard(false, "Keyboard can be hidden after tap")
                 tap()
                 awaitKeyboard(true, "Tap reopens keyboard after hiding")
                 withContext(Dispatchers.Main) {
-                    web.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(web.windowToken, 0)
+                    surface.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(surface.windowToken, 0)
                 }
                 awaitKeyboard(false, "Keyboard can be hidden after reopening")
                 controller.setTapOpensKeyboard(false)
@@ -173,18 +170,18 @@ class TerminalInputInstrumentedTest {
     @Test fun rawKeyboardKeysReachTerminalOnceWithModifiersAndApplicationCursorMode() = runBlocking {
         val controller = withContext(Dispatchers.Main) { TerminalSurfaceController() }
         val input = Channel<ByteArray>(Channel.UNLIMITED)
-        lateinit var web: WebView
+        lateinit var surface: NativeTerminalView
         try {
             activity.scenario.onActivity {
                 controller.onInput = { bytes -> input.trySend(bytes) }
-                web = controller.view(it)
-                it.setContentView(web)
+                surface = controller.view(it)
+                it.setContentView(surface)
             }
             withTimeout(15_000) {
                 controller.write("$ ".toByteArray())
                 controller.showKeyboard()
-                while (evaluate(web, "document.activeElement === terminal.textarea") != "true") delay(20)
-                val connection = terminalInputConnection(web, disabled = true).second
+                awaitSurface { surface.isFocused }
+                val connection = terminalInputConnection(surface, disabled = true).second
                 sendToInputConnection(connection) {
                     commitText("one", 1)
                     sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
@@ -205,8 +202,8 @@ class TerminalInputInstrumentedTest {
                             KeyEvent.KEYCODE_X to KeyEvent.META_ALT_ON, KeyEvent.KEYCODE_DPAD_UP to 0,
                             KeyEvent.KEYCODE_DEL to 0)) {
                         val now = SystemClock.uptimeMillis()
-                        web.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, key, 0, modifiers))
-                        web.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, key, 0, modifiers))
+                        surface.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, key, 0, modifiers))
+                        surface.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, key, 0, modifiers))
                     }
                 }
                 assertEquals("\u0003\u001bx\u001bOA\u007f", receiveInput(input, 7))
@@ -224,36 +221,38 @@ class TerminalInputInstrumentedTest {
             TerminalSurfaceController().apply { setDisableSuggestions(false) }
         }
         val input = Channel<ByteArray>(Channel.UNLIMITED)
-        lateinit var web: WebView
+        lateinit var surface: NativeTerminalView
         try {
             activity.scenario.onActivity {
                 controller.onInput = { bytes -> input.trySend(bytes) }
-                web = controller.view(it)
-                it.setContentView(web)
+                surface = controller.view(it)
+                it.setContentView(surface)
             }
             withTimeout(15_000) {
                 controller.write("$ ".toByteArray())
-                controller.showKeyboard()
-                while (evaluate(web, "document.activeElement === terminal.textarea") != "true") delay(20)
-                var connection = terminalInputConnection(web, disabled = false).second
                 for ((disabled, prefix, suffix) in listOf(Triple(true, "hel", "lo "), Triple(false, "に", "ほん "))) {
-                    sendToInputConnection(connection) { setComposingText(prefix, 1) }
-                    while (evaluate(web,
-                            "document.querySelector('.composition-view.active')?.textContent === '$prefix'") != "true") {
-                        delay(20)
+                    withContext(Dispatchers.Main) {
+                        val previous = requireNotNull(surface.onCreateInputConnection(EditorInfo()))
+                        previous.setComposingText(prefix, 1)
+                        val resumed = requireNotNull(surface.onCreateInputConnection(EditorInfo()))
+                        previous.closeConnection()
+                        assertEquals(prefix, surface.composition)
+                        assertTrue(input.tryReceive().isFailure)
+                        controller.setDisableSuggestions(disabled)
+                        val info = EditorInfo()
+                        val current = requireNotNull(surface.onCreateInputConnection(info))
+                        assertEquals(disabled, info.inputType == InputType.TYPE_NULL)
+                        current.setComposingText(suffix, 1)
+                        resumed.setComposingText("stale", 1)
+                        resumed.closeConnection()
+                        assertEquals(suffix, surface.composition)
+                        current.commitText(suffix, 1)
                     }
-                    assertEquals(null, input.tryReceive().getOrNull())
-                    controller.setDisableSuggestions(disabled)
-                    connection = terminalInputConnection(web, disabled).second
-                    sendToInputConnection(connection) { commitText(suffix, 1) }
                     val expected = prefix + suffix
                     val received = receiveInput(input, expected.toByteArray().size)
                     assertEquals(expected, received)
-                    controller.write(received.toByteArray())
-                    while (evaluate(web,
-                            "document.querySelector('.xterm-rows').textContent.includes('$expected')") != "true") {
-                        delay(20)
-                    }
+                    controller.write((received + "|").toByteArray())
+                    assertTrue(withContext(Dispatchers.Main) { (expected + "|") in surface.visibleText })
                     assertEquals(null, input.tryReceive().getOrNull())
                 }
             }
@@ -266,30 +265,26 @@ class TerminalInputInstrumentedTest {
     @Test fun keyboardSuggestionsCanChangeWithoutInterruptingTerminalInput() = runBlocking {
         val controller = withContext(Dispatchers.Main) { TerminalSurfaceController() }
         val input = Channel<ByteArray>(Channel.UNLIMITED)
-        lateinit var web: WebView
+        lateinit var surface: NativeTerminalView
         try {
             activity.scenario.onActivity {
                 controller.onInput = { bytes -> input.trySend(bytes) }
-                web = controller.view(it)
-                it.setContentView(web)
+                surface = controller.view(it)
+                it.setContentView(surface)
             }
             withTimeout(15_000) {
                 controller.write("$ ".toByteArray())
                 controller.showKeyboard()
-                while (evaluate(web, "document.activeElement === terminal.textarea") != "true") delay(20)
-                val blocked = terminalInputConnection(web, disabled = true)
+                awaitSurface { surface.isFocused }
+                val blocked = terminalInputConnection(surface, disabled = true)
                 assertEquals(InputType.TYPE_NULL, blocked.first.inputType)
-                assertEquals("true", evaluate(web, "terminal.textarea.readOnly"))
                 sendToInputConnection(blocked.second) { commitText("echo café 🦉", 1) }
                 assertEquals("echo café 🦉", receiveInput(input, "echo café 🦉".toByteArray().size))
                 controller.write("echo café 🦉".toByteArray())
-                while (evaluate(web,
-                        "document.querySelector('.xterm-rows').textContent.includes('$ echo café 🦉')") != "true") {
-                    delay(20)
-                }
+                awaitSurface { "$ echo café 🦉" in surface.visibleText }
 
                 controller.setDisableSuggestions(false)
-                val allowed = terminalInputConnection(web, disabled = false)
+                val allowed = terminalInputConnection(surface, disabled = false)
                 assertEquals(InputType.TYPE_CLASS_TEXT, allowed.first.inputType and InputType.TYPE_MASK_CLASS)
                 assertEquals(blocked.first.imeOptions, allowed.first.imeOptions)
                 sendToInputConnection(allowed.second) { setComposingText("に", 1) }
@@ -304,10 +299,10 @@ class TerminalInputInstrumentedTest {
                 }
                 assertEquals("\r\t", receiveInput(input, 2))
 
-                evaluate(web, "terminal.select(2, 0, 4)")
+                selectEcho(surface)
                 assertEquals("echo", controller.selection())
                 controller.setDisableSuggestions(true)
-                terminalInputConnection(web, disabled = true)
+                terminalInputConnection(surface, disabled = true)
                 assertEquals("echo", controller.selection())
                 assertEquals(null, input.tryReceive().getOrNull())
             }
@@ -337,15 +332,14 @@ class TerminalInputInstrumentedTest {
                 }
             }
             withTimeout(15_000) {
-                val web = withContext(Dispatchers.Main) {
-                    var view: WebView? = null
+                val surface = withContext(Dispatchers.Main) {
+                    var view: NativeTerminalView? = null
                     while (view == null) {
                         view = terminalView(container)
                         if (view == null) delay(20)
                     }
                     view
                 }
-                while (evaluate(web, "typeof luna !== 'undefined'") != "true") delay(20)
                 val writing = launch { controller.write("$ ".toByteArray()) }
                 delay(100)
                 assertTrue("A hidden surface must not publish fallback dimensions", sizes.tryReceive().isFailure)
@@ -354,8 +348,8 @@ class TerminalInputInstrumentedTest {
                 val measured = sizes.receive()
                 assertTrue(measured.first > 2 && measured.second > 1)
                 writing.join()
-                assertEquals(measured.first, evaluate(web, "terminal.cols").toInt())
-                assertEquals(measured.second, evaluate(web, "terminal.rows").toInt())
+                assertEquals(measured.first, withContext(Dispatchers.Main) { surface.emulator?.mColumns })
+                assertEquals(measured.second, withContext(Dispatchers.Main) { requireNotNull(surface.emulator).mRows })
             }
         } finally {
             withContext(Dispatchers.Main) { controller.close() }
@@ -395,8 +389,8 @@ class TerminalInputInstrumentedTest {
                 }
             }
             withTimeout(15_000) {
-                val web = withContext(Dispatchers.Main) {
-                    var view: WebView? = null
+                val surface = withContext(Dispatchers.Main) {
+                    var view: NativeTerminalView? = null
                     while (view == null) {
                         view = terminalView(container)
                         if (view == null) delay(20)
@@ -406,10 +400,9 @@ class TerminalInputInstrumentedTest {
                 val visible = withTimeoutOrNull(10_000) {
                     var visibleSince = 0L
                     while (true) {
-                        val prompt = evaluate(web, """
-                            typeof terminal !== 'undefined' && terminal.rows > 1 &&
-                            /[\u0024#]/.test(document.querySelector('.xterm-rows').textContent)
-                        """.trimIndent()) == "true"
+                        val prompt = withContext(Dispatchers.Main) {
+                            surface.visibleText.any { it == '$' || it == '#' }
+                        }
                         val now = SystemClock.elapsedRealtime()
                         if (!prompt) visibleSince = 0L else if (visibleSince == 0L) visibleSince = now
                         if (visibleSince != 0L && now - visibleSince >= 500) break
@@ -449,8 +442,8 @@ class TerminalInputInstrumentedTest {
                 }
             }
             withTimeout(15_000) {
-                val web = withContext(Dispatchers.Main) {
-                    var view: WebView? = null
+                val surface = withContext(Dispatchers.Main) {
+                    var view: NativeTerminalView? = null
                     while (view == null) {
                         view = terminalView(container)
                         if (view == null) delay(20)
@@ -458,55 +451,24 @@ class TerminalInputInstrumentedTest {
                     view
                 }
                 controller.write("$ ".toByteArray())
-                assertTrue("Terminal must fill its Compose window", withTimeoutOrNull(5_000) {
-                    while (evaluate(web,
-                            "terminal.rows > 1 && document.getElementById('terminal').getBoundingClientRect().height > 100") != "true") {
-                        delay(20)
-                    }
-                    true
-                } == true)
-                val rows = evaluate(web, "terminal.rows").toInt()
+                awaitSurface { (surface.emulator?.mRows ?: 0) > 1 && surface.height > 100 }
+                val rows = withContext(Dispatchers.Main) { requireNotNull(surface.emulator).mRows }
                 controller.showKeyboard()
-                while (evaluate(web, "document.activeElement === terminal.textarea") != "true") delay(20)
-                val connection = terminalInputConnection(web, disabled = true).second
+                awaitSurface { surface.isFocused }
+                val connection = terminalInputConnection(surface, disabled = true).second
                 sendToInputConnection(connection) { commitText("echo café", 1) }
                 val typed = withTimeout(5_000) { input.receive() }
                 assertEquals("echo café", typed.toString(Charsets.UTF_8))
                 controller.write(typed)
-                withTimeout(5_000) {
-                    while (evaluate(web,
-                            "document.querySelector('.xterm-rows').textContent.includes('$ echo café')") != "true") {
-                        delay(20)
-                    }
-                }
+                awaitSurface { "$ echo café" in surface.visibleText }
                 assertEquals(null, input.tryReceive().getOrNull())
-                assertEquals("\"echo\"", evaluate(web, """
-                    (() => {
-                        const span = [...document.querySelectorAll('.xterm-rows span')]
-                            .find(element => element.textContent.includes('echo'));
-                        const start = span.firstChild.textContent.indexOf('echo');
-                        const range = document.createRange();
-                        range.setStart(span.firstChild, start);
-                        range.setEnd(span.firstChild, start + 4);
-                        const rect = range.getBoundingClientRect();
-                        span.dispatchEvent(new MouseEvent('contextmenu', {
-                            clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
-                            button: 2, bubbles: true, cancelable: true
-                        }));
-                        return luna.selection();
-                    })()
-                """.trimIndent()))
-                assertEquals("\"none\"", evaluate(web, "terminal.textarea.getAttribute('inputmode')"))
-                assertEquals("false", evaluate(web, "luna.focusForInput()"))
-                assertEquals("\"echo\"", evaluate(web, "luna.selection()"))
-                evaluate(web, "luna.focus()")
-                assertEquals("\"none\"", evaluate(web, "terminal.textarea.getAttribute('inputmode')"))
+                selectEcho(surface)
+                assertEquals("echo", controller.selection())
+                controller.focus()
+                assertEquals("echo", controller.selection())
                 withContext(Dispatchers.Main) { footerHeight.value = 216.dp }
-                withTimeout(5_000) {
-                    while (evaluate(web, "terminal.rows > 1 && terminal.rows < $rows") != "true") delay(20)
-                }
-                assertEquals("true", evaluate(web,
-                    "document.querySelector('.xterm-rows').textContent.includes('$ echo café')"))
+                awaitSurface { (surface.emulator?.mRows ?: 0) in 2 until rows }
+                assertTrue(withContext(Dispatchers.Main) { "$ echo café" in surface.visibleText })
             }
         } finally {
             withContext(Dispatchers.Main) { controller.close() }
@@ -514,21 +476,21 @@ class TerminalInputInstrumentedTest {
         }
     }
 
-    private fun terminalView(view: View?): WebView? {
-        if (view is WebView) return view
+    private fun terminalView(view: View?): NativeTerminalView? {
+        if (view is NativeTerminalView) return view
         if (view is ViewGroup) {
             for (index in 0 until view.childCount) terminalView(view.getChildAt(index))?.let { return it }
         }
         return null
     }
 
-    private suspend fun terminalInputConnection(web: WebView, disabled: Boolean): Pair<EditorInfo, InputConnection> =
+    private suspend fun terminalInputConnection(surface: NativeTerminalView, disabled: Boolean): Pair<EditorInfo, NativeTerminalView> =
         withTimeout(5_000) {
-            var result: Pair<EditorInfo, InputConnection>? = null
+            var result: Pair<EditorInfo, NativeTerminalView>? = null
             while (result == null) {
                 val candidate = withContext(Dispatchers.Main) {
                     val info = EditorInfo()
-                    web.onCreateInputConnection(info)?.let { info to it }
+                    surface.onCreateInputConnection(info)?.let { info to surface }
                 }
                 if (candidate != null) {
                     val type = candidate.first.inputType
@@ -541,14 +503,8 @@ class TerminalInputInstrumentedTest {
             result
         }
 
-    private suspend fun sendToInputConnection(connection: InputConnection, action: InputConnection.() -> Unit) =
-        suspendCancellableCoroutine<Unit> { continuation ->
-            val handler = requireNotNull(connection.handler)
-            handler.post {
-                connection.action()
-                if (continuation.isActive) continuation.resume(Unit)
-            }
-        }
+    private suspend fun sendToInputConnection(surface: NativeTerminalView, action: InputConnection.() -> Unit) =
+        withContext(Dispatchers.Main) { requireNotNull(surface.currentInputConnection).action() }
 
     private suspend fun receiveInput(input: Channel<ByteArray>, size: Int): String = withTimeout(5_000) {
         val bytes = ByteArrayOutputStream()
@@ -556,11 +512,20 @@ class TerminalInputInstrumentedTest {
         bytes.toString("UTF-8")
     }
 
-    private suspend fun evaluate(view: WebView, script: String): String = withContext(Dispatchers.Main) {
-        suspendCancellableCoroutine { continuation ->
-            view.evaluateJavascript(script) { result ->
-                if (continuation.isActive) continuation.resume(result)
-            }
+    private suspend fun awaitSurface(check: () -> Boolean) = withTimeout(5_000) {
+        while (!withContext(Dispatchers.Main) { check() }) delay(20)
+    }
+
+    private suspend fun selectEcho(surface: NativeTerminalView) = withContext(Dispatchers.Main) {
+        val x = surface.paddingLeft + 3.5f * surface.cellWidth
+        val y = surface.paddingTop + surface.cellHeight / 2f
+        val down = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
+            try {
+                surface.dispatchTouchEvent(event)
+                if (action == MotionEvent.ACTION_DOWN) delay(android.view.ViewConfiguration.getLongPressTimeout() + 100L)
+            } finally { event.recycle() }
         }
     }
 }

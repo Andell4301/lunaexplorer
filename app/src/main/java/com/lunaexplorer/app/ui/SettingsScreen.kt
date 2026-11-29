@@ -206,6 +206,7 @@ internal fun SettingsScreen(
                             }
                             SettingsPage.TRANSFER -> SettingsTransferPage(state, viewModel, actions, location.exportCategory)
                             SettingsPage.LOGS -> DebugLogSettings(recordingLog, viewModel) { viewingLog = true }
+                            SettingsPage.ADVANCED -> AdvancedSettings(preferences, onChange)
                             SettingsPage.ABOUT -> AboutSettings { confirmReset = true }
                         }
                     }
@@ -298,6 +299,7 @@ internal enum class SettingsPage(val title: String) {
     PROCEDURES("Stored procedures"),
     TRANSFER("Export and import"),
     LOGS("Debug log"),
+    ADVANCED("Advanced"),
     ABOUT("Reset and about"),
 }
 
@@ -331,7 +333,7 @@ private fun summaryOf(page: SettingsPage, state: BrowserState, recordingLog: Boo
     SettingsPage.PROCEDURES -> ""
     SettingsPage.TRANSFER -> "Settings to a file, and back"
     SettingsPage.LOGS -> if (recordingLog) "Recording" else "Off"
-    SettingsPage.ABOUT -> "Put everything back, and what this build is"
+    SettingsPage.ADVANCED, SettingsPage.ABOUT -> ""
 }
 
 private class ProcedureSettingsBack { var action: (() -> Unit)? = null }

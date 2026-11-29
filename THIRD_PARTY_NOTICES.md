@@ -12,16 +12,17 @@ for readability; release shrinking may remove unused code.
 
 | Component | Resolved version(s) | License | Upstream |
 | --- | --- | --- | --- |
-| AndroidX and Jetpack Compose, including Material icons | Compose 1.12.0, Material 3 1.4.0, icons 1.7.8; other AndroidX module versions listed in the packaged inventory | Apache-2.0 | [AndroidX](https://android.googlesource.com/platform/frameworks/support/) |
+| AndroidX and Jetpack Compose, including Emoji2 and Material icons | Compose 1.12.0, Material 3 1.4.0, Emoji2 1.4.0, icons 1.7.8; other AndroidX module versions listed in the packaged inventory | Apache-2.0 | [AndroidX](https://android.googlesource.com/platform/frameworks/support/) |
 | AndroidX Media3 / ExoPlayer, including Session, Transformer and video effects | 1.11.0 | Apache-2.0 | [Media3](https://github.com/androidx/media) |
 | libass, FreeType, HarfBuzz, FriBidi | 0.17.5, 2.14.3, 14.4.0, 1.0.16 | ISC, FreeType License, Old MIT, LGPL-2.1-or-later | [libass](https://github.com/libass/libass/tree/0.17.5), [FreeType](https://freetype.org/), [HarfBuzz](https://github.com/harfbuzz/harfbuzz/tree/14.4.0), [FriBidi](https://github.com/fribidi/fribidi/tree/v1.0.16) |
+| MuPDF Fitz document renderer, Java bindings, fonts and hyphenation data | 1.28.5 | AGPL-3.0-or-later, with component and data licenses in the packaged notices | [MuPDF source release](https://mupdf.com/downloads/archive/mupdf-1.28.5-source.tar.gz), [Artifex Android artifact](https://maven.ghostscript.com/com/artifex/mupdf/fitz/1.28.5/fitz-1.28.5.aar) |
 | Kotlin standard library and JDK compatibility modules | 2.2.10; JDK 7/8 modules 1.8.22 | Apache-2.0 | [Kotlin](https://github.com/JetBrains/kotlin) |
 | Kotlin coroutines | 1.10.2 | Apache-2.0 | [kotlinx.coroutines](https://github.com/Kotlin/kotlinx.coroutines) |
 | Kotlin serialization | 1.9.0 | Apache-2.0 | [kotlinx.serialization](https://github.com/Kotlin/kotlinx.serialization) |
 | SMBJ and ASN.1 support | SMBJ 0.14.0; asn-one 0.6.0 | Apache-2.0 | [SMBJ](https://github.com/hierynomus/smbj), [asn-one](https://github.com/hierynomus/asn-one) |
 | SSHJ | 0.40.0 | Apache-2.0; bundled BSD-3-Clause and MIT notices | [SSHJ](https://github.com/hierynomus/sshj/tree/v0.40.0) |
 | OkHttp and Okio (WebDAV and S3 vault transport) | 4.12.0 and 3.6.0 | Apache-2.0, bundled Public Suffix List under MPL-2.0 | [OkHttp](https://github.com/square/okhttp), [Okio](https://github.com/square/okio) |
-| xterm.js and Fit addon (bundled assets) | 6.0.0; 0.11.0 | MIT | [xterm.js](https://github.com/xtermjs/xterm.js) |
+| Termux terminal emulator and terminal view | v0.118.3 | GPL-3.0-only with Apache-2.0 and wcwidth notices | [Termux](https://github.com/termux/termux-app/tree/v0.118.3) |
 | SMBJ-RPC / DCE-RPC | 0.12.1 | BSD-3-Clause | [SMBJ-RPC](https://github.com/rapid7/smbj-rpc/tree/dcerpc-0.12.1) |
 | Bouncy Castle provider, PKIX and utilities | bcprov and bcutil 1.80.2; bcpkix 1.80 | Bouncy Castle License (MIT) | [Bouncy Castle](https://www.bouncycastle.org/) |
 | MBassador | 1.3.0 | MIT | [MBassador](https://github.com/bennidi/mbassador/tree/1.3.0) |
@@ -57,8 +58,8 @@ Media3 Transformer and effects supply clip export and subtitle burn-in.
 Libass renders authored ASS and SSA subtitles using FreeType, HarfBuzz, and
 FriBidi. The Android NDK builds them from pinned source releases. FriBidi is
 linked as a separate shared library.
-xterm.js supplies the terminal emulator. Its JavaScript, stylesheet and Fit addon
-are bundled from the official npm packages; the terminal loads no remote assets.
+The Termux libraries interpret terminal output and draw it on Android Canvas.
+Luna supplies the local PTY and SSH connections.
 
 The packaged notices preserve the five Apache Commons `NOTICE.txt` files,
 SSHJ's upstream `NOTICE`, component-specific MIT/BSD notices, and the Media3 Sonic attribution. Common

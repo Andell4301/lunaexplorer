@@ -4,6 +4,10 @@ Instructions for AI coding agents working on Luna Explorer, an Android file mana
 
 ## Ground rules
 
+- **Network access requires a user-requested purpose.** Every request must serve an action the user requested or a feature they explicitly enabled. This includes startup and background requests and requests made through dependencies or Android services. Limit the destinations and data sent to what that purpose requires. Keep optional network behavior off by default.
+- **Diagnostics stay local.** Disable telemetry, analytics, usage reporting, automatic crash reporting, and diagnostic uploads in Luna and in every dependency or Android service it uses. Disable platform media diagnostics. Luna's optional local debug log is the sole diagnostic log Luna enables. Recording is off by default. Sharing requires a deliberate user action. Consent to a network feature authorizes only the requests that feature needs.
+- **Disable unwanted network behavior at its source.** Use a feasible replacement when a dependency or Android component cannot be configured to comply. The sole exception is system behavior that Luna cannot disable or feasibly avoid. Document what happens, what data is sent if known, and why Luna cannot prevent it.
+- Use offline renderers and installed or packaged fonts by default. Query the system emoji font provider only when the user enables the startup setting. Fetch external document resources only after the user approves their exact URLs for the current opening. Ask again for any new URL reached through a redirect or nested resource.
 - **Never commit, push, stash, or switch branches.** Leave changes in the working tree; the maintainer reviews and commits.
 - Do everything that was asked. If you think part of a request is a mistake, say so, but do not silently skip it.
 - **User-visible text is terse and deliberate.** The app is for power users: no explainer subtitles, no helper prose. Do not reword existing labels, messages or error text while working on something else. UI tests find nodes by text, content description and test tag.

@@ -4,8 +4,6 @@ import android.content.Context
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputConnection
-import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.rules.ActivityScenarioRule
@@ -17,18 +15,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
-import org.json.JSONTokener
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
-import kotlin.coroutines.resume
 
 @RunWith(AndroidJUnit4::class)
 class LocalShellEditingInstrumentedTest {
@@ -40,15 +35,14 @@ class LocalShellEditingInstrumentedTest {
         val controller = withContext(Dispatchers.Main) { TerminalSurfaceController() }
         val output = ByteArrayOutputStream()
         var session: TerminalSession? = null
-        lateinit var web: WebView
+        lateinit var surface: NativeTerminalView
         try {
             activity.scenario.onActivity {
-                web = controller.view(it)
-                it.setContentView(web)
+                surface = controller.view(it)
+                it.setContentView(surface)
             }
             withTimeout(30_000) {
                 controller.write(byteArrayOf())
-                evaluate(web, "terminal.resize(51, 12)")
                 session = withContext(Dispatchers.Main) {
                     TerminalSession(owner, "Local shell", null, render = { bytes ->
                         synchronized(output) { output.write(bytes) }
@@ -58,48 +52,31 @@ class LocalShellEditingInstrumentedTest {
                     }.also {
                         controller.onInput = it::input
                         controller.onResize = it::resize
-                        it.resize(51, 12)
+                        val emulator = requireNotNull(surface.emulator)
+                        it.resize(emulator.mColumns, emulator.mRows)
                     }
                 }
-                await(web, "Initial prompt appears", """
-                    Array.from({ length: terminal.buffer.active.length }, (_, row) =>
-                        terminal.buffer.active.getLine(row).translateToString(true).trimEnd())
-                        .some(row => row.endsWith('$'))
-                """.trimIndent())
+                await(surface, "Initial prompt appears") { state -> state.rows.any { it.endsWith('$') || it.endsWith('#') } }
                 controller.focus()
-                await(web, "Terminal receives keys", "document.activeElement === terminal.textarea")
-                val initial = snapshot(web)
-                val connection = withContext(Dispatchers.Main) {
-                    requireNotNull(web.onCreateInputConnection(EditorInfo()))
-                }
-                withContext(Dispatchers.Main) { connection.commitText("abcd efgh ijk", 1) }
-                await(web, "Typed command is visible", """
-                    Array.from({ length: terminal.buffer.active.length }, (_, row) =>
-                        terminal.buffer.active.getLine(row).translateToString(true)).join('').includes('ijk')
-                """.trimIndent())
-                sendKey(connection, KeyEvent.KEYCODE_DEL, "abcd efgh ijk".length)
-                assertRestored(web, initial, output)
+                withTimeout(5_000) { while (!withContext(Dispatchers.Main) { surface.isFocused }) delay(20) }
+                val initial = snapshot(surface)
+                type(surface, "abcd efgh ijk")
+                await(surface, "Typed command is visible") { "ijk" in it.rows.joinToString("") }
+                sendKey(surface, KeyEvent.KEYCODE_DEL, "abcd efgh ijk".length)
+                assertRestored(surface, initial, output)
 
-                sendKey(connection, KeyEvent.KEYCODE_ENTER)
-                await(web, "The next prompt keeps the initial layout", """
-                    (() => {
-                        const previous = $initial;
-                        const buffer = terminal.buffer.active;
-                        if (buffer.cursorY <= previous.y || buffer.cursorX !== previous.x) return false;
-                        return previous.rows.slice(0, previous.y + 1).every((row, index) =>
-                            buffer.getLine(buffer.cursorY - previous.y + index)
-                                .translateToString(true).trimEnd() === row);
-                    })()
-                """.trimIndent())
-                val subsequent = snapshot(web)
-                val longCommand = "abcdefghijklmnop ".repeat(12) + "tail"
-                withContext(Dispatchers.Main) { connection.commitText(longCommand, 1) }
-                await(web, "The end of a command wider than the screen remains visible", """
-                    Array.from({ length: terminal.buffer.active.length }, (_, row) =>
-                        terminal.buffer.active.getLine(row).translateToString(true)).join('').includes('tail')
-                """.trimIndent())
-                sendKey(connection, KeyEvent.KEYCODE_DEL, longCommand.length)
-                assertRestored(web, subsequent, output)
+                sendKey(surface, KeyEvent.KEYCODE_ENTER)
+                await(surface, "The next prompt keeps the initial layout") { next ->
+                    next.y > initial.y && next.x == initial.x &&
+                        initial.rows.take(initial.y + 1) == next.rows.subList(next.y - initial.y, next.y + 1)
+                }
+                val subsequent = snapshot(surface)
+                val columns = withContext(Dispatchers.Main) { requireNotNull(surface.emulator).mColumns }
+                val longCommand = "abcdefghijklmnop ".repeat(columns / 8 + 1) + "tail"
+                type(surface, longCommand)
+                await(surface, "The end of a command wider than the screen remains visible") { "tail" in it.rows.joinToString("") }
+                sendKey(surface, KeyEvent.KEYCODE_DEL, longCommand.length)
+                assertRestored(surface, subsequent, output)
                 assertTrue(session!!.running.value)
             }
         } finally {
@@ -109,54 +86,49 @@ class LocalShellEditingInstrumentedTest {
         }
     }
 
-    private suspend fun sendKey(connection: InputConnection, keyCode: Int, count: Int = 1) =
+    private suspend fun type(surface: NativeTerminalView, text: String) = withContext(Dispatchers.Main) {
+        requireNotNull(surface.onCreateInputConnection(EditorInfo())).commitText(text, 1)
+    }
+
+    private suspend fun sendKey(surface: NativeTerminalView, keyCode: Int, count: Int = 1) =
         withContext(Dispatchers.Main) {
             repeat(count) {
-                connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-                connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+                surface.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                surface.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
             }
         }
 
-    private suspend fun assertRestored(web: WebView, initial: String, output: ByteArrayOutputStream) {
+    private suspend fun assertRestored(surface: NativeTerminalView, initial: Screen, output: ByteArrayOutputStream) {
         val restored = withTimeoutOrNull(5_000) {
             var restoredAt = 0L
             while (true) {
                 val now = SystemClock.uptimeMillis()
-                if (snapshot(web) != initial) restoredAt = 0L else if (restoredAt == 0L) restoredAt = now
+                if (snapshot(surface) != initial) restoredAt = 0L else if (restoredAt == 0L) restoredAt = now
                 if (restoredAt != 0L && now - restoredAt >= 100) break
                 delay(20)
             }
             true
         } == true
         val echo = synchronized(output) { JSONObject.quote(output.toString("UTF-8")) }
-        assertTrue("Initial: $initial; after erasing: ${snapshot(web)}; shell output: $echo", restored)
+        assertTrue("Initial: $initial; after erasing: ${snapshot(surface)}; shell output: $echo", restored)
     }
 
-    private suspend fun await(web: WebView, message: String, expression: String) {
+    private suspend fun await(surface: NativeTerminalView, message: String, check: (Screen) -> Boolean) {
         val reached = withTimeoutOrNull(5_000) {
-            while (evaluate(web, expression) != "true") delay(20)
+            while (!check(snapshot(surface))) delay(20)
             true
         } == true
-        assertTrue("$message: ${snapshot(web)}", reached)
+        assertTrue("$message: ${snapshot(surface)}", reached)
     }
 
-    private suspend fun snapshot(web: WebView): String {
-        val encoded = evaluate(web, """
-            JSON.stringify({
-                x: terminal.buffer.active.cursorX,
-                y: terminal.buffer.active.cursorY,
-                rows: Array.from({ length: terminal.buffer.active.length }, (_, row) =>
-                    terminal.buffer.active.getLine(row).translateToString(true).trimEnd())
-            })
-        """.trimIndent())
-        return JSONTokener(encoded).nextValue() as String
-    }
+    private data class Screen(val x: Int, val y: Int, val rows: List<String>)
 
-    private suspend fun evaluate(web: WebView, script: String): String = withContext(Dispatchers.Main) {
-        suspendCancellableCoroutine { continuation ->
-            web.evaluateJavascript(script) { result ->
-                if (continuation.isActive) continuation.resume(result)
-            }
-        }
+    private suspend fun snapshot(surface: NativeTerminalView): Screen = withContext(Dispatchers.Main) {
+        val emulator = requireNotNull(surface.emulator)
+        val screen = emulator.screen
+        val first = -screen.activeTranscriptRows
+        Screen(emulator.cursorCol, emulator.cursorRow - first, (first until emulator.mRows).map { row ->
+            screen.getSelectedText(0, row, emulator.mColumns - 1, row).trimEnd()
+        })
     }
 }

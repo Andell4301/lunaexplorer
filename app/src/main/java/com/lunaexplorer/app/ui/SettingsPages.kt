@@ -266,12 +266,19 @@ internal fun DebugLogSettings(recordingLog: Boolean, viewModel: BrowserViewModel
 }
 
 @Composable
+internal fun AdvancedSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
+    SwitchRow("Request updated emoji font on startup", preferences.requestEmojiFontOnStartup,
+        "Sends the font name “emojicompat-emoji-font” to the device’s font provider.") {
+        onChange(preferences.copy(requestEmojiFontOnStartup = it))
+    }
+}
+
+@Composable
 internal fun AboutSettings(onReset: () -> Unit) {
     SectionHeading("Reset")
     OutlinedButton(onClick = onReset) { Text("Reset all settings") }
     Spacer(Modifier.height(6.dp))
-    Text("Everything here, every folder's own view and sort, and the bookmarks these switches " +
-        "own. Your files, your own bookmarks and the access you have granted stay as they are.",
+    Text("Restores defaults and clears per-folder views and bookmarks to Luna’s data folder.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
     SectionHeading("About")

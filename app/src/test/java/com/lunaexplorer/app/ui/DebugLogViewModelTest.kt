@@ -15,6 +15,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
@@ -43,6 +44,7 @@ class DebugLogViewModelTest {
         val listed = harness.awaitUntil { Regex("""Listed local:.+: 2 items in \d+ ms""").containsMatchIn(text) }
         assertTrue(text, listed)
         assertTrue("Recording says which build and device it is", text.contains("Recording started · Luna"))
+        assertFalse(ShadowLog.getLogsForTag("Luna").any { "Listed local:" in it.msg })
     }
 
     @Test fun `a folder that cannot be opened is logged with its reason`() {

@@ -20,7 +20,6 @@ import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.CueDecoder
 import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.SubtitleParser
-import com.lunaexplorer.app.playback.VaultMediaDiagnostics
 import com.lunaexplorer.app.playback.PlaybackSource
 import com.lunaexplorer.core.ReadBudget
 import kotlinx.coroutines.Dispatchers
@@ -54,9 +53,7 @@ internal suspend fun readEmbeddedSubtitleDocument(
 ): EmbeddedSubtitleDocument {
     val metadata = SubtitleMetadata()
     val transcript = SubtitleTranscript(metadata)
-    VaultMediaDiagnostics.protect(source.vaultId != null) {
-        readEmbeddedSubtitleCues(source, identity, true, metadata, onProgress) { cues, _ -> transcript.add(cues) }
-    }
+    readEmbeddedSubtitleCues(source, identity, true, metadata, onProgress) { cues, _ -> transcript.add(cues) }
     val context = currentCoroutineContext()
     return runInterruptible(Dispatchers.IO) {
         EmbeddedSubtitleDocument(transcript.text { context.ensureActive() }, metadata.text())

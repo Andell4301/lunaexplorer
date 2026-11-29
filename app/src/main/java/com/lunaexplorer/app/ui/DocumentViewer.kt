@@ -2,12 +2,11 @@
 
 package com.lunaexplorer.app.ui
 
-import android.graphics.Color as AndroidColor
-import android.net.Uri
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.content.ClipData
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
@@ -17,19 +16,30 @@ import androidx.compose.material.icons.automirrored.outlined.NavigateNext
 import androidx.compose.material.icons.outlined.FormatSize
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import com.lunaexplorer.app.model.PdfDirection
+import com.lunaexplorer.app.model.PdfPageLayout
+import com.lunaexplorer.app.storage.DocumentResourceResult
+import com.lunaexplorer.app.storage.DocumentResourceTransport
 import com.lunaexplorer.app.storage.ReadingDocument
-import com.lunaexplorer.app.storage.packagePath
-import com.lunaexplorer.app.storage.resourceUrl
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.isVaultEntry
 import java.io.Closeable
@@ -40,7 +50,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 internal fun documentExtension(entry: Entry): String? {
     val extension = entry.name.substringAfterLast('.', "").lowercase()
@@ -149,22 +163,33 @@ internal fun DocumentViewer(
 }
 
 @Composable
-private fun ReadingPages(book: ReadingDocument, modifier: Modifier) {
+internal fun ReadingPages(
+    book: ReadingDocument,
+    modifier: Modifier,
+    fetch: suspend (String, Set<String>) -> DocumentResourceResult = remember(book) { DocumentResourceTransport()::fetch },
+) {
     var section by rememberSaveable { mutableIntStateOf(0) }
     var contents by remember { mutableStateOf(false) }
+    var jump by remember { mutableStateOf<ReadingPosition?>(null) }
     var textSize by rememberSaveable { mutableIntStateOf(100) }
     var fontMenu by remember { mutableStateOf(false) }
+    val external = remember(book) { DocumentExternalContent(book, fetch) }
+    LaunchedEffect(external, section, external.request) { external.read(section) }
     Column(modifier.fillMaxWidth()) {
         book.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant) }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             if (book.sections.size > 1) {
-                IconButton(onClick = { section-- }, enabled = section > 0) { Icon(Icons.AutoMirrored.Outlined.NavigateBefore, "Previous section") }
+                IconButton(onClick = { jump = null; section-- }, enabled = section > 0) { Icon(Icons.AutoMirrored.Outlined.NavigateBefore, "Previous section") }
                 TextButton(onClick = { contents = true }, modifier = Modifier.weight(1f)) { Text("${section + 1} of ${book.sections.size}") }
-                IconButton(onClick = { section++ }, enabled = section + 1 < book.sections.size) { Icon(Icons.AutoMirrored.Outlined.NavigateNext, "Next section") }
+                IconButton(onClick = { jump = null; section++ }, enabled = section + 1 < book.sections.size) { Icon(Icons.AutoMirrored.Outlined.NavigateNext, "Next section") }
                 IconButton(onClick = { contents = true }) { Icon(Icons.AutoMirrored.Outlined.List, "Contents") }
             } else Spacer(Modifier.weight(1f))
+            if (external.downloading) CircularProgressIndicator(Modifier.padding(12.dp).size(22.dp), strokeWidth = 2.dp)
+            else if (external.canReview) IconButton(onClick = external::review) {
+                Icon(Icons.Outlined.Language, "External content")
+            }
             Box {
                 IconButton(onClick = { fontMenu = true }) { Icon(Icons.Outlined.FormatSize, "Text size") }
                 FastDropdownMenu(fontMenu, onDismissRequest = { fontMenu = false }) {
@@ -174,12 +199,19 @@ private fun ReadingPages(book: ReadingDocument, modifier: Modifier) {
                 }
             }
         }
-        OfflineDocumentWebView(book, section, textSize, onSectionChanged = { section = it }, Modifier.weight(1f))
+        external.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp)) }
+        OfflineReadingSection(book, section, textSize, external.revision, jump, onJump = { position ->
+            if (position.section in book.sections.indices) {
+                jump = position
+                section = position.section
+            }
+        }, onJumpHandled = { jump = null }, Modifier.weight(1f))
     }
+    DocumentResourcePrompt(external)
     if (contents) AlertDialog(onDismissRequest = { contents = false }, title = { Text("Contents") }, text = {
         FastLazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
             itemsIndexed(book.sections) { index, item ->
-                TextButton(onClick = { section = index; contents = false }, modifier = Modifier.fillMaxWidth()) {
+                TextButton(onClick = { jump = null; section = index; contents = false }, modifier = Modifier.fillMaxWidth()) {
                     Text(item.title, modifier = Modifier.fillMaxWidth())
                 }
             }
@@ -188,57 +220,176 @@ private fun ReadingPages(book: ReadingDocument, modifier: Modifier) {
 }
 
 @Composable
-private fun OfflineDocumentWebView(book: ReadingDocument, section: Int, textSize: Int,
-    onSectionChanged: (Int) -> Unit, modifier: Modifier) {
-    val context = LocalContext.current
-    val latestSectionChanged by rememberUpdatedState(onSectionChanged)
-    val thumb = MaterialTheme.colorScheme.primary.toArgb()
-    val track = MaterialTheme.colorScheme.onSurface.copy(alpha = .1f).toArgb()
-    val web = remember(book) {
-        FastScrollWebView(context).apply {
-            setBackgroundColor(AndroidColor.WHITE)
-            settings.javaScriptEnabled = false
-            settings.allowFileAccess = false
-            settings.allowContentAccess = false
-            settings.blockNetworkLoads = true
-            settings.blockNetworkImage = false
-            settings.domStorageEnabled = false
-            settings.setSupportZoom(true)
-            settings.builtInZoomControls = true
-            settings.displayZoomControls = false
-            setDownloadListener { _, _, _, _, _ -> }
-            webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    val uri = request.url
-                    // data: subresources (embedded images and fonts) load natively; the CSP limits their
-                    // kinds, and a main-frame data: navigation falls through to the 404 below.
-                    if (uri.scheme == "data" && !request.isForMainFrame) return null
-                    val resource = if (uri.scheme == "https" && uri.host == "luna-document.invalid" && uri.port == -1)
-                        runCatching { book.resource(uri.encodedPath.orEmpty().removePrefix("/")) }.getOrNull() else null
-                    if (resource == null) return WebResourceResponse("text/plain", "UTF-8", 404, "Not found", emptyMap(), "".byteInputStream())
-                    return WebResourceResponse(resource.mime, "UTF-8", 200, "OK", mapOf(
-                        "Content-Security-Policy" to "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; base-uri 'self'; form-action 'none'; frame-src 'none'",
-                        "X-Content-Type-Options" to "nosniff",
-                    ), resource.bytes.inputStream())
+private fun OfflineReadingSection(
+    book: ReadingDocument, section: Int, textSize: Int, revision: Int, jump: ReadingPosition?,
+    onJump: (ReadingPosition) -> Unit, onJumpHandled: () -> Unit, modifier: Modifier,
+) {
+    var progress by rememberSaveable(book, section) { mutableFloatStateOf(0f) }
+    BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val width = maxWidth.value.roundToInt()
+        val height = maxHeight.value.roundToInt()
+        if (width <= 0 || height <= 0) return@BoxWithConstraints
+        key(book, section, textSize, width, height, revision) {
+            var layout by remember { mutableStateOf<ReadingLayout?>(null) }
+            var failure by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(Unit) {
+                var opened: ReadingLayout? = null
+                try {
+                    withContext(Dispatchers.IO) {
+                        val context = currentCoroutineContext()
+                        opened = ReadingLayout.open(book, section, width, height, textSize) { context.ensureActive() }
+                    }
+                    layout = opened
+                    awaitCancellation()
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    failure = error.message ?: "This document could not be opened."
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) { opened?.close() }
                 }
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                    val uri = request.url
-                    if (uri.scheme != "https" || uri.host != "luna-document.invalid" || uri.port != -1) return true
-                    val path = packagePath("", uri.encodedPath.orEmpty().removePrefix("/")) ?: return true
-                    val index = book.sections.indexOfFirst { it.path == path }
-                    if (index >= 0) latestSectionChanged(index)
-                    return false
+            }
+            val current = layout
+            when {
+                failure != null -> Text(failure!!, color = MaterialTheme.colorScheme.error)
+                current == null -> CircularProgressIndicator()
+                else -> {
+                    val viewport = remember(current) {
+                        PdfViewportState(List(current.pageCount) { current.pageSize }, PdfDirection.VERTICAL, PdfPageLayout.CONTINUOUS,
+                            initialPage = (progress * (current.pageCount - 1)).roundToInt())
+                    }
+                    LaunchedEffect(viewport) {
+                        snapshotFlow { viewport.page }.collect { progress = it.toFloat() / (current.pageCount - 1).coerceAtLeast(1) }
+                    }
+                    LaunchedEffect(jump) {
+                        val target = jump?.takeIf { it.section == section } ?: return@LaunchedEffect
+                        val page = target.page.coerceIn(0, current.pageCount - 1)
+                        snapshotFlow { viewport.fittedSize(page).width }.first { it > 0 }
+                        viewport.goToPage(page)
+                        if (target.y > 0) viewport.revealMatch(page, Rect(0f, target.y, current.pageSize.width.toFloat(), target.y))
+                        onJumpHandled()
+                    }
+                    ReadingViewport(current, viewport, onJump)
                 }
             }
         }
     }
-    DisposableEffect(web) { onDispose { web.stopLoading(); web.destroy() } }
-    LaunchedEffect(web, section) {
-        val uri = Uri.parse(web.url.orEmpty())
-        val current = packagePath("", uri.encodedPath.orEmpty().removePrefix("/"))
-        if (current != book.sections[section].path) web.loadUrl(resourceUrl(book.sections[section].path))
+}
+
+@Composable
+internal fun ReadingViewport(layout: ReadingLayout, viewport: PdfViewportState, onJump: (ReadingPosition) -> Unit) {
+    var range by remember(layout) { mutableStateOf<ReadingRange?>(null) }
+    val highlights = remember(layout) { mutableStateMapOf<Int, PdfTextSelection>() }
+    var failure by remember(layout) { mutableStateOf<String?>(null) }
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    fun follow(link: ReadingLink) {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { layout.destination(link) }?.let(onJump)
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                failure = error.message ?: "This link could not be opened."
+            }
+        }
     }
-    LaunchedEffect(web, textSize) { web.settings.textZoom = textSize }
-    AndroidView(factory = { web }, modifier = modifier.fillMaxWidth(),
-        update = { it.setFastScrollColors(thumb, track) })
+    Box(Modifier.fillMaxSize()) {
+        val gestures = Modifier.readingSelection(viewport, layout.pageSize, { range }, { highlights[it] }, { range = it })
+        PdfViewport(viewport, tapToTurn = false, swipeToTurn = true, Modifier.fillMaxSize().then(gestures).background(Color.White)) { index ->
+            val selection = range
+            LaunchedEffect(selection) {
+                if (selection == null || index !in selection.first.page..selection.last.page) {
+                    highlights.remove(index)
+                    return@LaunchedEffect
+                }
+                val (from, to) = selection.points(index, layout.pageSize)
+                try {
+                    val part = withContext(Dispatchers.IO) { layout.select(index, from, to, selection.word) }
+                    if (part == null) {
+                        highlights.remove(index)
+                        if (range == selection && selection.word) range = null
+                    } else {
+                        highlights[index] = part
+                        if (range == selection && selection.word && part.start.point != null && part.end.point != null) {
+                            range = ReadingRange(ReadingBoundary(index, part.start.point), ReadingBoundary(index, part.end.point))
+                        }
+                    }
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    failure = error.message ?: "This text could not be selected."
+                }
+            }
+            DisposableEffect(index) { onDispose { highlights.remove(index) } }
+            val size = layout.pageSize
+            val scale = when {
+                viewport.zoom > 3 -> 6f
+                viewport.zoom > 1.5f -> 3f
+                else -> 1.5f
+            }
+            val renderWidth = (viewport.fittedSize(index).width * scale).roundToInt()
+            var frame by remember(layout, index) { mutableStateOf<ReadingFrame?>(null) }
+            LaunchedEffect(layout, index, renderWidth) {
+                if (renderWidth <= 0) return@LaunchedEffect
+                try {
+                    frame = layout.render(index, renderWidth)
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    failure = error.message ?: "This page could not be read."
+                }
+            }
+            val ready = frame
+            if (ready != null) {
+                Box(Modifier.fillMaxSize()) {
+                    PdfSelectablePage(remember(ready) { ready.bitmap.asImageBitmap() }, index + 1, size.width, size.height,
+                        textSelectable = false, selection = highlights[index], onSelect = { _, _, _ -> },
+                        displayScale = viewport.zoom, drawStartHandle = index == selection?.first?.page,
+                        drawEndHandle = index == selection?.last?.page,
+                        modifier = Modifier.fillMaxSize().semantics { text = AnnotatedString(ready.text) }
+                            .pointerInput(ready) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    val up = waitForUpOrCancellation() ?: return@awaitEachGesture
+                                    val point = PdfPageCoordinates(layout.pageSize.width, layout.pageSize.height, this.size).toPage(up.position)
+                                    val link = ready.links.firstOrNull { it.bounds.contains(point) } ?: return@awaitEachGesture
+                                    follow(link)
+                                }
+                            })
+                    if (ready.links.isNotEmpty()) BoxWithConstraints(Modifier.matchParentSize(), contentAlignment = androidx.compose.ui.AbsoluteAlignment.TopLeft) {
+                        ready.links.forEach { link ->
+                            val bounds = link.bounds
+                            Spacer(Modifier.absoluteOffset(maxWidth * (bounds.left / size.width), maxHeight * (bounds.top / size.height))
+                                .size(maxWidth * (bounds.width / size.width), maxHeight * (bounds.height / size.height))
+                                .semantics {
+                                    contentDescription = link.label
+                                    onClick(label = "Open link") { follow(link); true }
+                                })
+                        }
+                    }
+                }
+            }
+        }
+        Column(Modifier.align(Alignment.TopEnd)) {
+            failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            range?.let { selection ->
+                Surface(shape = MaterialTheme.shapes.small, tonalElevation = 3.dp) {
+                    Row {
+                        TextButton(onClick = {
+                            scope.launch {
+                                try {
+                                    val text = withContext(Dispatchers.IO) {
+                                        val context = currentCoroutineContext()
+                                        layout.copy(selection) { context.ensureActive() }
+                                    }
+                                    if (text.isNotEmpty()) clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Document text", text)))
+                                } catch (error: Exception) {
+                                    currentCoroutineContext().ensureActive()
+                                    failure = error.message ?: "This text could not be copied."
+                                }
+                            }
+                        }) { Text("Copy") }
+                        TextButton(onClick = { range = null }) { Text("Clear") }
+                    }
+                }
+            }
+        }
+    }
 }

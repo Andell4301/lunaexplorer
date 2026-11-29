@@ -1,35 +1,171 @@
 package com.lunaexplorer.app.storage
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.net.URI
 import java.net.URLDecoder
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
+import org.w3c.dom.DOMException
 import org.w3c.dom.Element
 import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserException
 import org.xmlpull.v1.XmlPullParserFactory
 
 internal class ReadingDocument private constructor(
     private val archive: ZipFile,
     val sections: List<Section>,
     val notice: String?,
+    private val needsReadingPackage: Boolean = false,
+    private val wordImages: Set<String>? = null,
+    private val convertImages: Boolean = false,
+    private val epubResources: EpubResources? = null,
 ) : Closeable {
-    data class Section(val title: String, val path: String, val html: String? = null)
-    class Resource(val mime: String, val bytes: ByteArray)
+    data class Section(val title: String, val path: String, val html: String? = null, val slide: Slide? = null)
+    data class Slide(val width: Float, val height: Float, val background: Int, val shapes: List<Shape>)
+    data class Shape(
+        val x: Float, val y: Float, val width: Float, val height: Float,
+        val fill: Int?, val html: String?, val image: String?,
+    )
 
-    fun resource(path: String): Resource? {
-        val normalized = packagePath("", path) ?: return null
-        sections.firstOrNull { it.path == normalized && it.html != null }?.let {
-            return Resource("text/html", it.html!!.toByteArray(Charsets.UTF_8))
-        }
-        val entry = archive.getEntry(normalized) ?: return null
-        if (entry.isDirectory) return null
-        return Resource(resourceMime(normalized), readPart(archive, normalized))
+    private var prepared: File? = null
+    private var preparedRevision = -1
+    private var closed = false
+
+    @Synchronized
+    fun externalResources(section: Int, checkActive: () -> Unit): Set<String> {
+        check(!closed)
+        return epubResources?.pending(sections[section].path, checkActive).orEmpty()
     }
 
-    override fun close() = archive.close()
+    @Synchronized
+    fun addExternalResource(url: String, bytes: ByteArray, finalUrl: String = url, checkActive: () -> Unit) {
+        check(!closed)
+        checkActive()
+        checkNotNull(epubResources).add(url, bytes, finalUrl)
+    }
+
+    @Synchronized
+    fun image(path: String): ByteArray? = archive.getEntry(path)?.takeUnless { it.isDirectory }?.let {
+        readerImage(path, readPart(archive, path))
+    }
+
+    @Synchronized
+    fun slideSvg(path: String, checkActive: () -> Unit): ByteArray? {
+        if (archive.getEntry(path)?.isDirectory != false) return null
+        val source = readPart(archive, path)
+        val root = try {
+            xml(source)
+        } catch (_: XmlPullParserException) {
+            null
+        } catch (_: DOMException) {
+            null
+        } ?: return null
+        var expanded = source.size.toLong()
+        var changed = false
+        for (element in root.descendants("image")) {
+            checkActive()
+            val href = element.getAttributeNodeNS("http://www.w3.org/1999/xlink", "href")
+                ?: element.getAttributeNode("href") ?: continue
+            if (href.value.startsWith("data:") || href.value.startsWith("#")) continue
+            changed = true
+            val bytes = packagePath(path, href.value)?.let(::image)
+            val mime = when {
+                bytes == null || bytes.size < 4 -> null
+                bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() &&
+                    bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte() -> "image/png"
+                bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte() && bytes[2] == 0xff.toByte() -> "image/jpeg"
+                else -> null
+            }
+            if (bytes == null || mime == null) {
+                element.removeAttributeNode(href)
+            } else {
+                expanded += 4L * ((bytes.size + 2) / 3) + 24
+                require(expanded <= MAX_PART_BYTES) { "A document part is too large to preview." }
+                href.value = "data:$mime;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+            }
+        }
+        if (!changed) return source
+        return xmlBytes(root)
+    }
+
+    @Synchronized
+    fun readingPackage(section: Int = 0, checkActive: () -> Unit): File {
+        check(!closed)
+        val resources = epubResources
+        resources?.prepare(sections[section].path, checkActive)
+        val revision = resources?.revision ?: 0
+        if (!needsReadingPackage && !convertImages && revision == 0) return File(archive.name)
+        prepared?.let { if (preparedRevision == revision) return it }
+        val file = File.createTempFile("reading-", ".epub", File(archive.name).parentFile)
+        try {
+            ZipOutputStream(file.outputStream().buffered()).use { output ->
+                var expanded = 0L
+                fun write(name: String, bytes: ByteArray) {
+                    expanded += bytes.size
+                    require(expanded <= MAX_EXPANDED_BYTES) { "This document is too large to preview." }
+                    output.putNextEntry(ZipEntry(name))
+                    output.write(bytes)
+                    output.closeEntry()
+                }
+                write("mimetype", "application/epub+zip".toByteArray())
+                val generated = sections.filter { it.html != null }.associateBy { it.path }
+                if (needsReadingPackage) {
+                    var packageName = "__luna_book.opf"
+                    while (archive.getEntry(packageName) != null) packageName = "_$packageName"
+                    write("META-INF/container.xml", """<container><rootfiles><rootfile full-path="$packageName"/></rootfiles></container>""".toByteArray())
+                    val manifest = buildString {
+                        append("""<package version="3.0"><metadata/><manifest>""")
+                        sections.forEachIndexed { index, section ->
+                            val href = escapeHtml(resourceUrl(section.path))
+                            append("""<item id="s$index" href="$href" media-type="application/xhtml+xml"/>""")
+                        }
+                        append("</manifest><spine>")
+                        for (index in sections.indices) append("""<itemref idref="s$index"/>""")
+                        append("</spine></package>")
+                    }
+                    write(packageName, manifest.toByteArray())
+                    generated.values.forEach { write(it.path, it.html!!.toByteArray()) }
+                }
+                for (part in archive.entries()) {
+                    checkActive()
+                    if (part.isDirectory || part.name in generated || part.name == "mimetype" ||
+                        (needsReadingPackage && part.name == "META-INF/container.xml")) continue
+                    if (wordImages != null && part.name !in wordImages) continue
+                    val bytes = readerImage(part.name, readPart(archive, part.name))
+                    write(part.name, resources?.rewriteLocal(part.name, bytes, checkActive) ?: bytes)
+                }
+                resources?.writeDownloaded(checkActive) { path, bytes -> write(path, readerImage(path, bytes)) }
+            }
+            val previous = prepared
+            if (previous == null) prepared = file else {
+                Files.move(file.toPath(), previous.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            }
+            preparedRevision = revision
+            return previous ?: file
+        } catch (error: Throwable) {
+            file.delete()
+            throw error
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        closed = true
+        epubResources?.clear()
+        try { archive.close() } finally { prepared?.delete() }
+    }
 
     companion object {
         const val MAX_FILE_BYTES = 256L * 1024 * 1024
@@ -81,11 +217,13 @@ internal class ReadingDocument private constructor(
             val opf = xml(zip, packageName)
             val manifest = opf.descendants("manifest").firstOrNull()?.children("item").orEmpty()
                 .associateBy { it.attr("id") }
+            var needsPackage = opf.attr("version").isEmpty()
             val sections = opf.descendants("spine").firstOrNull()?.children("itemref").orEmpty()
                 .mapIndexed { index, ref ->
                     var item = manifest[ref.attr("idref")] ?: error("An EPUB chapter is missing from its manifest.")
                     val visited = mutableSetOf<String>()
                     while (item.attr("media-type") !in setOf("application/xhtml+xml", "text/html", "image/svg+xml")) {
+                        needsPackage = true
                         require(visited.add(item.attr("id"))) { "The EPUB contains a cyclic chapter fallback." }
                         item = manifest[item.attr("fallback")] ?: error("This EPUB uses an unsupported chapter format.")
                     }
@@ -120,7 +258,11 @@ internal class ReadingDocument private constructor(
                     }
                 }
             }
-            return ReadingDocument(zip, sections.map { it.copy(title = labels[it.path]?.takeIf(String::isNotBlank) ?: it.title) }, null)
+            return ReadingDocument(zip, sections.map { it.copy(title = labels[it.path]?.takeIf(String::isNotBlank) ?: it.title) }, null, needsPackage,
+                convertImages = zip.entries().asSequence().any { usesPlatformDecoder(it.name) },
+                epubResources = EpubResources(zip, manifest.values.mapNotNull { item ->
+                    packagePath(packageName, item.attr("href"))?.let { it to item.attr("media-type") }
+                }.toMap()))
         }
 
         private fun word(zip: ZipFile): ReadingDocument {
@@ -131,8 +273,10 @@ internal class ReadingDocument private constructor(
             val content = wordBlocks(body, relationships)
             val html = htmlPage("Word document", content)
             require(html.length <= MAX_PREVIEW_CHARS) { "This document is too large to preview." }
+            val imageIds = document.descendants("blip").map { it.attr("embed") } + document.descendants("imagedata").map { it.attr("id") }
             return ReadingDocument(zip, listOf(Section("Document", "__luna_document.html", html)),
-                "Reading preview · Complex page layout, tracked changes, charts and embedded objects may differ.")
+                "Reading preview · Complex page layout, tracked changes, charts and embedded objects may differ.", needsReadingPackage = true,
+                wordImages = imageIds.mapNotNull(relationships::get).toSet())
         }
 
         private fun wordBlocks(parent: Element, rels: Map<String, String>): String = buildString {
@@ -210,53 +354,46 @@ internal class ReadingDocument private constructor(
                     val slide = xml(zip, path)
                     val slideRels = relationships(zip, path)
                     val shapes = slide.descendants("spTree").firstOrNull()?.children().orEmpty()
-                    val content = buildString {
-                        append("<svg role=\"img\" aria-label=\"Slide ${index + 1}\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $width $height\" style=\"width:100%;background:white\">")
-                        val background = slide.descendants("bgPr").firstOrNull()?.children("solidFill")?.firstOrNull()
-                            ?.children("srgbClr")?.firstOrNull()?.attr("val")?.takeIf(::isColor) ?: "FFFFFF"
-                        append("<rect width=\"100%\" height=\"100%\" fill=\"#$background\"/>")
-                        var fallbackY = 0.0
-                        for (shape in shapes) {
-                            if (shape.tag() !in setOf("sp", "pic", "graphicFrame")) continue
-                            val transform = shape.descendants("xfrm").firstOrNull()
-                            val off = transform?.children("off")?.firstOrNull()
-                            val extent = transform?.children("ext")?.firstOrNull()
-                            val x = off?.attr("x")?.toDoubleOrNull() ?: (width * .05)
-                            val y = off?.attr("y")?.toDoubleOrNull() ?: fallbackY
-                            val w = extent?.attr("cx")?.toDoubleOrNull()?.takeIf { it > 0 } ?: (width * .9)
-                            val h = extent?.attr("cy")?.toDoubleOrNull()?.takeIf { it > 0 } ?: (height * .25)
-                            fallbackY = y + h
-                            if (shape.tag() == "pic") {
-                                slideRels[shape.descendants("blip").firstOrNull()?.attr("embed")]?.let { image ->
-                                    append("<image x=\"$x\" y=\"$y\" width=\"$w\" height=\"$h\" href=\"").append(escapeHtml(resourceUrl(image))).append("\" preserveAspectRatio=\"xMidYMid meet\"/>")
+                    val scale = 960.0 / width
+                    fun units(value: Double): Float = (value * scale).toFloat().also {
+                        require(it.isFinite() && it in -1_000_000f..1_000_000f) { "This slide has unsupported dimensions." }
+                    }
+                    val background = slide.descendants("bgPr").firstOrNull()?.children("solidFill")?.firstOrNull()
+                        ?.children("srgbClr")?.firstOrNull()?.attr("val")?.takeIf(::isColor)?.toInt(16) ?: 0xffffff
+                    var fallbackY = 0.0
+                    val items = shapes.mapNotNull { shape ->
+                        if (shape.tag() !in setOf("sp", "pic", "graphicFrame")) return@mapNotNull null
+                        val transform = shape.descendants("xfrm").firstOrNull()
+                        val off = transform?.children("off")?.firstOrNull()
+                        val extent = transform?.children("ext")?.firstOrNull()
+                        val x = off?.attr("x")?.toDoubleOrNull() ?: (width * .05)
+                        val y = off?.attr("y")?.toDoubleOrNull() ?: fallbackY
+                        val w = extent?.attr("cx")?.toDoubleOrNull()?.takeIf { it > 0 } ?: (width * .9)
+                        val h = extent?.attr("cy")?.toDoubleOrNull()?.takeIf { it > 0 } ?: (height * .25)
+                        fallbackY = y + h
+                        val fill = shape.children("spPr").firstOrNull()?.children("solidFill")?.firstOrNull()
+                            ?.children("srgbClr")?.firstOrNull()?.attr("val")?.takeIf(::isColor)?.toInt(16)
+                        val image = slideRels[shape.descendants("blip").firstOrNull()?.attr("embed")]
+                        val html = when (shape.tag()) {
+                            "pic" -> null
+                            "graphicFrame" -> buildString {
+                                append("<table>")
+                                shape.descendants("tr").forEach { row ->
+                                    append("<tr>")
+                                    row.children("tc").forEach { cell -> append("<td>").append(slideText(cell)).append("</td>") }
+                                    append("</tr>")
                                 }
-                            } else {
-                                val fill = shape.children("spPr").firstOrNull()?.children("solidFill")?.firstOrNull()
-                                    ?.children("srgbClr")?.firstOrNull()?.attr("val")?.takeIf(::isColor)
-                                fill?.let { append("<rect x=\"$x\" y=\"$y\" width=\"$w\" height=\"$h\" fill=\"#$it\"/>") }
-                                // Convert DrawingML EMUs to a 960px HTML canvas.
-                                val scale = 960.0 / width
-                                append("<foreignObject x=\"$x\" y=\"$y\" width=\"$w\" height=\"$h\"><div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:${w * scale}px;height:${h * scale}px;transform:scale(${1 / scale});transform-origin:top left;overflow:hidden;color:black;font-size:24px;line-height:1.15\">")
-                                if (shape.tag() == "graphicFrame") {
-                                    append("<table>")
-                                    shape.descendants("tr").forEach { row ->
-                                        append("<tr>")
-                                        row.children("tc").forEach { cell -> append("<td>").append(slideText(cell)).append("</td>") }
-                                        append("</tr>")
-                                    }
-                                    append("</table>")
-                                } else append(slideText(shape))
-                                append("</div></foreignObject>")
+                                append("</table>")
                             }
+                            else -> slideText(shape)
                         }
-                        append("</svg>")
+                        previewChars += (html?.length ?: 0) + 64
+                        require(previewChars <= MAX_PREVIEW_CHARS) { "This presentation is too large to preview." }
+                        Shape(units(x), units(y), units(w), units(h), fill, html, image)
                     }
                     val title = slide.descendants("t").firstOrNull()?.textContent?.trim()?.take(80)
                         ?.takeIf(String::isNotBlank) ?: "Slide ${index + 1}"
-                    val html = htmlPage(title, content, slide = true)
-                    previewChars += html.length
-                    require(previewChars <= MAX_PREVIEW_CHARS) { "This presentation is too large to preview." }
-                    Section("${index + 1}. $title", "__luna_slide_$index.html", html)
+                    Section("${index + 1}. $title", path, slide = Slide(960f, units(height).coerceAtLeast(1f), background, items))
                 }
             require(sections.isNotEmpty()) { "The presentation has no slides." }
             return ReadingDocument(zip, sections,
@@ -305,7 +442,31 @@ internal class ReadingDocument private constructor(
                 .mapNotNull { rel -> packagePath(part, rel.attr("Target"))?.let { rel.attr("Id") to it } }.toMap()
         }
 
-        private fun readPart(zip: ZipFile, path: String): ByteArray {
+        private fun usesPlatformDecoder(path: String): Boolean = when (path.substringAfterLast('.').lowercase()) {
+            "webp", "avif", "heic", "heif" -> true
+            else -> false
+        }
+
+        private fun readerImage(path: String, bytes: ByteArray): ByteArray {
+            if (!usesPlatformDecoder(path)) return bytes
+            val sizing = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, sizing)
+            if (sizing.outWidth <= 0 || sizing.outHeight <= 0) return bytes
+            var sample = 1
+            while (maxOf(sizing.outWidth, sizing.outHeight) / sample > 8192 ||
+                (sizing.outWidth / sample).coerceAtLeast(1).toLong() * (sizing.outHeight / sample).coerceAtLeast(1) > 4_000_000L) {
+                sample *= 2
+            }
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return bytes
+            return try {
+                ByteArrayOutputStream().use { buffer ->
+                    if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, buffer)) buffer.toByteArray() else bytes
+                }
+            } finally { bitmap.recycle() }
+        }
+
+        internal fun readPart(zip: ZipFile, path: String): ByteArray {
             val part = zip.getEntry(path) ?: error("A required document part is missing: $path")
             require(part.size in 0..MAX_PART_BYTES) { "A document part is too large to preview." }
             return zip.getInputStream(part).use { stream ->
@@ -321,12 +482,32 @@ internal class ReadingDocument private constructor(
             }
         }
 
+        internal fun xmlBytes(root: Element): ByteArray {
+            val output = object : ByteArrayOutputStream() {
+                override fun write(value: Int) {
+                    require(count < MAX_PART_BYTES) { "A document part is too large to preview." }
+                    super.write(value)
+                }
+                override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                    require(count.toLong() + length <= MAX_PART_BYTES) { "A document part is too large to preview." }
+                    super.write(bytes, offset, length)
+                }
+            }
+            TransformerFactory.newInstance().newTransformer().transform(DOMSource(root), StreamResult(output))
+            return output.toByteArray()
+        }
+
         private fun xml(zip: ZipFile, path: String): Element {
             require((zip.getEntry(path)?.size ?: 0) <= 8L * 1024 * 1024) { "This document is too complex to preview." }
-            val bytes = readPart(zip, path)
+            return xml(readPart(zip, path)) ?: error("A document part is empty: $path")
+        }
+
+        internal fun xml(bytes: ByteArray, relaxed: Boolean = false): Element? {
+            require(bytes.size <= 8 * 1024 * 1024) { "This document is too complex to preview." }
             // Android's DOM parser has no depth or entity limits, so build the DOM from a bounded
             // pull parser. DOCDECL processing is off; a plain EPUB DOCTYPE is still accepted.
             val parser = XmlPullParserFactory.newInstance().newPullParser().apply {
+                if (relaxed) setFeature("http://xmlpull.org/v1/doc/features.html#relaxed", true)
                 setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
                 setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
                 setInput(bytes.inputStream(), null)
@@ -360,7 +541,7 @@ internal class ReadingDocument private constructor(
                     }
                 }
             }
-            return document.documentElement ?: error("A document part is empty: $path")
+            return document.documentElement
         }
     }
 }
@@ -385,23 +566,8 @@ internal fun packagePath(base: String, reference: String): String? = runCatching
     components.joinToString("/").takeIf(String::isNotEmpty)
 }.getOrNull()
 
-internal fun resourceUrl(path: String): String = "https://luna-document.invalid/" +
+private fun resourceUrl(path: String): String =
     URI(null, null, "/$path", null).rawPath.removePrefix("/")
-
-private fun resourceMime(path: String): String = when (path.substringAfterLast('.').lowercase()) {
-    "html", "htm", "xhtml" -> "text/html"
-    "css" -> "text/css"
-    "png" -> "image/png"
-    "jpg", "jpeg" -> "image/jpeg"
-    "gif" -> "image/gif"
-    "webp" -> "image/webp"
-    "svg" -> "image/svg+xml"
-    "woff" -> "font/woff"
-    "woff2" -> "font/woff2"
-    "otf" -> "font/otf"
-    "ttf" -> "font/ttf"
-    else -> "application/octet-stream"
-}
 
 private fun Element.tag(): String = localName ?: tagName.substringAfter(':')
 private fun Element.attr(name: String): String = (0 until attributes.length).asSequence()
@@ -420,12 +586,12 @@ private fun Element.enabled(name: String): Boolean = children(name).firstOrNull(
 private fun isColor(value: String): Boolean = value.matches(Regex("[0-9A-Fa-f]{6}"))
 private fun escapeHtml(value: String): String = value.replace("&", "&amp;").replace("<", "&lt;")
     .replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
-private fun htmlPage(title: String, body: String, slide: Boolean = false): String = """
+private fun htmlPage(title: String, body: String): String = """
     <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>${escapeHtml(title)}</title><style>
-    body{margin:${if (slide) "0" else "20px"};color:#191919;background:#fff;font:18px/1.55 sans-serif;overflow-wrap:break-word}
-    body>${if (slide) "svg" else "main"}{display:block;max-width:100%;margin:auto}main{max-width:55em}
+    body{margin:20px;color:#191919;background:#fff;font:18px/1.55 sans-serif;overflow-wrap:break-word}
+    body>main{display:block;max-width:100%;margin:auto}main{max-width:55em}
     p{white-space:pre-wrap;min-height:1em}img{max-width:100%;height:auto}table{border-collapse:collapse;max-width:100%}
     td{border:1px solid #bbb;padding:.35em;vertical-align:top}td p{margin:.2em}h1,h2,h3{line-height:1.2}
-    </style></head><body>${if (slide) body else "<main>$body</main>"}</body></html>
+    </style></head><body><main>$body</main></body></html>
 """.trimIndent()

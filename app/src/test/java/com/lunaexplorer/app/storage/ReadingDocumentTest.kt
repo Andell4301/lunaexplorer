@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.storage
 
 import java.io.File
+import java.util.zip.ZipFile
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import org.junit.Assert.*
@@ -41,7 +42,9 @@ class ReadingDocumentTest {
         ReadingDocument.open(file, "epub").use { book ->
             assertEquals(listOf("Book/chapter 1.xhtml", "Book/second.xhtml"), book.sections.map { it.path })
             assertEquals(listOf("The beginning", "Afterwards"), book.sections.map { it.title })
-            assertTrue(book.resource("Book/chapter%201.xhtml")!!.bytes.toString(Charsets.UTF_8).contains("First"))
+            ZipFile(book.readingPackage {}).use { preview ->
+                assertTrue(preview.getInputStream(preview.getEntry("Book/chapter 1.xhtml")).bufferedReader().use { "First" in it.readText() })
+            }
         }
     }
 
@@ -56,6 +59,91 @@ class ReadingDocumentTest {
         assertNull(packagePath("Book/package.opf", "//example.org/chapter.xhtml"))
         assertNull(packagePath("Book/package.opf", "file:///data/private"))
         assertNull(packagePath("Book/package.opf", "..\\outside"))
+    }
+
+    @Test fun `approved EPUB resources are packaged for their chapter and stylesheet dependencies need their own approval`() {
+        val stylesheet = "https://books.example/theme?edition=a&size=2"
+        val cover = "https://books.example/cover.png"
+        val second = "https://other.example/two.png"
+        val nested = "https://cdn.example/css/print.css"
+        val font = "https://cdn.example/fonts/reading.otf"
+        val source = archive(
+            "META-INF/container.xml" to """<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>""",
+            "book.opf" to """<package version="3.0"><manifest><item id="a" href="OPS/a.xhtml" media-type="application/xhtml+xml"/>
+                <item id="b" href="OPS/b.xhtml" media-type="application/xhtml+xml"/>
+                <item id="c" href="OPS/c.xhtml" media-type="application/xhtml+xml"/><item id="d" href="OPS/d.xhtml" media-type="application/xhtml+xml"/></manifest>
+                <spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/><itemref idref="d"/></spine></package>""",
+            "OPS/a.xhtml" to """<html><head><link rel="stylesheet" href="../theme/local.css"/></head><body>
+                <img src="$cover#detail"/><a href="https://link.example/">Link</a><script src="https://script.example/"/>
+                </body></html>""",
+            "OPS/b.xhtml" to """<html><body><img src="$second"/><img src="$cover"/></body></html>""",
+            "OPS/c.xhtml" to """<html><head><link rel="stylesheet" href="plain.css"/></head><body>Local chapter</body></html>""",
+            "OPS/d.xhtml" to (1..4097).joinToString("", "<html><body>", "</body></html>") { """<img src="https://example.org/$it"/>""" },
+            "OPS/plain.css" to "p {color:navy}",
+            "theme/local.css" to """/* url(https://comment.example/) */ @import "$stylesheet";
+                p::before {content:'url(https://text.example/)'}""",
+        )
+        val book = ReadingDocument.open(source, "epub")
+        val prepared = book.use {
+            assertEquals(setOf(stylesheet, cover), book.externalResources(0) {})
+            assertEquals(source, book.readingPackage {})
+            book.addExternalResource(cover, byteArrayOf(1, 2, 3)) {}
+            book.addExternalResource(stylesheet, """@import url('print.css'); @font-face{font-family:Reader;src:url(../fonts/reading.otf)}""".toByteArray(),
+                "https://cdn.example/css/theme.css") {}
+            assertEquals(setOf(nested, font), book.externalResources(0) {})
+            book.addExternalResource(nested, "p {color:red}".toByteArray()) {}
+            book.addExternalResource(font, byteArrayOf(4, 5, 6)) {}
+            assertTrue(book.externalResources(0) {}.isEmpty())
+            val firstPackage = book.readingPackage {}
+            assertTrue(firstPackage.setLastModified(1000L))
+            assertTrue(book.externalResources(2) {}.isEmpty())
+            assertEquals(1000L, book.readingPackage(2) {}.lastModified())
+            assertThrows(IllegalArgumentException::class.java) { book.externalResources(3) {} }
+            assertEquals(1000L, book.readingPackage(3) {}.lastModified())
+            assertEquals(setOf(second), book.externalResources(1) {})
+            book.readingPackage(1) {}.also { file ->
+                ZipFile(file).use { zip ->
+                    fun part(path: String) = zip.getInputStream(zip.getEntry(path)).use { it.readBytes() }
+                    val chapter = part("OPS/a.xhtml").decodeToString()
+                    val ref = Regex("""src="([^"]+)#detail"""").find(chapter)!!.groupValues[1]
+                    assertArrayEquals(byteArrayOf(1, 2, 3), part(packagePath("OPS/a.xhtml", ref)!!))
+                    assertTrue("https://link.example/" in chapter)
+                    assertTrue(second in part("OPS/b.xhtml").decodeToString())
+                    assertFalse(cover in part("OPS/b.xhtml").decodeToString())
+                    val localStyle = part("theme/local.css").decodeToString()
+                    assertTrue("p {color:red}" in localStyle)
+                    val fontRef = Regex("""src:url\(([^)]+)\)""").find(localStyle)!!.groupValues[1]
+                    assertArrayEquals(byteArrayOf(4, 5, 6), part(packagePath("theme/local.css", fontRef)!!))
+                }
+            }
+        }
+        assertFalse(prepared.exists())
+        assertThrows(IllegalStateException::class.java) { book.readingPackage {} }
+    }
+
+    @Test fun `cyclic and repeated stylesheet imports keep the approved chapter readable`() {
+        val external = "https://book.example/css/main.css"
+        val child = "https://book.example/css/styled.css"
+        val source = archive(
+            "META-INF/container.xml" to """<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>""",
+            "book.opf" to """<package version="3.0"><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest>
+                <spine><itemref idref="c"/></spine></package>""",
+            "c.xhtml" to """<html><head><link rel="stylesheet" href="$external"/></head><body>Chapter text</body></html>""",
+        )
+        ReadingDocument.open(source, "epub").use { book ->
+            assertEquals(setOf(external), book.externalResources(0) {})
+            book.addExternalResource(external, """@import "styled.css";""".repeat(300).toByteArray()) {}
+            assertEquals(setOf(child), book.externalResources(0) {})
+            book.addExternalResource(child, """@import "main.css"; .highlight{color:red}""".toByteArray()) {}
+            ZipFile(book.readingPackage {}).use { zip ->
+                val chapter = zip.getInputStream(zip.getEntry("c.xhtml")).bufferedReader().use { it.readText() }
+                assertTrue("Chapter text" in chapter)
+                val href = Regex("""href="([^"]+)"""").find(chapter)!!.groupValues[1]
+                val css = zip.getInputStream(zip.getEntry(packagePath("c.xhtml", href))).bufferedReader().use { it.readText() }
+                val copies = Regex("\\.highlight").findAll(css).count()
+                assertTrue(copies in 1 until 300)
+            }
+        }
     }
 
     @Test fun `DOCX preserves headings styled escaped text tables and embedded images`() {
@@ -76,7 +164,12 @@ class ReadingDocumentTest {
             assertFalse(html.contains("<script>"))
             assertTrue(html.contains("<table><tr><td"))
             assertTrue(html.contains("Cell text"))
-            assertTrue(html.contains("https://luna-document.invalid/word/media/picture.png"))
+            assertTrue(html.contains("src=\"word/media/picture.png\""))
+            ZipFile(book.readingPackage {}).use { preview ->
+                assertNotNull(preview.getEntry(book.sections.single().path))
+                assertNotNull(preview.getEntry("word/media/picture.png"))
+                assertNull(preview.getEntry("word/document.xml"))
+            }
             assertNotNull(book.notice)
         }
     }
@@ -91,9 +184,13 @@ class ReadingDocumentTest {
         )
         ReadingDocument.open(file, "pptx").use { book ->
             assertEquals(listOf("1. First slide", "2. Later slide"), book.sections.map { it.title })
-            val first = book.sections.first().html!!
-            assertTrue(first.contains("<foreignObject x=\"100.0\" y=\"200.0\" width=\"5000.0\" height=\"3000.0\""))
-            assertTrue(first.contains("First slide"))
+            val slide = book.sections.first().slide!!
+            val first = slide.shapes.single()
+            assertEquals(100f / 9144000 * slide.width, first.x, .0001f)
+            assertEquals(200f / 6858000 * slide.height, first.y, .0001f)
+            assertEquals(5000f / 9144000 * slide.width, first.width, .0001f)
+            assertEquals(3000f / 6858000 * slide.height, first.height, .0001f)
+            assertTrue(first.html!!.contains("First slide"))
         }
     }
 

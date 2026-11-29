@@ -66,7 +66,7 @@ internal class MediaPlayback(
     private val handler = Handler(Looper.getMainLooper())
     private val clipReads = ClipPlaybackCache(source.uri, source.dataSources)
     private val player = ExoPlayer.Builder(context.applicationContext)
-        .setUsePlatformDiagnostics(!privateSession)
+        .setUsePlatformDiagnostics(false)
         .setMediaSourceFactory(DefaultMediaSourceFactory(clipReads,
             lunaExtractorsFactory(OffsetSubtitleParserFactory(subtitleOffset)))
             .setSubtitleParserFactory(OffsetSubtitleParserFactory(subtitleOffset)))

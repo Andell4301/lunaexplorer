@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,7 +39,9 @@ internal class TerminalSession(
     private val lifetime = SupervisorJob(parent.coroutineContext[Job])
     private val scope = CoroutineScope(parent.coroutineContext + lifetime)
     private val connection = AtomicReference<TerminalConnection?>()
-    private val outgoing = Channel<ByteArray>(64)
+    private val outgoing = Channel<Unit>(Channel.CONFLATED)
+    private val inputLock = Any()
+    private var pendingInput = ByteArrayOutputStream()
     private val size = MutableStateFlow<Pair<Int, Int>?>(null)
     private val _status = MutableStateFlow("Connecting")
     val status = _status.asStateFlow()
@@ -49,6 +52,7 @@ internal class TerminalSession(
         lifetime.invokeOnCompletion {
             outgoing.close()
             _running.value = false
+            synchronized(inputLock) { pendingInput = ByteArrayOutputStream() }
         }
         scope.launch {
             var opened: TerminalConnection? = null
@@ -68,9 +72,14 @@ internal class TerminalSession(
                     }
                     val writer = launch(Dispatchers.IO) {
                         try {
-                            for (bytes in outgoing) {
-                                terminal.output.write(bytes)
-                                terminal.output.flush()
+                            for (signal in outgoing) {
+                                val batch = synchronized(inputLock) {
+                                    pendingInput.also { pendingInput = ByteArrayOutputStream() }
+                                }
+                                if (batch.size() > 0) {
+                                    batch.writeTo(terminal.output)
+                                    terminal.output.flush()
+                                }
                             }
                         } catch (error: Exception) {
                             ensureActive()
@@ -127,8 +136,15 @@ internal class TerminalSession(
     }
 
     fun input(bytes: ByteArray) {
-        if (!_running.value) return
-        if (bytes.size > 1_048_576 || outgoing.trySend(bytes.copyOf()).isFailure) {
+        if (!_running.value || bytes.isEmpty()) return
+        // Bound the pending bytes independently of how the keyboard splits them into events.
+        val accepted = synchronized(inputLock) {
+            if (bytes.size > 1_048_576 - pendingInput.size()) false else {
+                pendingInput.write(bytes)
+                outgoing.trySend(Unit).isSuccess
+            }
+        }
+        if (!accepted && _running.value) {
             _status.value = "Input buffer full"
             close()
         }
