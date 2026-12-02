@@ -66,6 +66,7 @@ class MainActivity : FragmentActivity() {
     private val requestedTerminal = mutableStateOf(false)
     private lateinit var pictureInPicture: ActivityPictureInPicture
     private lateinit var authentication: DeviceAuthentication
+    private lateinit var screenLock: AppScreenLock
     private val vaultOverview = VaultOverview(this)
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -75,6 +76,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onUserLeaveHint() {
         vaultOverview.leaving(true)
+        if (::screenLock.isInitialized) screenLock.leaving()
         super.onUserLeaveHint()
     }
 
@@ -91,6 +93,7 @@ class MainActivity : FragmentActivity() {
     @androidx.annotation.RequiresApi(29)
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
         vaultOverview.leaving(!isTopResumedActivity)
+        if (::screenLock.isInitialized) screenLock.topResumed(isTopResumedActivity)
         super.onTopResumedActivityChanged(isTopResumedActivity)
     }
 
@@ -140,9 +143,12 @@ class MainActivity : FragmentActivity() {
         if (savedInstanceState == null) requestedQueue.value = intent.action == ProcedureNotifications.ACTION
         if (savedInstanceState == null) requestedTerminal.value = intent.action == TerminalService.ACTION_OPEN
         pictureInPicture = ActivityPictureInPicture(this)
+        screenLock = AppScreenLock(this, vaultOverview)
         enableEdgeToEdge()
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()
+            SideEffect { if (state.ready) screenLock.configure(state.preferences.appScreenLock) }
+            val canAccess = screenLock.canAccess
             val volumes = graph.fileVaults
             val timeoutMessage by volumes.timeoutMessage.collectAsStateWithLifecycle()
             LaunchedEffect(timeoutMessage) {
@@ -152,15 +158,15 @@ class MainActivity : FragmentActivity() {
                 }
             }
             val pendingQueue by requestedQueue
-            LaunchedEffect(state.ready, pendingQueue) {
-                if (state.ready && pendingQueue) {
+            LaunchedEffect(canAccess, pendingQueue) {
+                if (canAccess && pendingQueue) {
                     requestedQueue.value = false
                     vm.showOverlay(Overlay.Queue)
                 }
             }
             val pendingTerminal by requestedTerminal
-            LaunchedEffect(state.ready, pendingTerminal) {
-                if (state.ready && pendingTerminal) {
+            LaunchedEffect(canAccess, pendingTerminal) {
+                if (canAccess && pendingTerminal) {
                     requestedTerminal.value = false
                     vm.showOverlay(Overlay.Terminal())
                 }
@@ -168,17 +174,17 @@ class MainActivity : FragmentActivity() {
 
             // Wait for the session to be restored, or the restored tab would replace these.
             val pending by requestedFolder
-            LaunchedEffect(state.ready, pending) {
+            LaunchedEffect(canAccess, pending) {
                 val path = pending
-                if (state.ready && path != null) {
+                if (canAccess && path != null) {
                     requestedFolder.value = null
                     vm.goTo(path)
                 }
             }
             val pendingFile by requestedFile
-            LaunchedEffect(state.ready, pendingFile) {
+            LaunchedEffect(canAccess, pendingFile) {
                 val request = pendingFile
-                if (state.ready && request != null) {
+                if (canAccess && request != null) {
                     requestedFile.value = null
                     vm.openExternal(request.uri, request.type, request.save)
                 }
@@ -217,15 +223,17 @@ class MainActivity : FragmentActivity() {
             val working = state.operations.any { it.status == "QUEUED" || it.status == "RUNNING" }
             val unlockedVaults by volumes.unlocked.collectAsStateWithLifecycle()
             val needsNotifications = working || unlockedVaults.isNotEmpty()
-            LaunchedEffect(needsNotifications) {
-                if (!notificationRequested && needsNotifications && Build.VERSION.SDK_INT >= 33 &&
+            LaunchedEffect(needsNotifications, canAccess) {
+                if (!notificationRequested && canAccess && needsNotifications && Build.VERSION.SDK_INT >= 33 &&
                     ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                     notificationRequested = true
                     notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
 
-            CompositionLocalProvider(LocalPictureInPicture provides pictureInPicture, LocalVaultOverview provides vaultOverview) {
+            if (!screenLock.hasOpened) return@setContent
+            val pip = pictureInPicture.takeUnless { state.preferences.appScreenLock }
+            CompositionLocalProvider(LocalPictureInPicture provides pip, LocalVaultOverview provides vaultOverview) {
                 LunaApp(vm, LunaActions(
                     grantFolder = { path ->
                         try {

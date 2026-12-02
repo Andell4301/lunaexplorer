@@ -129,6 +129,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
                 ref.key.startsWith(SUBTITLE) -> "Subtitles"
                 ref.key.startsWith(IMAGE) -> "Edited image"
                 ref.key.startsWith(PDF) -> "Edited PDF"
+                ref.key.startsWith(PACKAGE) -> "App package"
                 else -> "Shared file"
             }
             return@withContext entry(ref, name, file.length(), file.lastModified(), ref.key.substringAfter('/'))
@@ -139,7 +140,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
 
     private fun queuedFile(ref: NodeRef): File? {
         if (ref.provider != id || !(ref.key.startsWith(SAVED) || ref.key.startsWith(SUBTITLE) || ref.key.startsWith(IMAGE) ||
-                ref.key.startsWith(PDF))) return null
+                ref.key.startsWith(PDF) || ref.key.startsWith(PACKAGE))) return null
         val token = ref.key.substringAfter(':').substringBefore('/')
         if (!validToken(token)) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
         return File(queued, "$FILE_PREFIX$token")
@@ -173,6 +174,12 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         encode: suspend (ParcelFileDescriptor) -> Unit) = withInputFile(PDF, EDIT_PDF_MIME, pending, enqueue) { file ->
         ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE).use { encode(it) }
         check(file.length() > 0) { "The PDF could not be written" }
+    }
+
+    internal suspend fun withGeneratedPackage(mime: String, pending: suspend () -> Set<NodeRef>, enqueue: suspend (NodeRef) -> Unit,
+        write: (OutputStream) -> Unit) = withInputFile(PACKAGE, mime, pending, enqueue) { file ->
+        file.outputStream().buffered().use(write)
+        check(file.length() > 0) { "The app package could not be written" }
     }
 
     private suspend fun withQueuedInput(prefix: String, size: Long?, mime: String, pending: suspend () -> Set<NodeRef>,
@@ -338,6 +345,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         const val SUBTITLE = "subtitle:"
         const val IMAGE = "image:"
         const val PDF = "pdf:"
+        const val PACKAGE = "package:"
         const val FILE_PREFIX = "luna-input-"
         const val NO_GRANT = "Luna was not given access to this file"
         const val NOT_OPENED = "The app that shared this file could not open it"

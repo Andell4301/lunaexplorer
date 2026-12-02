@@ -16,6 +16,7 @@ import androidx.compose.ui.test.performClick
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.storage.LocalRoot
 import com.lunaexplorer.app.storage.LocalStorageProvider
+import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
@@ -143,6 +144,41 @@ class FolderDestinationChooserTest {
         choose("Import (1)")
         assertEquals(listOf("Clips"), chosen.map { it.name })
         assertTrue(chosen.single().directory)
+    }
+
+    @Test fun `import select all adds selectable entries in the current folder`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val source = MemoryStorageProvider("bulk-source")
+        val earlier = source.file(source.root, "Outside.txt", "outside")
+        val folder = source.folder(source.root, "Photos")
+        val photo = source.file(folder, "Photo.txt", "photo")
+        val nested = source.folder(folder, "Nested")
+        source.file(nested, "Other.txt", "other")
+        source.file(folder, ".hidden", "hidden")
+        val unreadable = source.file(folder, "Unreadable.txt", "unreadable")
+        source.deniedCapabilities[unreadable] = setOf(Capability.READ)
+        harness.graph.providers.register(object : StorageProvider by source {
+            override suspend fun roots() = listOf(StorageRoot(source.root, "Bulk source"))
+        })
+        harness.viewModel.refreshAccess()
+        assertTrue(harness.awaitUntil { harness.state.roots.any { it.ref == source.root } })
+        var chosen = emptyList<Entry>()
+        compose.setContent {
+            MaterialTheme {
+                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"),
+                    onDismiss = {}) { chosen = it }
+            }
+        }
+        choose("Bulk source")
+        choose("Outside.txt")
+        choose("Photos")
+        choose("Nested")
+        choose("Other.txt")
+        compose.onNodeWithContentDescription("Up").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("Photo.txt").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Select all").performClick()
+        choose("Import (3)")
+        assertEquals(setOf(earlier, photo, nested), chosen.map { it.ref }.toSet())
     }
 
     @Test fun `the import picker reads a PDF that only its source provider can open`() {

@@ -1,5 +1,7 @@
 package com.lunaexplorer.app.ui
 
+import android.graphics.Bitmap
+import android.graphics.Color
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
@@ -26,7 +28,11 @@ import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.nio.ByteBuffer
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class)
@@ -215,6 +221,42 @@ class MediaViewerPipTest {
 
         compose.onNodeWithContentDescription("Play").assertExists()
         compose.onAllNodesWithContentDescription("Pause").assertCountEquals(0)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `the audio player displays embedded album art`() {
+        File(harness.directory, "song.mp3").writeBytes(songWithArt())
+        val entry = song()
+        compose.setContent {
+            MaterialTheme { Surface { RichMediaViewer(entry, harness.viewModel) {} } }
+        }
+
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithContentDescription("Album art").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("Album art").assertIsDisplayed()
+    }
+
+    private fun songWithArt(): ByteArray {
+        val image = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+        val artwork = ByteArrayOutputStream().also { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        image.recycle()
+        val picture = byteArrayOf(0) + "image/png".toByteArray() + byteArrayOf(0, 3, 0) + artwork.toByteArray()
+        val output = ByteArrayOutputStream()
+        DataOutputStream(output).use { track ->
+            track.writeBytes("ID3")
+            track.write(byteArrayOf(3, 0, 0))
+            val tagSize = 10 + picture.size
+            for (shift in 21 downTo 0 step 7) track.writeByte((tagSize shr shift) and 0x7f)
+            track.writeBytes("APIC")
+            track.writeInt(picture.size)
+            track.writeShort(0)
+            track.write(picture)
+            val frame = ByteArray(417)
+            ByteBuffer.wrap(frame).putInt(0xfffb9044.toInt())
+            repeat(8) { track.write(frame) }
+        }
+        return output.toByteArray()
     }
 
     @Test fun `changing the default exit behavior controls automatic picture in picture`() {

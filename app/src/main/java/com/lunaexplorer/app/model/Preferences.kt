@@ -101,6 +101,7 @@ data class Preferences(
     val vaultThumbnailOverrides: Map<String, Int> = emptyMap(),
     val vaultLockTimeoutMinutes: Int = 5,
     val blockVaultScreenshots: Boolean = true,
+    val appScreenLock: Boolean = false,
     val networkThumbnails: Map<String, NetworkThumbnails> = emptyMap(),
     val showDeviceRoot: Boolean = false,
     val shizuku: Boolean = false,

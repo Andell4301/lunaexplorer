@@ -21,6 +21,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
@@ -57,6 +58,7 @@ internal class MediaPlayback(
     val source: PlaybackSource,
     val subtitleDirectory: File,
     name: String,
+    private val showAlbumArt: Boolean,
 ) {
     private val privateSession = source.vaultId != null
     private val title = if (privateSession) "Vault" else name
@@ -140,6 +142,8 @@ internal class MediaPlayback(
         private set
     var buffering by mutableStateOf(true)
         private set
+    var artworkData by mutableStateOf<ByteArray?>(null)
+        private set
     var failure by mutableStateOf<String?>(null)
         private set
     var audioTracks by mutableStateOf(emptyList<MediaTrack>())
@@ -211,6 +215,9 @@ internal class MediaPlayback(
 
         override fun onEvents(player: Player, events: Player.Events) {
             if (closed) return
+            if (showAlbumArt && events.containsAny(Player.EVENT_MEDIA_METADATA_CHANGED, Player.EVENT_TRACKS_CHANGED)) {
+                artworkData = player.mediaMetadata.artworkData ?: trackArtwork(player.currentTracks)
+            }
             playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED &&
                 player.playbackState != Player.STATE_IDLE && player.playerError == null
             buffering = player.playbackState == Player.STATE_BUFFERING
@@ -581,6 +588,18 @@ internal class MediaPlayback(
     private fun mediaItem(): MediaItem = MediaItem.Builder().setUri(uri)
         .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
         .setSubtitleConfigurations(externalSubtitles).build()
+
+    // Media3's combined metadata only includes selected tracks.
+    private fun trackArtwork(tracks: Tracks): ByteArray? {
+        val metadata = MediaMetadata.Builder()
+        for (group in tracks.groups) {
+            if (group.type != C.TRACK_TYPE_AUDIO) continue
+            for (index in 0 until group.length) {
+                group.getTrackFormat(index).metadata?.let(metadata::populateFromMetadata)
+            }
+        }
+        return metadata.build().artworkData
+    }
 
     private fun reloadAtCurrentPosition() {
         handler.removeCallbacks(reloadSubtitles)

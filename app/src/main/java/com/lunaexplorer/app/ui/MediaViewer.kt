@@ -11,6 +11,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.Icons
@@ -87,7 +89,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
@@ -176,7 +180,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
             val source = withContext(Dispatchers.IO) {
                 viewModel.files.playbackSource(entry)
             }
-            val opened = MediaPlayback(context, source, directory, entry.name)
+            val opened = MediaPlayback(context, source, directory, entry.name, showAlbumArt = !video)
             session = opened
             viewModel.takePlayback(entry.ref)?.let { opened.startAt(it) }
             playback = opened
@@ -204,6 +208,13 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
     }
 
     val player = playback
+    val artworkData = player?.artworkData
+    var albumArt by remember(artworkData) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(artworkData) {
+        if (artworkData != null) {
+            albumArt = withContext(Dispatchers.Default) { decodeOriented(artworkData, target = 1024) }
+        }
+    }
     val power = remember(context) { context.getSystemService(PowerManager::class.java) }
     LaunchedEffect(player, subtitleAppearance) { player?.setSubtitleAppearance(subtitleAppearance) }
     SideEffect { player?.setBackground(backgroundOn) }
@@ -439,7 +450,13 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                 LaunchedEffect(player) {
                     if (!player.started && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) player.play()
                 }
-                Icon(Icons.Outlined.PlayArrow, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
+                val artwork = albumArt
+                if (artwork != null) {
+                    Image(artwork, "Album art", Modifier.padding(24.dp).sizeIn(maxWidth = 400.dp, maxHeight = 400.dp)
+                        .fillMaxSize(), contentScale = ContentScale.Fit)
+                } else {
+                    Icon(Icons.Outlined.PlayArrow, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
+                }
             }
             val error = failure ?: player?.failure
             when {

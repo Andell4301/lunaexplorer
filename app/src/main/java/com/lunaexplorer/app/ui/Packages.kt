@@ -3,25 +3,27 @@ package com.lunaexplorer.app.ui
 import android.app.Application
 import android.content.Intent
 import com.lunaexplorer.app.AppGraph
-import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.storage.AppFilter
 import com.lunaexplorer.app.storage.InstalledApp
 import com.lunaexplorer.app.storage.PackageBundle
+import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.NonClosing
-import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationType
+import com.lunaexplorer.core.PathAddressable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.OutputStream
-import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -30,7 +32,6 @@ class Packages(
     private val graph: AppGraph,
     private val scope: CoroutineScope,
     private val resolver: PathResolver,
-    private val state: StateFlow<BrowserState>,
     private val message: (String) -> Unit,
     private val reload: () -> Unit,
 ) {
@@ -101,63 +102,66 @@ class Packages(
         }
     }
 
-    fun extract(app: InstalledApp, into: String?, onDone: () -> Unit) {
+    fun extract(app: InstalledApp, destination: NodeRef, onDone: (String?) -> Unit) {
         scope.launch {
-            val destination = if (into.isNullOrBlank()) state.value.location?.ref
-            else resolver.locate(into)?.location?.ref
-            if (destination == null) {
-                message("No storage Luna can reach contains ${into?.ifBlank { null } ?: "that folder"}")
-                onDone(); return@launch
-            }
+            var failure: String? = null
             try {
-                val all = graph.apps.componentsOf(app)
-                // Unreadable splits are skipped; the rest is still exported.
-                val components = withContext(Dispatchers.IO) {
-                    all.filter { (_, path) -> File(path).canRead() }
+                val id = queueExtraction(app, destination)
+                val rows = graph.database.queue.first { queue ->
+                    queue.none { it.id == id && (it.status == "QUEUED" || it.status == "RUNNING") }
                 }
-                if (components.isEmpty()) {
-                    throw IllegalStateException(
-                        "None of ${app.label}'s ${all.size} package files could be read",
-                    )
-                }
-                val safeLabel = app.label.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { app.packageName }
-                val version = app.versionName?.replace(Regex("[^A-Za-z0-9._-]"), "") ?: app.versionCode.toString()
-                withContext(Dispatchers.IO) {
-                    val provider = graph.providers.provider(destination)
-                    if (components.size == 1) {
-                        writeInto(provider, destination, "$safeLabel-$version.apk") { output ->
-                            File(components.first().second).inputStream().use { it.copyTo(output) }
-                        }
-                    } else {
-                        writeInto(provider, destination, "$safeLabel-$version.xapk") { output ->
-                            // The zip must not close the provider's stream, which writeInto owns.
-                            val zip = ZipOutputStream(NonClosing(output))
-                            components.forEach { (name, path) ->
-                                zip.putNextEntry(ZipEntry(name))
-                                File(path).inputStream().use { it.copyTo(zip) }
-                                zip.closeEntry()
-                            }
-                            // Bundle installers read the split list from manifest.json.
-                            zip.putNextEntry(ZipEntry("manifest.json"))
-                            zip.write(bundleManifest(app, components).toByteArray())
-                            zip.closeEntry()
-                            zip.finish()
-                            zip.flush()
-                        }
-                    }
-                }
+                val result = checkNotNull(rows.find { it.id == id }) { "Extraction result is unavailable" }
+                check(result.status == "SUCCEEDED") { result.results.lastOrNull() ?: result.detail }
                 message("Extracted ${app.label}")
                 reload()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                message(
-                    "Could not extract ${app.label}: " +
-                        (error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName),
-                )
+                ensureActive()
+                failure = "Could not extract ${app.label}: " +
+                    (error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName)
+                message(failure)
             } finally {
-                onDone()
+                onDone(failure)
             }
+        }
+    }
+
+    private suspend fun queueExtraction(app: InstalledApp, destination: NodeRef): String = withContext(Dispatchers.IO) {
+        val provider = graph.providers.provider(destination)
+        val folder = provider.stat(destination)
+        require(folder.directory && Capability.CREATE in folder.capabilities) { "This folder is read-only" }
+        val path = (provider as? PathAddressable)?.pathOf(destination)
+        require(path == null || !graph.incoming.ownsDirectory(path)) { "Choose a folder outside Luna’s temporary files" }
+        val all = graph.apps.componentsOf(app)
+        // Unreadable splits are skipped; the rest is still exported.
+        val components = all.filter { (_, path) -> File(path).canRead() }
+        check(components.isNotEmpty()) { "None of ${app.label}'s ${all.size} package files could be read" }
+        val safeLabel = app.label.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { app.packageName }
+        val version = app.versionName?.replace(Regex("[^A-Za-z0-9._-]"), "") ?: app.versionCode.toString()
+        val bundle = components.size > 1
+        val name = "$safeLabel-$version.${if (bundle) "xapk" else "apk"}"
+        val mime = if (bundle) "application/octet-stream" else "application/vnd.android.package-archive"
+        val request = OperationRequest(type = OperationType.COPY, destination = destination, name = name)
+        graph.incoming.withGeneratedPackage(mime, graph.database::pendingSources, enqueue = { source ->
+            graph.queue.enqueue(request.copy(sources = listOf(source)), "Extract ${app.label}")
+        }) { output ->
+            if (bundle) writeBundle(app, components, output)
+            else File(components.single().second).inputStream().use { it.copyTo(output) }
+        }
+        request.id
+    }
+
+    private fun writeBundle(app: InstalledApp, components: List<Pair<String, String>>, output: OutputStream) {
+        ZipOutputStream(NonClosing(output)).use { zip ->
+            for ((name, path) in components) {
+                zip.putNextEntry(ZipEntry(name))
+                File(path).inputStream().use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
+            zip.putNextEntry(ZipEntry("manifest.json"))
+            zip.write(bundleManifest(app, components).toByteArray())
+            zip.closeEntry()
         }
     }
 
@@ -168,21 +172,5 @@ class Packages(
         return """{"package_name":"${app.packageName}","name":"${app.label.replace("\"", "")}",""" +
             """"version_code":"${app.versionCode}","version_name":"${app.versionName ?: ""}",""" +
             """"split_apks":[$splits]}"""
-    }
-
-    private suspend fun writeInto(
-        provider: StorageProvider,
-        parent: NodeRef,
-        name: String,
-        block: (OutputStream) -> Unit,
-    ) {
-        val staged = provider.create(parent, ".luna-extract-${UUID.randomUUID()}.partial", directory = false)
-        try {
-            provider.openWrite(staged.ref).use(block)
-            provider.commit(staged.ref, parent, name)
-        } catch (error: Throwable) {
-            runCatching { provider.delete(staged.ref) }
-            throw error
-        }
     }
 }

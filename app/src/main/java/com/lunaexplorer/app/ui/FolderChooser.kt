@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.HideImage
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Checkbox
@@ -128,6 +129,7 @@ internal fun VaultImportChooser(viewModel: BrowserViewModel, showHidden: Boolean
 }
 
 private data class PickedImport(val entry: Entry, val ancestors: List<NodeRef>)
+private val Entry.canImport get() = (if (directory) Capability.LIST else Capability.READ) in capabilities
 
 @Composable
 private fun FolderChooserContent(
@@ -159,11 +161,13 @@ private fun FolderChooserContent(
     var selected by remember(importDestination) { mutableStateOf(emptyMap<NodeRef, PickedImport>()) }
     val ancestors = remember(trail) { trail.map { it.first } }
     val insideSelection = ancestors.any { it in selected }
+    fun addSelection(entries: List<Entry>) {
+        val folders = entries.asSequence().filter { it.directory }.map { it.ref }.toSet()
+        val kept = if (folders.isEmpty()) selected else selected.filterValues { picked -> picked.ancestors.none { it in folders } }
+        selected = kept + entries.associate { it.ref to PickedImport(it, ancestors) }
+    }
     fun select(entry: Entry, checked: Boolean) {
-        selected = if (!checked) selected - entry.ref else {
-            val kept = if (entry.directory) selected.filterValues { entry.ref !in it.ancestors } else selected
-            kept + (entry.ref to PickedImport(entry, ancestors))
-        }
+        if (checked) addSelection(listOf(entry)) else selected = selected - entry.ref
     }
     val vault = here?.isVaultEntry == true
     ProtectDialogOverview(localVault || vault && LocalVaultScreenshots.current.block)
@@ -238,6 +242,9 @@ private fun FolderChooserContent(
                         ToolIcon(Icons.Outlined.CreateNewFolder, "New folder", onClick = { naming = true })
                     }
                     if (importing && here != null) {
+                        val importable = remember(rows) { rows.orEmpty().filter { it.canImport } }
+                        ToolIcon(Icons.Outlined.SelectAll, "Select all",
+                            enabled = !insideSelection && importable.any { it.ref !in selected }, onClick = { addSelection(importable) })
                         val enabled = LocalThumbnails.current != null
                         ToolIcon(if (enabled) Icons.Outlined.HideImage else Icons.Outlined.Image,
                             if (enabled) "Hide thumbnails" else "Show thumbnails", onClick = onToggleThumbnails)
@@ -259,7 +266,7 @@ private fun FolderChooserContent(
                             value = viewModel.inspectLocalVaultFolder(ref)
                         }.value?.takeIf { it.kind != null } else null
                         val picked = insideSelection || ref in selected
-                        val canSelect = !insideSelection && (if (entry.directory) Capability.LIST else Capability.READ) in entry.capabilities
+                        val canSelect = !insideSelection && entry.canImport
                         val action = if (entry.directory) Modifier.clickable(role = Role.Button) { trail = trail + (ref to entry.name) }
                         else Modifier.toggleable(picked, enabled = canSelect, role = Role.Checkbox) { select(entry, it) }
                         Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).then(action)

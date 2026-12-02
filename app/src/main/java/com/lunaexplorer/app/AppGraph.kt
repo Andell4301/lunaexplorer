@@ -75,6 +75,7 @@ import com.lunaexplorer.core.sweepArchiveStaging
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -183,6 +184,8 @@ class AppGraph(
     @Volatile private var deviceRootVisible = true
     @Volatile var appDataVisible = false
         set(value) { field = value; refreshRoots(deviceRootVisible) }
+
+    internal val appScreenLockEnabled = MutableStateFlow<Boolean?>(null)
 
     // Must stay below the properties refreshRoots reads; initializers run in declaration order.
     init { runCatching { refreshRoots(includeDeviceRoot = true) } }

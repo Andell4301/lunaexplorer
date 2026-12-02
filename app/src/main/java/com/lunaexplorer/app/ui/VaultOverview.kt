@@ -16,6 +16,8 @@ import com.lunaexplorer.app.R
 internal class VaultOverview(private val activity: Activity) {
     private var browser: Boolean? = null
     private var secure = false
+    private var appLockEnabled = false
+    private var appLocked = false
     private var privateDialogs = 0
     private var leaving = false
     private var hadFocus = false
@@ -62,6 +64,13 @@ internal class VaultOverview(private val activity: Activity) {
         update()
     }
 
+    fun appLock(enabled: Boolean, locked: Boolean) {
+        if (appLockEnabled == enabled && appLocked == locked) return
+        appLockEnabled = enabled
+        appLocked = locked
+        update()
+    }
+
     fun addDialog() { privateDialogs++; update() }
     fun removeDialog() { privateDialogs--; update() }
 
@@ -89,8 +98,8 @@ internal class VaultOverview(private val activity: Activity) {
     }
 
     private fun update() {
-        val protect = browser == true || privateDialogs > 0 || leaving && snapshotsBlocked == true
-        if (browser == null && !protect) return
+        val protect = appLockEnabled || browser == true || privateDialogs > 0 || leaving && snapshotsBlocked == true
+        if (browser == null && snapshotsBlocked == null && !protect) return
         if (protect != snapshotsBlocked) {
             if (Build.VERSION.SDK_INT >= 33) activity.setRecentsScreenshotEnabled(!protect)
             snapshotsBlocked = protect
@@ -102,7 +111,7 @@ internal class VaultOverview(private val activity: Activity) {
                 watched.toList().forEach(::unwatch)
             }
         }
-        val hide = protect && (leaving || unfocused)
+        val hide = appLocked || protect && (leaving || unfocused)
         val window = activity.window
         val flag = LayoutParams.FLAG_SECURE
         val blockScreenshots = secure || hide
@@ -117,14 +126,22 @@ internal class VaultOverview(private val activity: Activity) {
             val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar_Fullscreen)
             dialog.window!!.apply {
                 setBackgroundDrawable(ColorDrawable(activity.getColor(R.color.luna_window_background)))
-                addFlags(LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_NOT_TOUCHABLE or LayoutParams.FLAG_SECURE)
+                addFlags(LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_SECURE)
                 clearFlags(LayoutParams.FLAG_DIM_BEHIND)
                 setLayout(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
                 setWindowAnimations(0)
             }
             cover = dialog
+            coverTouchPolicy()
             dialog.show()
-        }
+        } else coverTouchPolicy()
+    }
+
+    private fun coverTouchPolicy() {
+        val window = cover?.window ?: return
+        val mask = LayoutParams.FLAG_NOT_TOUCHABLE
+        val flags = if (appLocked) 0 else mask
+        if (window.attributes.flags and mask != flags) window.setFlags(flags, mask)
     }
 
     fun close() {

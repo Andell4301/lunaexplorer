@@ -12,7 +12,6 @@ import androidx.compose.material.icons.automirrored.outlined.Launch
 import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -93,20 +92,9 @@ fun AppsScreen(viewModel: BrowserViewModel) {
 internal fun AppDetailScreen(app: InstalledApp, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
     val copy = rememberCopyText()
     var extracting by remember { mutableStateOf(false) }
-    var destination by remember { mutableStateOf<String?>(null) }
+    var extractionError by remember { mutableStateOf<String?>(null) }
+    var choosingFolder by remember { mutableStateOf(false) }
     var manifest by remember(app.packageName) { mutableStateOf(false) }
-
-    destination?.let { start ->
-        ExtractDestinationDialog(
-            initial = start,
-            label = if (app.hasSplits) "Extract as XAPK" else "Extract APK",
-            onDismiss = { destination = null },
-        ) { into ->
-            destination = null
-            extracting = true
-            viewModel.packages.extract(app, into) { extracting = false }
-        }
-    }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -133,7 +121,7 @@ internal fun AppDetailScreen(app: InstalledApp, viewModel: BrowserViewModel, onD
                                 Text("Open")
                             }
                         }
-                        OutlinedButton(onClick = { destination = viewModel.currentFolderPath() },
+                        OutlinedButton(onClick = { choosingFolder = true },
                             enabled = !extracting) {
                             Text(if (app.hasSplits) "Extract as XAPK" else "Extract APK")
                         }
@@ -152,6 +140,7 @@ internal fun AppDetailScreen(app: InstalledApp, viewModel: BrowserViewModel, onD
                         Spacer(Modifier.height(10.dp))
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
+                    extractionError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
                     ToolGroup("Package")
                     ToolFact("Package", app.packageName) { copy(app.packageName) }
@@ -225,6 +214,19 @@ internal fun AppDetailScreen(app: InstalledApp, viewModel: BrowserViewModel, onD
             }
         }
     }
+    if (choosingFolder) {
+        val state by viewModel.state.collectAsState()
+        FolderDestinationChooser(viewModel, state.preferences.showHidden,
+            onDismiss = { choosingFolder = false }, deviceOnly = true) { folder, _ ->
+            choosingFolder = false
+            extracting = true
+            extractionError = null
+            viewModel.packages.extract(app, folder.ref) { error ->
+                extracting = false
+                extractionError = error
+            }
+        }
+    }
     if (manifest) ManifestScreen(app, viewModel) { manifest = false }
 }
 
@@ -265,41 +267,4 @@ internal fun AppIcon(packageName: String, system: Boolean, size: Dp) {
         Icon(Icons.Outlined.Android, null, Modifier.size(size),
             tint = if (system) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary)
     }
-}
-
-@Composable
-private fun ExtractDestinationDialog(
-    initial: String,
-    label: String,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
-) {
-    var path by rememberSaveable(initial) { mutableStateOf(initial) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(label) },
-        text = {
-            Column {
-                OutlinedTextField(path, { path = it }, singleLine = true,
-                    label = { Text("Destination folder") },
-                    placeholder = { Text("/storage/emulated/0/Download") },
-                    modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(8.dp))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        "/storage/emulated/0/Download",
-                        "/storage/emulated/0",
-                        "/storage/emulated/0/Documents",
-                    ).forEach { option ->
-                        SuggestionChip(onClick = { path = option },
-                            label = { Text(option.substringAfterLast('/').ifBlank { "Internal" }) })
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onConfirm(path) }, enabled = path.isNotBlank()) { Text("Extract") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
 }

@@ -225,6 +225,8 @@ object SettingsRegistry {
 
         add(openDefaults())
 
+        add(flag("advanced.appScreenLock", "Advanced", "App screen lock",
+            { it.appScreenLock }, { p, v -> p.copy(appScreenLock = v) }))
         add(flag("advanced.requestEmojiFontOnStartup", "Advanced", "Request updated emoji font on startup",
             { it.requestEmojiFontOnStartup }, { p, v -> p.copy(requestEmojiFontOnStartup = v) }))
         add(unit("logs.recording", "Debug log", "Record debug log",

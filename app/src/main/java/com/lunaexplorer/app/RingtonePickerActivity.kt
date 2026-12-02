@@ -15,7 +15,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -32,16 +31,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.storage.CustomSounds
 import com.lunaexplorer.app.storage.soundDirectory
 import com.lunaexplorer.app.ui.ChoiceRow
 import com.lunaexplorer.app.ui.LunaTheme
+import com.lunaexplorer.app.ui.VaultOverview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -109,12 +111,18 @@ private fun installedSounds(context: Context, type: Int): List<SoundChoice> {
     }
 }
 
-class RingtonePickerActivity : ComponentActivity() {
+class RingtonePickerActivity : FragmentActivity() {
     private var preview: Job? = null
+    private val overview = VaultOverview(this)
+    private lateinit var appScreenLock: AppScreenLock
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (intent.action != RingtoneManager.ACTION_RINGTONE_PICKER) { finish(); return }
+        appScreenLock = AppScreenLock(this, overview)
+        val app = application as LunaApplication
+        val lockSetting = app.graph.appScreenLockEnabled
+        lifecycleScope.launch { lockSetting.filterNotNull().collect(appScreenLock::configure) }
         val request = SoundPickerRequest(intent)
         val usage = when (request.type) {
             RingtoneManager.TYPE_ALARM -> AudioAttributes.USAGE_ALARM
@@ -130,6 +138,15 @@ class RingtonePickerActivity : ComponentActivity() {
         val customSounds = CustomSounds(applicationContext)
         setContent {
             var preferences by remember { mutableStateOf(Preferences()) }
+            LaunchedEffect(Unit) {
+                try {
+                    val saved = withContext(Dispatchers.IO) { app.graph.database.loadSession() }
+                    if (saved != null) preferences = saved.preferences
+                } catch (_: Exception) { ensureActive() }
+                lockSetting.compareAndSet(null, preferences.appScreenLock)
+                app.configureStartupEmojiFont(preferences.requestEmojiFontOnStartup)
+            }
+            if (!appScreenLock.hasOpened) return@setContent
             var choices by remember { mutableStateOf<List<SoundChoice>?>(null) }
             var catalogFailed by remember { mutableStateOf(false) }
             var selected by rememberSaveable { mutableStateOf<String?>(null) }
@@ -137,6 +154,7 @@ class RingtonePickerActivity : ComponentActivity() {
             var customLabel by rememberSaveable { mutableStateOf<String?>(null) }
             var error by remember { mutableStateOf<String?>(null) }
             var pending by remember { mutableStateOf<Job?>(null) }
+            var permissionResult by rememberSaveable { mutableStateOf<Boolean?>(null) }
             val busy = pending != null
             val scope = rememberCoroutineScope()
             fun cancel() {
@@ -161,6 +179,12 @@ class RingtonePickerActivity : ComponentActivity() {
                 }
             }
             val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                permissionResult = granted
+            }
+            LaunchedEffect(appScreenLock.canAccess, permissionResult) {
+                if (!appScreenLock.canAccess) return@LaunchedEffect
+                val granted = permissionResult ?: return@LaunchedEffect
+                permissionResult = null
                 if (granted) importSound() else error = "Allow storage access to save this sound"
             }
             val browse = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -173,14 +197,6 @@ class RingtonePickerActivity : ComponentActivity() {
                         play(uri, usage, fromDocument = true)
                     }
                 }
-            }
-            LaunchedEffect(Unit) {
-                val app = application as LunaApplication
-                try {
-                    val saved = withContext(Dispatchers.IO) { app.graph.database.loadSession() }
-                    if (saved != null) preferences = saved.preferences
-                } catch (_: Exception) { ensureActive() }
-                app.configureStartupEmojiFont(preferences.requestEmojiFontOnStartup)
             }
             LaunchedEffect(request) {
                 val tones = try { withContext(Dispatchers.IO) { installedSounds(applicationContext, request.type) } }
@@ -264,7 +280,7 @@ class RingtonePickerActivity : ComponentActivity() {
 
     private fun play(uri: Uri?, usage: Int, fromDocument: Boolean = false) {
         preview?.cancel()
-        if (uri == null) return
+        if (uri == null || !appScreenLock.canAccess) return
         preview = lifecycleScope.launch(Dispatchers.IO) {
             val attributes = AudioAttributes.Builder().setUsage(usage)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
@@ -293,9 +309,38 @@ class RingtonePickerActivity : ComponentActivity() {
         }
     }
 
-    override fun onStop() {
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        overview.windowFocusChanged(hasFocus)
+    }
+
+    override fun onUserLeaveHint() {
+        overview.leaving(true)
+        if (::appScreenLock.isInitialized) appScreenLock.leaving()
+        super.onUserLeaveHint()
+    }
+
+    override fun onPause() {
+        overview.leaving(true)
         preview?.cancel()
-        super.onStop()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        overview.leaving(false)
+    }
+
+    @androidx.annotation.RequiresApi(29)
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        overview.leaving(!isTopResumedActivity)
+        if (::appScreenLock.isInitialized) appScreenLock.topResumed(isTopResumedActivity)
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+    }
+
+    override fun onDestroy() {
+        overview.close()
+        super.onDestroy()
     }
 
     private companion object {

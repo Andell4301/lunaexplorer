@@ -67,6 +67,7 @@
             </intent-filter>
         </activity>
         <!-- Viewer aliases start disabled so Luna appears in Open with only when enabled. -->
+        <activity android:name=".AppUnlockActivity" android:exported="false" />
         <activity-alias android:name=".open.ImagesAlias" android:targetActivity=".MainActivity"
             android:enabled="false" android:exported="true" android:label="@string/open_with_images">
             <intent-filter>

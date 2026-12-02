@@ -20,6 +20,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.lunaexplorer.app.hasDeviceScreenLock
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.Screen
@@ -267,7 +268,12 @@ internal fun DebugLogSettings(recordingLog: Boolean, viewModel: BrowserViewModel
 }
 
 @Composable
-internal fun AdvancedSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
+internal fun AdvancedSettings(preferences: Preferences, onChange: (Preferences) -> Unit, onMessage: (String) -> Unit) {
+    val context = LocalContext.current
+    SwitchRow("App screen lock", preferences.appScreenLock, "Other apps can still access files. Use encrypted vaults to protect files.") { enabled ->
+        if (enabled && !hasDeviceScreenLock(context)) onMessage("Set a device screen lock first")
+        else onChange(preferences.copy(appScreenLock = enabled))
+    }
     SwitchRow("Request updated emoji font on startup", preferences.requestEmojiFontOnStartup,
         "Sends the font name “emojicompat-emoji-font” to the device’s font provider.") {
         onChange(preferences.copy(requestEmojiFontOnStartup = it))

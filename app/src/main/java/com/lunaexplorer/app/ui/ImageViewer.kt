@@ -451,18 +451,20 @@ internal fun ZoomableImage(
     }
 }
 
-private fun sampleSize(width: Int, height: Int): Int {
+private const val PREVIEW_SAMPLE_TARGET = 3000
+
+private fun sampleSize(width: Int, height: Int, target: Int = PREVIEW_SAMPLE_TARGET): Int {
     var sample = 1
-    while (maxOf(width, height) / (sample * 2) >= 3000) sample *= 2
+    while (maxOf(width, height) / (sample * 2) >= target) sample *= 2
     return sample
 }
 
 /** ImageDecoder (API 28+) applies EXIF orientation itself; the BitmapFactory path applies it by hand. */
-private fun decodeOriented(bytes: ByteArray): ImageBitmap? = runCatching {
+internal fun decodeOriented(bytes: ByteArray, target: Int = PREVIEW_SAMPLE_TARGET): ImageBitmap? = runCatching {
     if (Build.VERSION.SDK_INT >= 28) {
         val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
         return@runCatching ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-            decoder.setTargetSampleSize(sampleSize(info.size.width, info.size.height))
+            decoder.setTargetSampleSize(sampleSize(info.size.width, info.size.height, target))
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             decoder.isMutableRequired = false
         }.asImageBitmap()
@@ -470,7 +472,7 @@ private fun decodeOriented(bytes: ByteArray): ImageBitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
-        BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight) })
+        BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, target) })
         ?: return@runCatching null
     val degrees = runCatching {
         when (ExifInterface(ByteArrayInputStream(bytes))

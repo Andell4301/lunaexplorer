@@ -60,7 +60,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     val b2 = B2Accounts(_state, graph, vault, viewModelScope, ::persist) { refreshAccess() }
     val servers = TransferAccounts(_state, graph, vault, viewModelScope, ::persist) { refreshAccess() }
     val openWith = OpenWith(graph, viewModelScope)
-    val packages = Packages(application, graph, viewModelScope, resolver, state, ::showMessage) { loadDirectory(force = true) }
+    val packages = Packages(application, graph, viewModelScope, resolver, ::showMessage) { loadDirectory(force = true) }
     val files = BrowserFiles(application, graph, viewModelScope, _state, resolver,
         // Drop the cached listing first, or the reload would reuse it within the freshness window.
         onChanged = { preserve -> forgetCurrentListing(); loadDirectory(preserveSelection = preserve) }, ::showMessage)
@@ -1329,6 +1329,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     private fun applyToGraph(preferences: Preferences) {
+        graph.appScreenLockEnabled.value = preferences.appScreenLock
         graph.media.ignoreDotFiles = preferences.ignoreDotFiles
         graph.media.includeNomedia = preferences.includeNomedia
         graph.media.categoryExtras = preferences.categoryExtras
@@ -1879,8 +1880,6 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         }
         TerminalContext(shell?.accountId, path, paths)
     }
-
-    fun currentFolderPath(): String = _state.value.directoryPath.orEmpty()
 
     fun insideArchive(): Boolean = _state.value.location?.ref?.provider == graph.insideArchives.id
 

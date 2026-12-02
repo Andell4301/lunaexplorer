@@ -213,7 +213,7 @@ internal fun SettingsScreen(
                             }
                             SettingsPage.TRANSFER -> SettingsTransferPage(state, viewModel, actions, location.exportCategory)
                             SettingsPage.LOGS -> DebugLogSettings(recordingLog, viewModel) { viewingLog = true }
-                            SettingsPage.ADVANCED -> AdvancedSettings(preferences, onChange)
+                            SettingsPage.ADVANCED -> AdvancedSettings(preferences, onChange, viewModel::showMessage)
                             SettingsPage.ABOUT -> AboutSettings { confirmReset = true }
                         }
                     }

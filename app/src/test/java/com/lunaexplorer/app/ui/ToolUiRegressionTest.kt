@@ -27,9 +27,14 @@ import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.View
+import com.lunaexplorer.app.storage.InstalledApp
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.SearchFilter
+import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.StorageRoot
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -55,6 +60,40 @@ class ToolUiRegressionTest {
         assertTrue(harness.awaitUntil { harness.state.ready })
         harness.viewModel.showScreen(Screen.BROWSER)
         assertTrue(harness.awaitUntil { harness.state.entries.size == 2 })
+    }
+
+    @Test fun `package extraction uses the chosen writable folder reference`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val storage = MemoryStorageProvider("package-exports")
+        val folder = storage.folder(storage.root, "Backups")
+        harness.graph.providers.register(object : StorageProvider by storage {
+            override suspend fun roots() = listOf(StorageRoot(storage.root, "Export storage"))
+        })
+        harness.viewModel.refreshAccess()
+        assertTrue(harness.awaitUntil { harness.state.roots.any { it.ref == storage.root } })
+        val base = File(harness.directory, "base.apk").apply { writeText("base package") }
+        val split = File(harness.directory, "split.apk").apply { writeText("split package") }
+        val app = InstalledApp("com.example.package", "Example", "1", 1, system = false,
+            enabled = true, debuggable = false, minSdk = 26, targetSdk = 36, installed = 0, updated = 0,
+            installer = null, uid = 12345, sharedUserId = null, dataDir = null, sourceDir = base.path,
+            splitDirs = listOf(split.path), apkBytes = base.length() + split.length(), permissions = emptyList(),
+            grantedPermissions = emptySet(), certificates = emptyList())
+        compose.setContent { MaterialTheme { AppDetailScreen(app, harness.viewModel) {} } }
+
+        compose.onNodeWithText("Extract as XAPK").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("Export storage").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Export storage").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("Backups").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Backups").performClick()
+        val choose = hasText("Choose this folder") and isEnabled()
+        compose.waitUntil(5_000) { compose.onAllNodes(choose).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(choose).performClick()
+
+        assertTrue(harness.awaitUntil { harness.graph.database.queue.value.isNotEmpty() })
+        val queued = harness.graph.database.queue.value.single()
+        val request = runBlocking { requireNotNull(harness.graph.database.request(queued.id)) }
+        assertEquals(folder, request.destination)
+        assertEquals("Example-1.xapk", request.name)
     }
 
     @Composable
