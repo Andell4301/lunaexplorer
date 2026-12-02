@@ -38,9 +38,11 @@ internal data class SettingsLocation(
     val vaultKind: VaultKind? = null,
     val vaultFormat: VaultFormat? = null,
     val networkCredentials: Boolean = false,
+    val explorerSurface: ExplorerSurface? = null,
 ) {
     val path = if (exportCategory != null) "Export › $exportCategory"
-        else listOfNotNull(page?.title, network?.title, vaultFormat?.title, vaultKind?.storageName, detail?.title).joinToString(" › ")
+        else listOfNotNull(page?.title, network?.title, vaultFormat?.title, vaultKind?.storageName, detail?.title,
+            explorerSurface?.label).joinToString(" › ")
 }
 
 internal data class SettingsHit(
@@ -61,15 +63,24 @@ private val settingsIndex by lazy {
     buildList<SettingsHit> {
         fun addHit(page: SettingsPage, title: String, anchor: String = title, keywords: String = "",
             network: NetworkKind? = null, detail: SettingsDetail? = null, exportCategory: String? = null, vaultKind: VaultKind? = null,
-            vaultFormat: VaultFormat? = vaultKind?.format) {
-            add(SettingsHit(title, SettingsLocation(page, network, detail, exportCategory, vaultKind, vaultFormat), anchor, keywords))
+            vaultFormat: VaultFormat? = vaultKind?.format, explorerSurface: ExplorerSurface? = null) {
+            add(SettingsHit(title, SettingsLocation(page, network, detail, exportCategory, vaultKind, vaultFormat,
+                explorerSurface = explorerSurface), anchor, keywords))
         }
 
         for (page in SettingsPage.entries) addHit(page, page.title, keywords = when (page) {
             SettingsPage.VAULTS -> "encrypted gocryptfs Cryptomator"
             SettingsPage.SIDEBAR -> "drawer navigation"
+            SettingsPage.EXPLORER -> "customize action menus rearrange reorder hide show"
             else -> ""
         })
+        for (surface in ExplorerSurface.entries) addHit(SettingsPage.EXPLORER, surface.label, explorerSurface = surface,
+            keywords = when (surface) {
+                ExplorerSurface.LOCATION_MENU -> "three dot overflow folder page results"
+                ExplorerSurface.SELECTION_MENU -> "three dot overflow selected files"
+                ExplorerSurface.SELECTION_BAR -> "bottom toolbar quick actions selected files"
+                ExplorerSurface.SELECTION_MORE -> "bottom sheet additional actions selected files"
+            })
         for (detail in SettingsDetail.entries) addHit(detail.page, detail.title, detail = detail)
         for (kind in NetworkKind.entries) {
             addHit(SettingsPage.NETWORK, kind.title, network = kind)
@@ -127,7 +138,8 @@ private val settingsIndex by lazy {
                 unit.page == "Subtitles" -> SettingsPage.PLAYER
                 else -> SettingsPage.entries.firstOrNull { it.title == unit.page } ?: continue
             }
-            if (page == SettingsPage.NETWORK || unit.id == "files.folderViews" || unit.id == "network.webDavCertificates") continue
+            if (page == SettingsPage.NETWORK || page == SettingsPage.EXPLORER ||
+                unit.id == "files.folderViews" || unit.id == "network.webDavCertificates") continue
             val title = when (unit.id) {
                 "files.vaultThumbnailsMaxMb" -> "Maximum vault file size (MB)"
                 "subtitles.enabled" -> "Custom appearance"
@@ -202,7 +214,9 @@ internal fun SettingsSearchResults(query: String, onOpen: (SettingsHit) -> Unit)
     if (hits.isEmpty()) Text("No matching settings", Modifier.padding(vertical = 16.dp),
         style = MaterialTheme.typography.bodyMedium)
     hits.forEach { hit ->
-        SettingsLink(hit.title, hit.context.takeUnless { it == hit.title }.orEmpty()) {
+        val context = hit.context.takeUnless { it == hit.title }.orEmpty().removeSuffix(" › ${hit.title}")
+        val icon = hit.location.explorerSurface?.settingsIcon ?: hit.location.page?.icon.takeIf { context.isEmpty() }
+        SettingsLink(hit.title, context, icon = icon) {
             keyboard?.hide()
             onOpen(hit)
         }

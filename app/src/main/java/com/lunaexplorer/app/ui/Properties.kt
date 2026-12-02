@@ -29,6 +29,7 @@ import com.lunaexplorer.app.storage.FileFacts
 import com.lunaexplorer.app.storage.formatDevice
 import com.lunaexplorer.app.storage.formatMode
 import com.lunaexplorer.app.storage.formatOctalMode
+import com.lunaexplorer.app.storage.metadataFormat
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Digest
 import com.lunaexplorer.core.EditableTag
@@ -50,6 +51,7 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
     var measuring by remember(entries) { mutableStateOf(measurable) }
     var facts by remember(entries) { mutableStateOf<FileFacts?>(null) }
     var message by remember(entries) { mutableStateOf<String?>(null) }
+    var editingMetadata by remember(entries) { mutableStateOf(false) }
 
     LaunchedEffect(entries) {
         if (single != null) facts = runCatching { viewModel.files.facts(single) }.getOrNull()
@@ -81,7 +83,9 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
                     if (single == null) {
                         SelectionFacts(entries, totals, measuring)
                     } else {
-                        SingleFacts(single, facts, totals, measuring, viewModel) { message = it }
+                        SingleFacts(single, facts, totals, measuring, viewModel,
+                            onEditMetadata = { viewModel.requireArchivePassword(single) { editingMetadata = true } },
+                            onMessage = { message = it })
                     }
                     Spacer(Modifier.height(40.dp))
                 }
@@ -89,6 +93,7 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
             }
         }
     })
+    if (editingMetadata && single != null) MediaMetadataDialog(single, viewModel) { editingMetadata = false }
 }
 
 @Composable
@@ -115,6 +120,7 @@ private fun SingleFacts(
     totals: FolderTotals?,
     measuring: Boolean,
     viewModel: BrowserViewModel,
+    onEditMetadata: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
     Group("Item")
@@ -167,9 +173,14 @@ private fun SingleFacts(
         report.failure?.let { Fact("Could not be parsed", it) }
     }
 
-    facts?.metadata?.takeIf { !it.isEmpty }?.let { report ->
-        Group("Metadata  ·  ${report.tagCount} tags in ${report.sections.size} sections")
-        report.sections.forEach { section -> MetadataSectionRows(section) }
+    val metadataFormat = metadataFormat(entry)
+    val report = facts?.metadata?.takeIf { !it.isEmpty }
+    if (metadataFormat != null || report != null) {
+        Group(report?.let { "Metadata  ·  ${it.tagCount} tags in ${it.sections.size} sections" } ?: "Metadata")
+        if (metadataFormat != null) TextButton(onClick = onEditMetadata) {
+            Text(if (metadataFormat.photo != null) "Edit metadata" else "Clear metadata")
+        }
+        report?.sections?.forEach { section -> MetadataSectionRows(section) }
     }
 
     Group("Times")

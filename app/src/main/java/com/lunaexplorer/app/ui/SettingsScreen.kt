@@ -39,6 +39,7 @@ internal fun SettingsScreen(
     val page = location.page
     val network = location.network
     val vaultKind = location.vaultKind
+    val explorerSurface = location.explorerSurface
     val mediaCategories = location.detail == SettingsDetail.MEDIA
     var credentialOrigin by remember { mutableStateOf<SettingsLocation?>(null) }
     fun navigate(to: SettingsLocation) {
@@ -53,6 +54,10 @@ internal fun SettingsScreen(
     fun showResults() {
         searchResult = null
         searchOrigin?.let { location = it }
+    }
+    val openSearch = {
+        if (searchOrigin == null) searchOrigin = location
+        showResults()
     }
     var confirmReset by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Pair<SmbAccount, Boolean>?>(null) }
@@ -76,7 +81,8 @@ internal fun SettingsScreen(
                 credentialOrigin = null
             }
             vaultKind != null -> location = location.copy(vaultKind = null)
-            location.detail != null || network != null || location.vaultFormat != null -> location = SettingsLocation(page)
+            location.detail != null || network != null || location.vaultFormat != null || explorerSurface != null ->
+                location = SettingsLocation(page)
             page == initialPage && initialPage != null -> onDismiss()
             page != null -> location = SettingsLocation()
             else -> onDismiss()
@@ -84,8 +90,9 @@ internal fun SettingsScreen(
     }
     val searchScroll = remember(query) { ScrollState(0) }
     val resultScroll = remember(searchResult) { ScrollState(0) }
-    val scroll = rememberScrollState()
-    val shortcutsScroll = remember(page) { ScrollState(0) }
+    val homeScroll = rememberScrollState()
+    val pageScroll = remember(page) { ScrollState(0) }
+    val explorerScroll = remember(explorerSurface) { ScrollState(0) }
     val categoriesScroll = rememberScrollState()
     LaunchedEffect(mediaCategories) { if (mediaCategories) categoriesScroll.scrollTo(0) }
     val networkScroll = rememberScrollState()
@@ -113,15 +120,15 @@ internal fun SettingsScreen(
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = leave)
                     if (searching) SettingsSearchField(query, Modifier.weight(1f)) { query = it }
                     else {
-                        Text(if (location.networkCredentials) "Network credentials" else location.detail?.title ?: vaultKind?.displayName ?: location.vaultFormat?.title ?: network?.title ?: page?.title ?: "Settings",
+                        Text(if (location.networkCredentials) "Network credentials" else
+                            explorerSurface?.label ?: location.detail?.title ?: vaultKind?.displayName ?: location.vaultFormat?.title
+                                ?: network?.title ?: page?.title ?: "Settings",
                             Modifier.weight(1f).padding(start = 8.dp),
                             style = MaterialTheme.typography.titleLarge)
-                        ToolIcon(Icons.Outlined.Search, "Search settings") {
-                            if (searchOrigin == null) searchOrigin = location
-                            showResults()
-                        }
+                        if (page != null) ToolIcon(Icons.Outlined.Search, "Search settings", onClick = openSearch)
                     }
                 }
+                if (page == null && !searching) SettingsSearchButton(openSearch)
                 if (searching) {
                     Column(Modifier.weight(1f).fastVerticalScroll(searchScroll).padding(horizontal = 20.dp)) {
                         SettingsSearchResults(query) {
@@ -133,32 +140,31 @@ internal fun SettingsScreen(
                 // Keep an inline editor composed while the query is open so cancelling restores its draft.
                 val pane = if (searching) Modifier.clearAndSetSemantics {}.layout { _, _ -> layout(0, 0) {} }
                     else Modifier.weight(1f)
-                Column(pane.fastVerticalScroll(when {
+                val contentScroll = when {
                     searchResult?.location == location -> resultScroll
-                    page == SettingsPage.HOME || page == SettingsPage.SIDEBAR -> shortcutsScroll
+                    page == null -> homeScroll
+                    page == SettingsPage.EXPLORER -> explorerScroll
                     mediaCategories -> categoriesScroll
                     network != null || vaultKind != null -> networkScroll
                     location.vaultFormat != null -> vaultFormatScroll
                     page == SettingsPage.NETWORK -> networkMenuScroll
                     page == SettingsPage.CREDENTIALS -> credentialScroll
-                    else -> scroll
-                }).padding(horizontal = 20.dp)) {
+                    else -> pageScroll
+                }
+                SettingsScrollPane(contentScroll, pane) {
                     val anchor = searchResult?.takeIf { it.location == location }?.anchor
                     CompositionLocalProvider(LocalSettingsSearchAnchor provides anchor) {
                         when (page) {
-                            null -> {
-                                Spacer(Modifier.height(6.dp))
-                                SettingsPage.entries.forEach { entry ->
-                                    SettingsLink(entry.title, summaryOf(entry, state, recordingLog)) { location = SettingsLocation(entry) }
-                                }
-                                Spacer(Modifier.height(32.dp))
-                            }
+                            null -> SettingsHome(preferences, recordingLog) { navigate(SettingsLocation(it)) }
 
                             SettingsPage.ACCESS -> StorageAccessSettings(state, viewModel, actions)
                             SettingsPage.START -> StartSettings(preferences, state.directoryPath, onChange)
                             SettingsPage.APPEARANCE -> AppearanceSettings(preferences, onChange)
                             SettingsPage.HOME -> HomeSettings(preferences, onChange)
                             SettingsPage.SIDEBAR -> SidebarSettings(preferences, onChange)
+                            SettingsPage.EXPLORER -> ExplorerActionsSettings(preferences, explorerSurface, onChange) {
+                                location = location.copy(explorerSurface = it)
+                            }
                             // A page of its own, not an AlertDialog: a text field in a dialog nested in this
                             // Dialog never goes idle.
                             SettingsPage.FILES -> if (mediaCategories) {
@@ -169,6 +175,7 @@ internal fun SettingsScreen(
                                 SwitchRow("Include .nomedia folders", preferences.includeNomedia) {
                                     onChange(preferences.copy(includeNomedia = it))
                                 }
+                                SettingsSectionHeading("File extensions")
                                 CategoryExtras(preferences, onChange)
                                 Spacer(Modifier.height(32.dp))
                             } else FileSettings(
@@ -277,63 +284,6 @@ internal fun SettingsScreen(
             }
         }
     })
-}
-
-internal enum class SettingsPage(val title: String) {
-    ACCESS("Storage access"),
-    START("Where Luna opens"),
-    APPEARANCE("Appearance"),
-    HOME("Home screen"),
-    SIDEBAR("Sidebar"),
-    FILES("Files and folders"),
-    VAULTS("Vaults"),
-    CREDENTIALS("Credential vault"),
-    OPEN_WITH("Open with Luna"),
-    DOCUMENTS("Document provider"),
-    NETWORK("Network"),
-    PLAYER("Video player"),
-    AUDIO("Audio player"),
-    PDF("PDF viewer"),
-    TERMINAL("Terminal"),
-    DELETING("Deleting"),
-    PROCEDURES("Stored procedures"),
-    TRANSFER("Export and import"),
-    LOGS("Debug log"),
-    ADVANCED("Advanced"),
-    ABOUT("Reset and about"),
-}
-
-private fun summaryOf(page: SettingsPage, state: BrowserState, recordingLog: Boolean): String = when (page) {
-    SettingsPage.ACCESS -> if (state.fullAccess) "Luna can reach all shared storage"
-    else "Locations you add one at a time"
-    SettingsPage.START -> if (state.preferences.startPath.isNotBlank()) "A folder of your choosing"
-    else startLabel(state.preferences.startScreen)
-    SettingsPage.APPEARANCE -> "Theme, colour and how big everything is"
-    SettingsPage.HOME, SettingsPage.SIDEBAR -> ""
-    SettingsPage.FILES -> "Layout and sorting, what opens what, and folders that keep their own"
-    SettingsPage.VAULTS -> "Remembered vaults, lock timeout and thumbnails"
-    SettingsPage.CREDENTIALS -> "Network credentials and saved vault logins"
-    SettingsPage.OPEN_WITH -> when (val kinds = state.preferences.openWithLuna.size) {
-        0 -> if (state.preferences.offerSaveFiles || state.preferences.offerSoundPicker) "No viewers" else "Off"
-        1 -> "1 kind"
-        else -> "$kinds kinds"
-    }
-    SettingsPage.DOCUMENTS -> when {
-        !state.preferences.documentsProvider -> "Off"
-        state.preferences.servedFolders.size == 1 -> "One folder"
-        else -> "${state.preferences.servedFolders.size} folders"
-    }
-    SettingsPage.NETWORK -> NetworkKind.entries.joinToString("  ·  ") { "${it.title}: ${it.summary(state).lowercase()}" }
-    SettingsPage.PLAYER -> "Gestures and subtitle appearance"
-    SettingsPage.AUDIO -> if (state.preferences.audioBackground) "Background play" else "Off"
-    SettingsPage.PDF -> ""
-    SettingsPage.TERMINAL -> ""
-    SettingsPage.DELETING -> if (state.recycleBin) "Deleting moves to the recycle bin"
-    else "Deleting removes for good"
-    SettingsPage.PROCEDURES -> ""
-    SettingsPage.TRANSFER -> "Settings to a file, and back"
-    SettingsPage.LOGS -> if (recordingLog) "Recording" else "Off"
-    SettingsPage.ADVANCED, SettingsPage.ABOUT -> ""
 }
 
 private class ProcedureSettingsBack { var action: (() -> Unit)? = null }

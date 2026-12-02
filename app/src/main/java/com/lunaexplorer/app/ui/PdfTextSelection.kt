@@ -8,6 +8,10 @@ import androidx.annotation.RequiresApi
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntSize
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.math.roundToInt
 
 /** [point] is in PDF page points, not bitmap pixels. */
@@ -20,6 +24,51 @@ internal data class PdfTextSelection(
 )
 
 internal data class PdfSelectionRequest(val start: PdfTextBoundary, val end: PdfTextBoundary, val serial: Long)
+
+internal class PdfSelectionRequests {
+    private data class Pending(val page: Int, val session: Long, val range: PdfSelectionRequest)
+
+    private val pending = MutableStateFlow<Pending?>(null)
+    private var serial = 0L
+
+    fun request(page: Int, start: PdfTextBoundary, end: PdfTextBoundary, restart: Boolean = false): Boolean {
+        val previous = pending.value?.takeIf { it.page == page && !restart }
+        val first = start.forPdfSelection()
+        val last = end.forPdfSelection()
+        if (previous != null && previous.range.start == first && previous.range.end == last) return false
+        val next = ++serial
+        pending.value = Pending(page, previous?.session ?: next, PdfSelectionRequest(first, last, next))
+        return true
+    }
+
+    fun clear() {
+        pending.value = null
+    }
+
+    suspend fun collect(select: suspend (Int, PdfSelectionRequest) -> PdfTextSelection?,
+        publish: (Result<PdfTextSelection?>, settled: Boolean) -> Unit,
+    ) {
+        // Let each native call finish, then process the newest queued position.
+        pending.collect { request ->
+            if (request == null) return@collect
+            val result = try {
+                Result.success(select(request.page, request.range))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                Result.failure(error)
+            }
+            currentCoroutineContext().ensureActive()
+            val latest = pending.value
+            if (latest?.session == request.session) publish(result, latest == request)
+        }
+    }
+}
+
+private fun PdfTextBoundary.forPdfSelection(): PdfTextBoundary =
+    if (index >= 0 || point == null) this
+    else copy(point = Offset(point.x.roundToInt().toFloat(), point.y.roundToInt().toFloat()))
 
 /** Bounds each Text layout in the page-text dialog; the chunks concatenate back to [text]. */
 internal fun pdfTextChunks(text: String, maximum: Int = 2048): List<String> {
@@ -57,19 +106,29 @@ internal data class PdfPageCoordinates(val pageWidth: Int, val pageHeight: Int, 
     fun toScreen(bounds: Rect): Rect = Rect(toScreen(bounds.topLeft), toScreen(bounds.bottomRight))
 }
 
-internal fun PdfTextSelection.handleAnchor(startHandle: Boolean): Offset? {
-    val boundary = if (startHandle) start else end
-    val point = boundary.point
-    val line = if (point == null) {
+private fun PdfTextSelection.handleLine(startHandle: Boolean, point: Offset?): Rect? =
+    if (point == null) {
         if (startHandle) bounds.firstOrNull() else bounds.lastOrNull()
     } else bounds.minByOrNull { rect ->
         val dx = if (point.x < rect.left) rect.left - point.x else if (point.x > rect.right) point.x - rect.right else 0f
         val dy = if (point.y < rect.top) rect.top - point.y else if (point.y > rect.bottom) point.y - rect.bottom else 0f
         dx + dy * 4
     }
+
+internal fun PdfTextSelection.handleAnchor(startHandle: Boolean): Offset? {
+    val boundary = if (startHandle) start else end
+    val point = boundary.point
+    val line = handleLine(startHandle, point)
     if (line == null) return point
     val x = point?.x ?: if (startHandle != boundary.rtl) line.left else line.right
     return Offset(x, line.bottom)
+}
+
+internal fun PdfTextSelection.handleDragOrigin(startHandle: Boolean): Offset? {
+    val boundary = if (startHandle) start else end
+    return boundary.point ?: handleLine(startHandle, null)?.let { line ->
+        Offset(if (startHandle != boundary.rtl) line.left else line.right, line.center.y)
+    }
 }
 
 internal fun nearestPdfHandle(position: Offset, start: Offset?, end: Offset?, radius: Float): Boolean? {

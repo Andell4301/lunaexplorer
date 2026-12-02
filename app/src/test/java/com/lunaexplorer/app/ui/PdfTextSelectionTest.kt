@@ -11,12 +11,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -79,18 +83,26 @@ class PdfTextSelectionTest {
             PdfTextBoundary(index = 0, rtl = true), PdfTextBoundary(index = 5, rtl = true))
         assertEquals(Offset(100f, 30f), requireNotNull(selection.handleAnchor(true)))
         assertEquals(Offset(20f, 30f), requireNotNull(selection.handleAnchor(false)))
+        assertEquals(Offset(100f, 20f), requireNotNull(selection.handleDragOrigin(true)))
         assertEquals(false, nearestPdfHandle(Offset(21f, 31f), Offset(100f, 30f), Offset(20f, 30f), 24f))
         assertNull(nearestPdfHandle(Offset(150f, 100f), Offset(100f, 30f), Offset(20f, 30f), 24f))
     }
 
-    @Test fun `long press selects the word at the corresponding page point`() {
+    @Test fun `long press selects the word and gives haptic feedback`() {
         val image = bitmap
         val requests = mutableListOf<Pair<PdfTextBoundary, PdfTextBoundary>>()
+        val feedback = mutableListOf<HapticFeedbackType>()
         compose.setContent {
             MaterialTheme {
-                PdfSelectablePage(image, 1, 600, 800, true, null,
-                    onSelect = { start, end, _ -> requests += start to end },
-                    modifier = Modifier.size(300.dp, 400.dp).testTag("page"))
+                CompositionLocalProvider(LocalHapticFeedback provides object : HapticFeedback {
+                    override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                        feedback += hapticFeedbackType
+                    }
+                }) {
+                    PdfSelectablePage(image, 1, 600, 800, true, null,
+                        onSelect = { start, end, _ -> requests += start to end },
+                        modifier = Modifier.size(300.dp, 400.dp).testTag("page"))
+                }
             }
         }
         compose.onNodeWithTag("page").performTouchInput { longClick(Offset(width * .25f, height * .25f)) }
@@ -99,6 +111,7 @@ class PdfTextSelectionTest {
             assertEquals(requests.first().first, requests.first().second)
             assertEquals(150f, requests.first().first.point!!.x, 1f)
             assertEquals(200f, requests.first().first.point!!.y, 1f)
+            assertEquals(listOf(HapticFeedbackType.LongPress), feedback)
         }
     }
 

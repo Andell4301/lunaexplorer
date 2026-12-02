@@ -14,7 +14,7 @@ import kotlinx.serialization.json.intOrNull
 object SettingsRegistry {
 
     val pages: List<String> = listOf(
-        "Appearance", "Home screen", "Sidebar", "Where Luna opens", "Files and folders", "Vaults", "Media categories",
+        "Appearance", "Home screen", "Sidebar", "Where Luna opens", "Files and folders", "Explorer actions", "Vaults", "Media categories",
         "Video player", "Audio player", "Subtitles", "PDF viewer", "Terminal",
         "Deleting", "Storage access", "Open with Luna", "Document provider", "Network", "Credential vault",
         "Bookmarks", "Stored procedures", "Default apps", "Debug log", "Advanced",
@@ -88,6 +88,7 @@ object SettingsRegistry {
         add(flag("files.renameIncludesExtension", "Files and folders", "Rename includes extension",
             { it.renameIncludesExtension }, { p, v -> p.copy(renameIncludesExtension = v) }))
         add(folderViews())
+        ExplorerSurface.entries.forEach { add(explorerMenu(it)) }
 
         add(flag("categories.ignoreDotFiles", "Media categories", "Ignore dot files",
             { it.ignoreDotFiles }, { p, v -> p.copy(ignoreDotFiles = v) }))
@@ -347,6 +348,39 @@ private fun <E : Enum<E>> orderedChoices(
                 entries[name] ?: return@unit refuse(expected)
             }
             applied(source, set(source.preferences, selected.distinct()))
+        })
+}
+
+private fun explorerMenu(surface: ExplorerSurface): TransferUnit {
+    val id = when (surface) {
+        ExplorerSurface.LOCATION_MENU -> "explorer.locationMenu"
+        ExplorerSurface.SELECTION_MENU -> "explorer.selectionMenu"
+        ExplorerSurface.SELECTION_BAR -> "explorer.selectionBar"
+        ExplorerSurface.SELECTION_MORE -> "explorer.selectionMore"
+    }
+    val available = ExplorerMenus().available(surface).associateBy { it.name }
+    val expected = "Default or an ordered list of actions for ${surface.label}"
+    return unit(id, "Explorer actions", surface.label, claims = setOf("explorerMenus"),
+        read = { source ->
+            val menus = source.preferences.explorerMenus
+            if (menus.isCustomized(surface)) JsonArray(menus.actions(surface).map { JsonPrimitive(it.name) })
+            else JsonPrimitive("default")
+        },
+        write = { value, source ->
+            val menus = source.preferences.explorerMenus
+            val next = when (val json = value.json) {
+                JsonPrimitive("default") -> menus.reset(surface)
+                is JsonArray -> {
+                    if (json.size > available.size) return@unit refuse(expected)
+                    val actions = json.map { item ->
+                        val name = (item as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        available[name] ?: return@unit refuse(expected)
+                    }
+                    menus.withActions(surface, actions)
+                }
+                else -> return@unit refuse(expected)
+            }
+            applied(source, source.preferences.copy(explorerMenus = next))
         })
 }
 

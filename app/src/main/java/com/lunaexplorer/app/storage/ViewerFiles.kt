@@ -55,7 +55,8 @@ internal object ViewerFiles {
         }
     }
 
-    suspend fun stage(cacheDir: File, provider: StorageProvider, entry: Entry, limit: Long, tooLarge: String = TOO_LARGE): Result<File> {
+    suspend fun stage(cacheDir: File, provider: StorageProvider, entry: Entry, limit: Long, tooLarge: String = TOO_LARGE,
+        budget: ReadBudget? = null): Result<File> {
         var staged: File? = null
         return try {
             Result.success(withContext(Dispatchers.IO) {
@@ -69,7 +70,10 @@ internal object ViewerFiles {
                 directory.listFiles()?.forEach { if (it.lastModified() < stale) it.delete() }
                 val file = File.createTempFile("document-", ".${entry.name.substringAfterLast('.', "bin")}", directory)
                 staged = file
-                provider.openRead(entry.ref).use { input ->
+                val source = if (budget == null) provider.openRead(entry.ref) else
+                    (provider as? BudgetedReads)?.openRead(entry.ref, budget)
+                        ?: throw StorageException(StorageError.UNSUPPORTED, "This storage cannot limit preview downloads")
+                source.use { input ->
                     file.outputStream().use { output ->
                         val buffer = ByteArray(128 * 1024)
                         var total = 0L

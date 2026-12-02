@@ -4,7 +4,7 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.ConflictPolicy
 import com.lunaexplorer.core.NodeRef
 
-enum class ViewerKind { IMAGE, TEXT, CODE, MEDIA, DATABASE, PDF, DOCUMENT, HEX, NONE }
+enum class ViewerKind { IMAGE, PSD, TEXT, CODE, MEDIA, DATABASE, PDF, DOCUMENT, HEX, NONE }
 
 sealed interface Overlay {
     data object Create : Overlay

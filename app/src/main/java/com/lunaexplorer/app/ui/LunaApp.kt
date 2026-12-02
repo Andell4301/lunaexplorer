@@ -145,8 +145,15 @@ private fun LunaScaffold(
     val scope = rememberCoroutineScope()
     val snackbars = remember { SnackbarHostState() }
     var filtering by rememberSaveable { mutableStateOf(false) }
+    var moreSelectionActions by remember(state.tab?.id, state.screen, state.selected) { mutableStateOf(false) }
+    val selectionDialogs = rememberSelectionActionDialogs(state)
     val procedureBack = remember(state.tab?.id, state.screen) { ProcedureScreenBack() }
     val show: (Overlay) -> Unit = viewModel::showOverlay
+    val renameSelected = { show(if (state.selected.size > 1) Overlay.BatchRename else Overlay.Rename) }
+    val selectedProperties = { show(Overlay.Properties(state.selectedEntries)) }
+    val openSelectedAs: (Entry) -> Unit = { show(Overlay.Opening(it)) }
+    val archiveSelected = { show(Overlay.Archive) }
+    val extractSelected = { show(Overlay.Extract) }
     // Launched in the screen scope: a LaunchedEffect keyed on the tapped file would be cancelled
     // mid-lookup when the key is consumed.
     fun beginOpen(entry: Entry) {
@@ -229,12 +236,16 @@ private fun LunaScaffold(
                                 onAddBookmarkPath = { show(Overlay.AddBookmark(viewModel.bookmarks.proposal(state))) },
                                 onCreate = { show(Overlay.Create) },
                                 onNewFile = { show(Overlay.NewFile) },
-                                onProperties = {
-                                    show(Overlay.Properties(state.selectedEntries.ifEmpty { listOfNotNull(state.directory) }))
-                                },
+                                onProperties = { show(Overlay.Properties(listOfNotNull(state.directory))) },
                                 onGoToPath = { show(Overlay.GoTo) },
                                 onSystemBrowser = { actions.openSystemBrowser(state.directoryPath) },
-                                onBack = if (procedureBack.available) ({ procedureBack.action?.invoke() }) else null)
+                                onBack = if (procedureBack.available) ({ procedureBack.action?.invoke() }) else null,
+                                selectionMenu = { dismissMenu ->
+                                    SelectionPopup(state, viewModel, dismissMenu, openSelectedAs, renameSelected,
+                                        viewModel::requestDelete, selectedProperties, extractSelected,
+                                        onMore = { moreSelectionActions = true }, onArchive = archiveSelected,
+                                        dialogs = selectionDialogs)
+                                })
                             AnimatedVisibility(
                                 visible = state.tabs.size > 1,
                                 enter = expandVertically() + fadeIn(),
@@ -287,14 +298,14 @@ private fun LunaScaffold(
                                 exit = shrinkVertically() + fadeOut(),
                             ) {
                                 SelectionBar(state, viewModel,
-                                    onRename = {
-                                        show(if (state.selected.size > 1) Overlay.BatchRename else Overlay.Rename)
-                                    },
+                                    onRename = renameSelected,
                                     onDelete = viewModel::requestDelete,
-                                    onProperties = { show(Overlay.Properties(state.selectedEntries)) },
-                                    onOpenAs = { show(Overlay.Opening(it)) },
-                                    onArchive = { show(Overlay.Archive) },
-                                    onExtract = { show(Overlay.Extract) })
+                                    onProperties = selectedProperties,
+                                    onOpenAs = openSelectedAs,
+                                    onArchive = archiveSelected,
+                                    onExtract = extractSelected,
+                                    moreRequested = moreSelectionActions,
+                                    onDismissMore = { moreSelectionActions = false }, dialogs = selectionDialogs)
                             }
                             AnimatedVisibility(
                                 visible = state.clipboard != null && state.screen == Screen.BROWSER,

@@ -24,6 +24,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.model.ViewerKind
+import com.lunaexplorer.app.storage.isPsd
+import com.lunaexplorer.app.storage.metadataFormat
+import com.lunaexplorer.app.storage.isSvg
 import com.lunaexplorer.core.ArchiveEngine
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
@@ -41,7 +44,8 @@ fun viewerFor(entry: Entry): ViewerKind = when {
     looksLikeDatabase(entry) && !entry.ref.isVaultEntry -> ViewerKind.DATABASE
     documentExtension(entry) == "pdf" && (!entry.ref.isVaultEntry || Build.VERSION.SDK_INT >= 30) -> ViewerKind.PDF
     documentExtension(entry) != null && !entry.ref.isVaultEntry -> ViewerKind.DOCUMENT
-    entry.mimeType.startsWith("image/") -> ViewerKind.IMAGE
+    isPsd(entry) -> ViewerKind.PSD
+    entry.mimeType.startsWith("image/") || isSvg(entry) || isEditablePhoto(entry) -> ViewerKind.IMAGE
     entry.mimeType.startsWith("audio/") || entry.mimeType.startsWith("video/") -> ViewerKind.MEDIA
     isTextual(entry.name, entry.mimeType) -> ViewerKind.TEXT
     else -> ViewerKind.NONE
@@ -68,6 +72,10 @@ internal fun isTextual(name: String, mimeType: String): Boolean =
 
 @Composable
 fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
+    if (kind == ViewerKind.PSD) {
+        PsdViewer(entry, viewModel, onDismiss)
+        return
+    }
     // Editors own their dialog so Android Back and toolbar Close share the unsaved-changes guard.
     if (kind == ViewerKind.TEXT || kind == ViewerKind.CODE) {
         TextEditor(entry, viewModel, onDismiss, code = kind == ViewerKind.CODE)
@@ -78,10 +86,12 @@ fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, on
             viewModel.state.value.preferences.pdfFullScreen)
     }
     var pdfFindOpen by remember(entry.ref, kind) { mutableStateOf(false) }
+    var pdfEditorOpen by remember(entry.ref, kind) { mutableStateOf(false) }
     // decorFitsSystemWindows = false for every kind: a fitted dialog window leaves the browser showing
     // around a full-screen video, and Compose applies these window flags only when the dialog is created.
     Dialog(onDismissRequest = {
         when {
+            pdfEditorOpen -> Unit
             pdfFindOpen -> pdfFindOpen = false
             pdfFullScreen -> pdfFullScreen = false
             else -> onDismiss()
@@ -103,9 +113,14 @@ fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, on
                         fullScreen = pdfFullScreen, onFullScreenChange = {
                             if (it) pdfFindOpen = false
                             pdfFullScreen = it
-                        }, findOpen = pdfFindOpen, onFindChange = { pdfFindOpen = it })
+                        }, findOpen = pdfFindOpen, onFindChange = { pdfFindOpen = it }, editorOpen = pdfEditorOpen,
+                        onEditorChange = { open ->
+                            pdfFindOpen = false
+                            pdfFullScreen = false
+                            pdfEditorOpen = open
+                        })
                     ViewerKind.HEX -> HexViewer(entry, viewModel, onDismiss)
-                    ViewerKind.TEXT, ViewerKind.CODE, ViewerKind.NONE -> Unit
+                    ViewerKind.PSD, ViewerKind.TEXT, ViewerKind.CODE, ViewerKind.NONE -> Unit
                 }
             }
         }
@@ -187,7 +202,10 @@ private fun ViewerOverflow(
     var properties by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     var savingCopy by remember { mutableStateOf(false) }
-    val overlayOpen = menu || properties || renaming || deleting || savingCopy
+    var editingMetadata by remember(entry.ref) { mutableStateOf(false) }
+    var cleanShare by remember(entry.ref) { mutableStateOf(false) }
+    val metadata = metadataFormat(entry)
+    val overlayOpen = menu || properties || renaming || deleting || savingCopy || editingMetadata || cleanShare
     DisposableEffect(overlayOpen) {
         onOverlayVisibilityChange(overlayOpen)
         onDispose { onOverlayVisibilityChange(false) }
@@ -215,12 +233,22 @@ private fun ViewerOverflow(
             DropdownMenuItem(text = { Text("Share") },
                 leadingIcon = { Icon(Icons.Outlined.Share, null) },
                 onClick = { menu = false; viewModel.shareFromViewer(entry) })
+            if (metadata != null) {
+                DropdownMenuItem(text = { Text("Share without metadata") },
+                    leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                    onClick = { menu = false; viewModel.requireArchivePassword(entry) { cleanShare = true } })
+                DropdownMenuItem(text = { Text(if (metadata.photo != null) "Edit metadata" else "Clear metadata") },
+                    leadingIcon = { Icon(Icons.Outlined.Edit, null) },
+                    onClick = { menu = false; viewModel.requireArchivePassword(entry) { editingMetadata = true } })
+            }
             DropdownMenuItem(text = { Text("Delete") },
                 leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null) },
                 onClick = { menu = false; deleting = true; viewModel.requestDelete(listOf(entry), viewer = true) })
         }
     }
 
+    if (cleanShare) ShareWithoutMetadataDialog(listOf(entry), viewModel) { cleanShare = false }
+    if (editingMetadata) MediaMetadataDialog(entry, viewModel) { editingMetadata = false }
     if (savingCopy) {
         val state by viewModel.state.collectAsState()
         SaveToFolderDialog(viewModel, entry.name, state.preferences.showHidden, state.session.skipVaultTransferWarning,

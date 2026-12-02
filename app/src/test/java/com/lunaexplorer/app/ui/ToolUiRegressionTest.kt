@@ -21,12 +21,15 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.BrowserTab
 import com.lunaexplorer.app.model.Clipboard
 import com.lunaexplorer.app.model.Crumb
+import com.lunaexplorer.app.model.ExplorerAction
+import com.lunaexplorer.app.model.ExplorerSurface
 import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.View
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.SearchFilter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -119,6 +122,50 @@ class ToolUiRegressionTest {
         compose.onNodeWithText("New file").assertExists()
         compose.onNodeWithText("New folder").assertExists()
         compose.onNodeWithText("Properties").assertExists()
+    }
+
+    @Test fun `changing to search results dismisses the folder menu and offers result actions`() {
+        listed()
+        val folder = harness.state
+        var state by mutableStateOf(folder)
+        compose.setContent { MaterialTheme { Header(state) } }
+
+        compose.onNodeWithContentDescription("Folder actions").performClick()
+        compose.onNodeWithText("New file").assertExists()
+        compose.onNodeWithText("Forward").assertDoesNotExist()
+        compose.runOnIdle { state = folder.copy(view = View.Search(requireNotNull(folder.location).ref, SearchFilter("alpha"))) }
+
+        compose.onNodeWithText("New file").assertDoesNotExist()
+        compose.onNodeWithText("Filter files").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Results actions").performClick()
+        listOf("Filter files", "View and sort", "Refresh").forEach { compose.onNodeWithText(it).assertExists() }
+        listOf("New folder", "New file", "Show hidden files", "Hide hidden files", "Properties").forEach {
+            compose.onNodeWithText(it).assertDoesNotExist()
+        }
+    }
+
+    @Test fun `a custom location menu orders chosen actions and still filters by context`() {
+        listed()
+        val initial = harness.state
+        val menus = initial.preferences.explorerMenus.withActions(ExplorerSurface.LOCATION_MENU,
+            listOf(ExplorerAction.NEW_TAB, ExplorerAction.NEW_FOLDER, ExplorerAction.REFRESH))
+        val folder = initial.copy(preferences = initial.preferences.copy(explorerMenus = menus))
+        var state by mutableStateOf(folder)
+        compose.setContent { MaterialTheme { Header(state) } }
+
+        compose.onNodeWithContentDescription("Folder actions").performClick()
+        val newTab = compose.onNodeWithText("New tab").fetchSemanticsNode().boundsInRoot
+        val newFolder = compose.onNodeWithText("New folder").fetchSemanticsNode().boundsInRoot
+        assertTrue(newTab.top < newFolder.top)
+        compose.onNodeWithText("View and sort").assertDoesNotExist()
+        compose.onNodeWithText("Refresh").assertExists()
+
+        compose.runOnIdle { state = folder.copy(view = View.Search(requireNotNull(folder.location).ref, SearchFilter("alpha"))) }
+        compose.onNodeWithContentDescription("Results actions").performClick()
+        compose.onNodeWithText("New tab").assertExists()
+        compose.onNodeWithText("Refresh").assertExists()
+        compose.onNodeWithText("New folder").assertDoesNotExist()
+        compose.onNodeWithText("View and sort").assertDoesNotExist()
     }
 
     private lateinit var backDispatcher: OnBackPressedDispatcher

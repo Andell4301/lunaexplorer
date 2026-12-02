@@ -125,7 +125,12 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     internal suspend fun metadata(ref: NodeRef, checkReadable: Boolean): Entry = withContext(Dispatchers.IO) {
         queuedFile(ref)?.let { file ->
             if (!file.isFile) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
-            val name = if (ref.key.startsWith(SUBTITLE)) "Subtitles" else "Shared file"
+            val name = when {
+                ref.key.startsWith(SUBTITLE) -> "Subtitles"
+                ref.key.startsWith(IMAGE) -> "Edited image"
+                ref.key.startsWith(PDF) -> "Edited PDF"
+                else -> "Shared file"
+            }
             return@withContext entry(ref, name, file.length(), file.lastModified(), ref.key.substringAfter('/'))
         }
         val uri = uriOf(ref)
@@ -133,7 +138,8 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     }
 
     private fun queuedFile(ref: NodeRef): File? {
-        if (ref.provider != id || !(ref.key.startsWith(SAVED) || ref.key.startsWith(SUBTITLE))) return null
+        if (ref.provider != id || !(ref.key.startsWith(SAVED) || ref.key.startsWith(SUBTITLE) || ref.key.startsWith(IMAGE) ||
+                ref.key.startsWith(PDF))) return null
         val token = ref.key.substringAfter(':').substringBefore('/')
         if (!validToken(token)) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
         return File(queued, "$FILE_PREFIX$token")
@@ -157,16 +163,21 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
             withQueuedInput(SUBTITLE, bytes.size.toLong(), "text/plain", pending, enqueue) { bytes.inputStream() }
         }
 
+    internal suspend fun withGeneratedImage(mime: String, pending: suspend () -> Set<NodeRef>, enqueue: suspend (NodeRef) -> Unit,
+        encode: suspend (OutputStream) -> Unit) = withInputFile(IMAGE, mime, pending, enqueue) { file ->
+        file.outputStream().buffered().use { encode(it) }
+        check(file.length() > 0) { "This image could not be encoded" }
+    }
+
+    internal suspend fun withGeneratedPdf(pending: suspend () -> Set<NodeRef>, enqueue: suspend (NodeRef) -> Unit,
+        encode: suspend (ParcelFileDescriptor) -> Unit) = withInputFile(PDF, EDIT_PDF_MIME, pending, enqueue) { file ->
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE).use { encode(it) }
+        check(file.length() > 0) { "The PDF could not be written" }
+    }
+
     private suspend fun withQueuedInput(prefix: String, size: Long?, mime: String, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (NodeRef) -> Unit, open: suspend () -> InputStream) = withContext(Dispatchers.IO) {
-        val token = UUID.randomUUID().toString()
-        val file = File(queued, "$FILE_PREFIX$token")
-        copyLock.withLock {
-            check(queued.isDirectory || queued.mkdirs()) { "Could not prepare the shared file" }
-            check(file.createNewFile()) { "Could not prepare the shared file" }
-            preparing += file
-        }
-        try {
+        enqueue: suspend (NodeRef) -> Unit, open: suspend () -> InputStream) =
+        withInputFile(prefix, mime, pending, enqueue) { file ->
             val expected = MessageDigest.getInstance("SHA-256")
             open().use { input ->
                 file.outputStream().use { output -> input.digestTo(expected, output) }
@@ -175,6 +186,19 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
             val actual = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { it.digestTo(actual, null) }
             check(actual.digest().contentEquals(expected.digest())) { "The saved input could not be verified" }
+        }
+
+    private suspend fun withInputFile(prefix: String, mime: String, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (NodeRef) -> Unit, prepare: suspend (File) -> Unit) = withContext(Dispatchers.IO) {
+        val token = UUID.randomUUID().toString()
+        val file = File(queued, "$FILE_PREFIX$token")
+        copyLock.withLock {
+            check(queued.isDirectory || queued.mkdirs()) { "Could not prepare the shared file" }
+            check(file.createNewFile()) { "Could not prepare the shared file" }
+            preparing += file
+        }
+        try {
+            prepare(file)
             currentCoroutineContext().ensureActive()
             enqueue(NodeRef(id, "$prefix$token/$mime"))
         } finally {
@@ -312,6 +336,8 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     private companion object {
         const val SAVED = "saved:"
         const val SUBTITLE = "subtitle:"
+        const val IMAGE = "image:"
+        const val PDF = "pdf:"
         const val FILE_PREFIX = "luna-input-"
         const val NO_GRANT = "Luna was not given access to this file"
         const val NOT_OPENED = "The app that shared this file could not open it"

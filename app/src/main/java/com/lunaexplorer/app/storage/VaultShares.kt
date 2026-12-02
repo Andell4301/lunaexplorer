@@ -60,6 +60,27 @@ internal class VaultShares(private val context: Context, private val providers: 
 
     suspend fun create(entry: Entry): Uri = create(listOf(entry)).single()
 
+    fun createPrepared(entry: Entry, channel: SeekableByteChannel): Uri {
+        val uri = Uri.Builder().scheme("content").authority("${context.packageName}.stream")
+            .appendPath(UUID.randomUUID().toString()).build()
+        try {
+            require(entry.ref.isVaultEntry && !entry.directory && Capability.READ in entry.capabilities)
+            val provider = providers.provider(entry.ref)
+            val size = channel.size()
+            synchronized(grants) {
+                if (providers.provider(entry.ref) !== provider) throw FileNotFoundException("Vault locked")
+                val grant = Grant(entry.copy(size = size), channel, size)
+                grants[uri] = grant
+                expireWhenIdle(uri, grant)
+            }
+            return uri
+        } catch (error: Throwable) {
+            revoke(uri)
+            channel.close()
+            throw error
+        }
+    }
+
     suspend fun create(entries: List<Entry>): List<Uri> {
         val uris = ArrayList<Uri>(entries.size)
         try {

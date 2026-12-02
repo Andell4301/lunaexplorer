@@ -251,6 +251,7 @@ private fun LargeDeleteField(saved: Int, onSave: (Int) -> Unit) {
 internal fun OpenWithLunaSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
     SwitchRow("Save with Luna", preferences.offerSaveFiles) { onChange(preferences.copy(offerSaveFiles = it)) }
     SwitchRow("Sound picker", preferences.offerSoundPicker) { onChange(preferences.copy(offerSoundPicker = it)) }
+    SettingsSectionHeading("File types")
     ViewerAdvertising.kinds.forEach { kind ->
         SwitchRow(kind.label, kind.key in preferences.openWithLuna) { on ->
             onChange(preferences.copy(openWithLuna = if (on) preferences.openWithLuna + kind.key else preferences.openWithLuna - kind.key))
@@ -341,18 +342,15 @@ internal fun AudioPlayerSettings(preferences: Preferences, onChange: (Preference
 
 @Composable
 internal fun PlayerSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
-    Text("Default exit behavior", Modifier.settingsSearchAnchor("Default exit behavior"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    SettingsSectionHeading("Default exit behavior", divider = false)
     VideoExitBehavior.entries.forEach { behavior ->
         ChoiceRow(behavior.label, preferences.videoExitBehavior == behavior) {
             onChange(preferences.copy(videoExitBehavior = behavior))
         }
     }
-    Spacer(Modifier.height(16.dp))
-    Text("Gestures", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    SettingsSectionHeading("Gestures")
     PlayerGestureSettings(preferences, onChange)
-    Spacer(Modifier.height(16.dp))
-    Text("Subtitle appearance", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-    Spacer(Modifier.height(6.dp))
+    SettingsSectionHeading("Subtitle appearance")
     val appearance = preferences.subtitleAppearance
     val onAppearance = { changed: SubtitleAppearance -> onChange(preferences.copy(subtitleAppearance = changed)) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -109,7 +109,8 @@ class BrowserAppearanceUiTest : RobolectricBrowserUiTest() {
         awaitListing()
         val viewModel = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
         openSettingsPage("Appearance")
-        val heading = hasText("INTERFACE SIZE") and hasAnyAncestor(isDialog())
+        val heading = hasText("INTERFACE SIZE") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading) and
+            hasAnyAncestor(isDialog())
         compose.waitUntil(10_000) {
             compose.waitForIdle()
             compose.onAllNodesWithTag("sizePreviewIcon", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()

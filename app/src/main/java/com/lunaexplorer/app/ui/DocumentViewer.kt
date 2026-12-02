@@ -13,6 +13,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
 import androidx.compose.material.icons.automirrored.outlined.NavigateNext
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FormatSize
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
@@ -39,6 +40,7 @@ import com.lunaexplorer.app.model.PdfDirection
 import com.lunaexplorer.app.model.PdfPageLayout
 import com.lunaexplorer.app.storage.DocumentResourceResult
 import com.lunaexplorer.app.storage.DocumentResourceTransport
+import com.lunaexplorer.app.storage.PDF_EDIT_FILE_LIMIT
 import com.lunaexplorer.app.storage.ReadingDocument
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.isVaultEntry
@@ -78,16 +80,21 @@ internal fun DocumentViewer(
     onFullScreenChange: (Boolean) -> Unit = {},
     findOpen: Boolean = false,
     onFindChange: (Boolean) -> Unit = {},
+    editorOpen: Boolean = false,
+    onEditorChange: (Boolean) -> Unit = {},
 ) {
     var pdf by remember(entry.ref) { mutableStateOf<PdfReadingFile?>(null) }
     var book by remember(entry.ref) { mutableStateOf<ReadingDocument?>(null) }
     var failure by remember(entry.ref) { mutableStateOf<String?>(null) }
+    var pdfRevision by remember(entry.ref) { mutableIntStateOf(0) }
+    var pdfPage by rememberSaveable(entry.ref) { mutableIntStateOf(0) }
     val browserState by viewModel.state.collectAsState()
     val extension = remember(entry, asPdf) { if (asPdf) "pdf" else documentExtension(entry) }
-    if (extension == "pdf") SystemBars(shown = !fullScreen)
-    LaunchedEffect(entry.ref) {
+    if (extension == "pdf" && !editorOpen) SystemBars(shown = !fullScreen)
+    LaunchedEffect(entry.ref, extension, pdfRevision) {
         var staged: File? = null
         var opened: Closeable? = null
+        failure = null
         try {
             // Assign inside the IO block: withContext drops its result if cancelled on return, which
             // would leak the open renderer or archive.
@@ -96,7 +103,8 @@ internal fun DocumentViewer(
                 if (entry.ref.isVaultEntry && extension == "pdf") {
                     opened = PdfReadingFile(viewModel.files.vaultPdf(entry)) { context.ensureActive() }
                 } else {
-                    val local = viewModel.files.stageForViewer(entry, ReadingDocument.MAX_FILE_BYTES).getOrThrow()
+                    val limit = if (extension == "pdf") PDF_EDIT_FILE_LIMIT else ReadingDocument.MAX_FILE_BYTES
+                    val local = viewModel.files.stageForViewer(entry, limit).getOrThrow()
                     staged = local
                     opened = if (extension == "pdf") PdfReadingFile(local) { context.ensureActive() }
                         else ReadingDocument.open(local, extension.orEmpty())
@@ -124,11 +132,21 @@ internal fun DocumentViewer(
             }
         }
     }
+    if (extension == "pdf" && editorOpen) {
+        PdfEditingSession(entry, pdfPage, viewModel) { reload ->
+            if (reload) pdfRevision++
+            onEditorChange(false)
+        }
+        return
+    }
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().then(if (fullScreen) Modifier else Modifier
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)))) {
             if (!fullScreen) ViewerBar(entry.name, onDismiss, entry, viewModel,
                 subtitle = when (extension) { "pdf" -> "PDF"; "epub" -> "EPUB"; "docx" -> "Word · DOCX"; "pptx" -> "PowerPoint · PPTX"; else -> "Document" }) {
+                if (extension == "pdf" && (pdf != null || failure != null)) {
+                    ToolIcon(Icons.Outlined.Edit, "Edit PDF") { onEditorChange(true) }
+                }
                 if (pdf != null) {
                     IconButton(onClick = { onFindChange(!findOpen) }) { Icon(Icons.Outlined.Search, "Find") }
                     IconButton(onClick = {
@@ -143,7 +161,8 @@ internal fun DocumentViewer(
                 }
                 pdf != null -> PdfPages(pdf!!, browserState.preferences, viewModel::setPreferences, Modifier.weight(1f),
                     fullScreen = fullScreen, onFullScreenChange = onFullScreenChange,
-                    findOpen = findOpen && !fullScreen, onCloseFind = { onFindChange(false) })
+                    findOpen = findOpen && !fullScreen, onCloseFind = { onFindChange(false) },
+                    initialPage = pdfPage, onPageChanged = { pdfPage = it })
                 book != null -> ReadingPages(book!!, Modifier.weight(1f))
                 else -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {

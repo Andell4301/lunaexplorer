@@ -42,6 +42,7 @@ import kotlin.math.round
 
 @Composable
 internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
+    SettingsSectionHeading("Theme", divider = false)
     ThemeMode.entries.forEach { mode ->
         ChoiceRow(
             when (mode) { ThemeMode.SYSTEM -> "Follow system"; ThemeMode.LIGHT -> "Light"; ThemeMode.DARK -> "Dark" },
@@ -66,7 +67,7 @@ internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences
     Spacer(Modifier.height(10.dp))
     SwitchRow("Colorful icons", preferences.colorfulIcons) { onChange(preferences.copy(colorfulIcons = it)) }
 
-    SectionHeading("Interface size")
+    SettingsSectionHeading("Interface size")
     PercentSetting("Size", "Interface size", round(preferences.uiScale * 100).toInt(), SIZE_PERCENT) {
         onChange(preferences.copy(uiScale = it / 100f))
     }
@@ -75,7 +76,7 @@ internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-    SectionHeading("Hidden items")
+    SettingsSectionHeading("Hidden items")
     PercentSetting("Icon fade", "Hidden item icon fade", preferences.hiddenIconFade, HIDDEN_FADE_PERCENT) {
         onChange(preferences.copy(hiddenIconFade = it))
     }
@@ -85,7 +86,7 @@ internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences
     }
     HiddenPreview(preferences)
 
-    SectionHeading("Code colors")
+    SettingsSectionHeading("Code colors")
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         SyntaxScheme.entries.forEach { scheme ->
             FilterChip(

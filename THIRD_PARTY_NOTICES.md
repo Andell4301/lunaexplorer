@@ -16,6 +16,8 @@ for readability; release shrinking may remove unused code.
 | AndroidX Media3 / ExoPlayer, including Session, Transformer and video effects | 1.11.0 | Apache-2.0 | [Media3](https://github.com/androidx/media) |
 | libass, FreeType, HarfBuzz, FriBidi | 0.17.5, 2.14.3, 14.4.0, 1.0.16 | ISC, FreeType License, Old MIT, LGPL-2.1-or-later | [libass](https://github.com/libass/libass/tree/0.17.5), [FreeType](https://freetype.org/), [HarfBuzz](https://github.com/harfbuzz/harfbuzz/tree/14.4.0), [FriBidi](https://github.com/fribidi/fribidi/tree/v1.0.16) |
 | MuPDF Fitz document renderer, Java bindings, fonts and hyphenation data | 1.28.5 | AGPL-3.0-or-later, with component and data licenses in the packaged notices | [MuPDF source release](https://mupdf.com/downloads/archive/mupdf-1.28.5-source.tar.gz), [Artifex Android artifact](https://maven.ghostscript.com/com/artifex/mupdf/fitz/1.28.5/fitz-1.28.5.aar) |
+| Tesseract4Android, Tesseract OCR, and tessdata_fast English model | 4.9.0, 5.5.1, 4.1.0 | Apache-2.0 | [Tesseract4Android](https://github.com/adaptech-cz/Tesseract4Android/tree/4.9.0), [Tesseract OCR](https://github.com/tesseract-ocr/tesseract/tree/5.5.1), [English model](https://github.com/tesseract-ocr/tessdata_fast/blob/4.1.0/eng.traineddata) |
+| Leptonica, IJG libjpeg, and libpng (bundled with Tesseract4Android) | 1.85.0, v9f, 1.6.48 | BSD-2-Clause, IJG, libpng-2.0 | [Leptonica](https://github.com/DanBloomberg/leptonica/tree/1.85.0), [IJG libjpeg](https://www.ijg.org/files/jpegsrc.v9f.tar.gz), [libpng](https://github.com/pnggroup/libpng/tree/v1.6.48) |
 | Kotlin standard library and JDK compatibility modules | 2.2.10; JDK 7/8 modules 1.8.22 | Apache-2.0 | [Kotlin](https://github.com/JetBrains/kotlin) |
 | Kotlin coroutines | 1.10.2 | Apache-2.0 | [kotlinx.coroutines](https://github.com/Kotlin/kotlinx.coroutines) |
 | Kotlin serialization | 1.9.0 | Apache-2.0 | [kotlinx.serialization](https://github.com/Kotlin/kotlinx.serialization) |
@@ -58,6 +60,9 @@ Media3 Transformer and effects supply clip export and subtitle burn-in.
 Libass renders authored ASS and SSA subtitles using FreeType, HarfBuzz, and
 FriBidi. The Android NDK builds them from pinned source releases. FriBidi is
 linked as a separate shared library.
+Tesseract4Android supplies on-device PDF text recognition. The packaged notices
+identify the English recognition model by source and SHA-256 and include the
+licenses for the native libraries in the Android artifact.
 The Termux libraries interpret terminal output and draw it on Android Canvas.
 Luna supplies the local PTY and SSH connections.
 

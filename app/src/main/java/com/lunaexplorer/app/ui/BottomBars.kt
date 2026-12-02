@@ -9,7 +9,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -203,6 +202,32 @@ internal fun SearchStrip(state: BrowserState, viewModel: BrowserViewModel) {
     }
 }
 
+internal data class SelectionCapabilities(
+    val entries: List<Entry>,
+    val resolved: Boolean,
+    val insideArchive: Boolean,
+    val canCopy: Boolean,
+    val canMove: Boolean,
+    val canShare: Boolean,
+    val canRename: Boolean,
+    val canDelete: Boolean,
+) {
+    val single: Entry? get() = entries.singleOrNull().takeIf { resolved }
+    val canOpenAs: Boolean get() = single != null && canShare
+}
+
+internal fun selectionCapabilities(state: BrowserState, viewModel: BrowserViewModel): SelectionCapabilities {
+    val entries = state.selectedEntries
+    val resolved = state.screen == Screen.BROWSER && entries.isNotEmpty() && entries.size == state.selected.size
+    val canCopy = resolved && entries.all { it.directory || Capability.READ in it.capabilities }
+    val canDelete = resolved && entries.all { Capability.DELETE in it.capabilities }
+    return SelectionCapabilities(entries, resolved, viewModel.insideArchive(), canCopy,
+        canMove = canCopy && canDelete,
+        canShare = resolved && entries.all { !it.directory && Capability.READ in it.capabilities },
+        canRename = resolved && (!state.searchActive || entries.size > 1) && entries.all { Capability.RENAME in it.capabilities },
+        canDelete = canDelete)
+}
+
 @Composable
 internal fun SelectionBar(
     state: BrowserState,
@@ -213,32 +238,29 @@ internal fun SelectionBar(
     onOpenAs: (Entry) -> Unit,
     onArchive: () -> Unit,
     onExtract: () -> Unit,
+    moreRequested: Boolean = false,
+    onDismissMore: () -> Unit = {},
+    dialogs: SelectionActionDialogs = rememberSelectionActionDialogs(state),
 ) {
-    val entries = state.selectedEntries
-    val single = entries.singleOrNull()
-    val extractable = single != null && LocalArchives.current?.canExtract(single) == true
-    val browsable = single != null && LocalArchives.current?.canBrowse(single) == true
-    val insideArchive = viewModel.insideArchive()
-    val readable = { entry: Entry -> entry.directory || Capability.READ in entry.capabilities }
-    val movable = entries.isNotEmpty() && entries.all { Capability.DELETE in it.capabilities && readable(it) }
-    val shareable = entries.isNotEmpty() && entries.size == state.selected.size &&
-        entries.all { !it.directory && Capability.READ in it.capabilities }
-    val vaultSelection = entries.any { it.ref.isVaultEntry }
-    val sourceVault = entries.firstOrNull()?.ref?.takeIf { first ->
-        first.isVaultEntry && entries.all { it.ref.provider == first.provider }
-    }?.provider
-    var movingToVault by remember(state.selected, state.tab?.id) { mutableStateOf(false) }
-    if (movingToVault && sourceVault != null) {
-        FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = { movingToVault = false },
+    val selection = selectionCapabilities(state, viewModel)
+    val entries = selection.entries
+    val sourceVault = selection.sourceVault
+    if (dialogs.movingToVault && sourceVault != null) {
+        FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = { dialogs.movingToVault = false },
             sourceVault = sourceVault) { folder, _ ->
-            movingToVault = false
+            dialogs.movingToVault = false
             val unlocked = viewModel.unlockedFileVaults.value
-            if (movable && sourceVault in unlocked && folder.ref.provider in unlocked && folder.ref.provider != sourceVault) {
+            if (selection.canMove && sourceVault in unlocked && folder.ref.provider in unlocked && folder.ref.provider != sourceVault) {
                 viewModel.dropInto(entries, folder.ref, move = true)
             }
         }
     }
-    var more by remember { mutableStateOf(false) }
+    var more by remember(state.activeTabId, state.selected) { mutableStateOf(false) }
+    LaunchedEffect(moreRequested, selection.resolved) {
+        if (moreRequested && !selection.resolved) onDismissMore()
+    }
+    val shortcuts = selectionActionItems(state, viewModel, selection, ExplorerSurface.SELECTION_BAR, dialogs,
+        onOpenAs, onRename, onDelete, onProperties, onArchive, onExtract)
     Surface(color = MaterialTheme.colorScheme.secondaryContainer, tonalElevation = 3.dp) {
         Column {
             FlowRow(Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp),
@@ -257,73 +279,53 @@ internal fun SelectionBar(
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                if (insideArchive) {
-                    BarAction(Icons.Outlined.Unarchive, "Extract",
-                        enabled = entries.isNotEmpty() && entries.all(readable),
-                        onClick = onExtract)
+                if (state.preferences.explorerMenus.isCustomized(ExplorerSurface.SELECTION_BAR)) {
+                    Row(Modifier.weight(1f).fastHorizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        for (item in shortcuts) {
+                            BarAction(item.icon, item.label, Modifier.width(if (item.label.length > 10) 104.dp else 64.dp),
+                                item.enabled, maxLines = 2, onClick = item.activate)
+                        }
+                    }
+                    BarAction(Icons.Outlined.MoreHoriz, "More", Modifier.width(64.dp), selection.resolved) { more = true }
                 } else {
-                    BarAction(Icons.Outlined.ContentCopy, "Copy",
-                        enabled = entries.isNotEmpty() && entries.all(readable),
-                        onClick = { viewModel.operations.copySelection(false) })
+                    for (item in shortcuts) {
+                        BarAction(item.icon, item.label, Modifier.weight(1f), item.enabled, onClick = item.activate)
+                    }
+                    BarAction(Icons.Outlined.MoreHoriz, "More", Modifier.weight(1f), selection.resolved) { more = true }
                 }
-                BarAction(Icons.AutoMirrored.Outlined.DriveFileMove, "Move",
-                    enabled = movable,
-                    onClick = { viewModel.operations.copySelection(true) })
-                BarAction(Icons.Outlined.Share, "Share", enabled = shareable, onClick = {
-                    viewModel.shareEntries(entries)
-                })
-                BarAction(Icons.Outlined.Edit, "Rename",
-                    enabled = entries.isNotEmpty() && entries.all { Capability.RENAME in it.capabilities },
-                    onClick = onRename)
-                BarAction(Icons.Outlined.DeleteOutline, "Delete",
-                    enabled = entries.isNotEmpty() && entries.all { Capability.DELETE in it.capabilities },
-                    onClick = onDelete)
-                BarAction(Icons.Outlined.MoreHoriz, "More", onClick = { more = true })
             }
         }
     }
-    if (more) {
-        val close = { more = false }
+    if ((more || moreRequested) && selection.resolved) {
+        val close = {
+            more = false
+            if (moreRequested) onDismissMore()
+        }
+        val items = selectionActionItems(state, viewModel, selection, ExplorerSurface.SELECTION_MORE, dialogs,
+            onOpenAs, onRename, onDelete, onProperties, onArchive, onExtract)
         BottomSheet(onDismiss = close, expanded = true) {
-          Column(Modifier.fastVerticalScroll(rememberScrollState())) {
-            if (sourceVault != null) {
-                SheetAction(Icons.AutoMirrored.Outlined.DriveFileMove, "Move to vault…", enabled = movable) {
-                    close(); movingToVault = true
+            Column(Modifier.fastVerticalScroll(rememberScrollState())) {
+                if (items.isEmpty()) {
+                    Text("No actions for this selection", Modifier.padding(horizontal = 20.dp, vertical = 16.dp))
                 }
-            }
-            if (insideArchive) {
-                SheetAction(Icons.Outlined.ContentCopy, "Copy", "Take a copy somewhere else",
-                    enabled = entries.isNotEmpty() && entries.all(readable)) {
-                    close(); viewModel.operations.copySelection(false)
+                items.selectionActionSections(SelectionActionItem::group).forEachIndexed { index, section ->
+                    SelectionActionSectionHeading(items[section.first].group, index > 0, Modifier.padding(horizontal = 16.dp))
+                    for (itemIndex in section) {
+                        val item = items[itemIndex]
+                        SheetAction(item.icon, item.label) {
+                            close()
+                            item.activate()
+                        }
+                    }
                 }
+                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
-            SheetAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open", "Choose an app, or another type",
-                enabled = single != null && shareable) { close(); single?.let(onOpenAs) }
-            if (!vaultSelection) SheetAction(Icons.Outlined.ContentPaste, "Copy to clipboard", "To paste into another app",
-                enabled = entries.isNotEmpty() && entries.all { !it.directory && Capability.READ in it.capabilities }) {
-                close(); viewModel.files.copyToClipboard(entries); viewModel.clearSelection()
-            }
-            SheetAction(Icons.Outlined.MyLocation, "Go to location", "Open the folder it is in",
-                enabled = single != null && state.searchActive) { close(); single?.let { viewModel.revealEntry(it) } }
-            SheetAction(Icons.Outlined.Archive, "Add to archive", "Make a zip or tar of these",
-                enabled = entries.isNotEmpty()) { close(); onArchive() }
-            if (!insideArchive) {
-                SheetAction(Icons.Outlined.Unarchive, "Extract", "Unpack it, here or somewhere you choose",
-                    enabled = extractable) { close(); onExtract() }
-            }
-            if (!vaultSelection) SheetAction(Icons.Outlined.FolderZip, "Look inside", "Browse it without unpacking it",
-                enabled = browsable) { close(); single?.let { viewModel.browseArchive(it) } }
-            if (viewModel.operations.canOverwriteEntries(entries)) {
-                SheetAction(Icons.Outlined.DeleteForever, "Overwrite then delete") {
-                    close(); viewModel.requestDelete(entries, overwrite = true)
-                }
-            }
-            SheetAction(Icons.Outlined.Info, "Properties", "Size, dates and everything else known",
-                enabled = entries.isNotEmpty()) { close(); onProperties() }
-            Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
-          }
         }
     }
+    dialogs.cleanShare?.let { ShareWithoutMetadataDialog(it, viewModel) { dialogs.cleanShare = null } }
+    dialogs.editingMetadata?.let { MediaMetadataDialog(it, viewModel) { dialogs.editingMetadata = null } }
+    dialogs.mergingPdfs?.let { PdfMergeDialog(it, viewModel) { dialogs.mergingPdfs = null } }
 }
 
 @Composable
@@ -337,17 +339,18 @@ private fun ScopeChip(label: String, description: String, enabled: Boolean = tru
 }
 
 @Composable
-private fun RowScope.BarAction(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+private fun BarAction(icon: ImageVector, label: String, modifier: Modifier, enabled: Boolean, maxLines: Int = 1,
+    onClick: () -> Unit) {
     val ink = if (enabled) MaterialTheme.colorScheme.onSecondaryContainer
     else MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.38f)
-    Column(Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
+    Column(modifier.clip(RoundedCornerShape(12.dp))
         .clickable(enabled = enabled, onClick = onClick, role = Role.Button)
         .heightIn(min = 48.dp).padding(vertical = 5.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Icon(icon, null, Modifier.size(21.dp), tint = ink)
         Spacer(Modifier.height(2.dp))
         Text(label, style = MaterialTheme.typography.labelSmall, color = ink,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
+            maxLines = maxLines, overflow = TextOverflow.Ellipsis)
     }
 }
 

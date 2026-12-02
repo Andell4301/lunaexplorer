@@ -29,12 +29,16 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BurstMode
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -45,6 +49,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -57,13 +62,21 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.exifinterface.media.ExifInterface
+import com.lunaexplorer.app.storage.MAX_SVG_BYTES
+import com.lunaexplorer.app.storage.SvgPreview
+import com.lunaexplorer.app.storage.isPsd
+import com.lunaexplorer.app.storage.isSvg
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Gif
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.isVaultEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
@@ -74,7 +87,8 @@ internal const val FITTED = 1.01f
 internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
     val siblings = remember(entry.ref) {
         viewModel.siblingsOf(entry) {
-            it.mimeType.startsWith("image/") && (it.ref.provider == entry.ref.provider ||
+            !isPsd(it) && (it.mimeType.startsWith("image/") || isSvg(it) || isEditablePhoto(it)) &&
+                (it.ref.provider == entry.ref.provider ||
                 !it.ref.isVaultEntry && !entry.ref.isVaultEntry)
         }
     }
@@ -88,10 +102,18 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
     val current = siblings.getOrNull(pager.currentPage) ?: entry
     // The bytes of each loaded GIF with more than one frame, so its frames open without a second read.
     val animated = remember { mutableStateMapOf<NodeRef, ByteArray>() }
+    val editable = remember { mutableStateMapOf<NodeRef, Boolean>() }
+    var editing by remember { mutableStateOf<Entry?>(null) }
     var frames by remember { mutableStateOf<Entry?>(null) }
     val framesOf = frames?.takeIf { it.ref in animated }
     var barShown by remember { mutableStateOf(true) }
-    SystemBars(shown = barShown || framesOf != null)
+    SystemBars(shown = barShown || framesOf != null || editing != null)
+
+    val photo = editing
+    if (photo != null) {
+        PhotoEditor(photo, viewModel) { editing = null }
+        return
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(
@@ -107,6 +129,9 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
                 isCurrent = page == pager.currentPage && framesOf == null,
                 onScaleChanged = { if (page == pager.currentPage) pageScale = it },
                 onFrames = { bytes -> if (bytes != null) animated[siblings[page].ref] = bytes else animated -= siblings[page].ref },
+                onEditable = { enabled ->
+                    if (enabled) editable[siblings[page].ref] = true else editable -= siblings[page].ref
+                },
                 onTap = { barShown = !barShown },
             )
         }
@@ -126,6 +151,7 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
                             subtitleColor = Color.White.copy(alpha = 0.7f),
                         ) {
                             if (current.ref in animated) ToolIcon(Icons.Outlined.BurstMode, "Frames") { frames = current }
+                            if (current.ref in editable) ToolIcon(Icons.Outlined.Edit, "Edit photo") { editing = current }
                         }
                     }
                 }
@@ -153,8 +179,13 @@ private fun ImagePage(
     isCurrent: Boolean,
     onScaleChanged: (Float) -> Unit,
     onFrames: (ByteArray?) -> Unit,
+    onEditable: (Boolean) -> Unit,
     onTap: () -> Unit,
 ) {
+    val svg = isSvg(entry)
+    val photo = !svg && isEditablePhoto(entry)
+    val stagedPhoto = photo && !entry.ref.isVaultEntry && (entry.size?.let { it > MAX_PHOTO_BYTES } ?: isJpegOrPng(entry))
+    val photoPreviewPixels = (Runtime.getRuntime().maxMemory() / 32).coerceIn(1, 12_000_000L)
     var image by remember(entry.ref) { mutableStateOf<Painter?>(null) }
     var animation by remember(entry.ref) { mutableStateOf<Drawable?>(null) }
     var failure by remember(entry.ref) { mutableStateOf<String?>(null) }
@@ -164,24 +195,72 @@ private fun ImagePage(
         if (moving != null) { if (isCurrent) moving.start() else moving.stop() }
         onDispose { moving?.stop() }
     }
-    DisposableEffect(entry.ref) { onDispose { onFrames(null) } }
+    DisposableEffect(entry.ref) { onDispose { onFrames(null); onEditable(false) } }
 
-    LaunchedEffect(entry.ref) {
-        val result = viewModel.files.readBytes(entry, limit = 96L * 1024 * 1024)
+    LaunchedEffect(entry.ref, stagedPhoto && isCurrent) {
+        if (stagedPhoto) {
+            if (!isCurrent || image != null || failure != null) return@LaunchedEffect
+            var staged: File? = null
+            try {
+                val file = viewModel.files.stagePhotoForEditor(entry).getOrThrow()
+                staged = file
+                val preview = withContext(Dispatchers.IO) { openPhotoSource(file, photoPreviewPixels).preview.asImageBitmap() }
+                image = BitmapPainter(preview)
+                onEditable(true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ensureActive()
+                failure = error.message ?: "This image could not be decoded"
+            } catch (_: OutOfMemoryError) {
+                failure = "This image is too large to preview"
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) { staged?.delete() }
+            }
+            return@LaunchedEffect
+        }
+        val result = viewModel.files.readBytes(entry, limit = if (svg) MAX_SVG_BYTES.toLong() else MAX_PHOTO_BYTES,
+            budgetNetwork = svg)
         result.fold(
             onSuccess = { bytes ->
+                if (svg) {
+                    val decoded = withContext(Dispatchers.Default) {
+                        try {
+                            SvgPreview.decode(bytes, checkActive = { ensureActive() }).asImageBitmap()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            ensureActive()
+                            null
+                        } catch (_: LinkageError) {
+                            ensureActive()
+                            null
+                        }
+                    }
+                    if (decoded == null) failure = "This image could not be decoded"
+                    else image = BitmapPainter(decoded)
+                    return@fold
+                }
                 // Animated decode first: a still decode of a GIF yields only its first frame.
-                val moving = withContext(Dispatchers.Default) { decodeAnimated(bytes) }
+                val gif = Gif.isGif(bytes)
+                val stillPhoto = photo && !gif && !isAnimatedWebp(bytes)
+                val moving = if (stillPhoto) null else withContext(Dispatchers.Default) { decodeAnimated(bytes) }
                 if (moving != null) {
                     animation = moving
                     image = DrawablePainter(moving)
                 } else {
-                    val decoded = withContext(Dispatchers.Default) { decodeOriented(bytes) }
+                    val decoded = withContext(Dispatchers.Default) {
+                        if (stillPhoto) runCatching { openPhotoSource(bytes, photoPreviewPixels).preview.asImageBitmap() }.getOrNull()
+                        else decodeOriented(bytes)
+                    }
                     if (decoded == null) failure = "This image could not be decoded"
-                    else image = BitmapPainter(decoded)
+                    else {
+                        image = BitmapPainter(decoded)
+                        onEditable(stillPhoto)
+                    }
                 }
                 val frames = withContext(Dispatchers.Default) {
-                    if (Gif.isGif(bytes)) runCatching { Gif.frameCount(bytes) }.getOrDefault(0) else 0
+                    if (gif) runCatching { Gif.frameCount(bytes) }.getOrDefault(0) else 0
                 }
                 if (frames > 1) onFrames(bytes)
             },
@@ -193,12 +272,14 @@ private fun ImagePage(
             image = null
             animation = null
             onFrames(null)
+            onEditable(false)
         }
     }
 
     val tapped by rememberUpdatedState(onTap)
     // A picture takes its own taps. One still loading, or refused, has nothing else to bring the bar back.
-    Box(Modifier.fillMaxSize().background(Color.Black).pointerInput(Unit) { detectTapGestures(onTap = { tapped() }) }) {
+    val background = if (svg) Color(0xff808080) else Color.Black
+    Box(Modifier.fillMaxSize().background(background).pointerInput(Unit) { detectTapGestures(onTap = { tapped() }) }) {
         image?.let { ZoomableImage(it, entry.name, entry.ref, resting = !isCurrent, onScaleChanged = onScaleChanged, onTap = onTap) }
         if (image == null && failure == null) {
             CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
@@ -221,18 +302,25 @@ internal fun ZoomableImage(
     modifier: Modifier = Modifier,
     resting: Boolean = false,
     onScaleChanged: (Float) -> Unit = {},
+    detail: ZoomImageDetail? = null,
+    panWithOneFinger: Boolean = true,
+    showZoomControls: Boolean = false,
+    imageBackground: Brush? = null,
+    overlay: (@Composable (ZoomImageViewport) -> Unit)? = null,
     onTap: () -> Unit = {},
 ) {
     val tapped by rememberUpdatedState(onTap)
     val reportScale by rememberUpdatedState(onScaleChanged)
     var scale by remember(subject) { mutableFloatStateOf(1f) }
     var offset by remember(subject) { mutableStateOf(Offset.Zero) }
-    var container by remember(subject) { mutableStateOf(IntSize.Zero) }
+    var container by remember { mutableStateOf(IntSize.Zero) }
 
     LaunchedEffect(resting) { if (resting) { scale = 1f; offset = Offset.Zero; onScaleChanged(1f) } }
 
-    val fitted = remember(picture, container) {
-        val size = picture.intrinsicSize
+    val dimensions = detail?.size
+    val intrinsic = dimensions?.let { Size(it.width.toFloat(), it.height.toFloat()) } ?: picture.intrinsicSize
+    val fitted = remember(intrinsic, container) {
+        val size = intrinsic
         if (size == Size.Unspecified || size.width <= 0f || size.height <= 0f ||
             container.width == 0 || container.height == 0
         ) {
@@ -242,6 +330,9 @@ internal fun ZoomableImage(
             Size(size.width * ratio, size.height * ratio)
         }
     }
+    val nativeScale = if (dimensions == null || fitted.width == 0f) 1f else dimensions.width / fitted.width
+    val minScale = if (showZoomControls) minOf(1f, nativeScale) else 1f
+    val maxScale = maxOf(12f, nativeScale * 2f)
 
     fun bounded(value: Offset, atScale: Float): Offset {
         val slackX = ((fitted.width * atScale) - container.width).coerceAtLeast(0f) / 2f
@@ -249,70 +340,115 @@ internal fun ZoomableImage(
         return Offset(value.x.coerceIn(-slackX, slackX), value.y.coerceIn(-slackY, slackY))
     }
 
-    Image(picture, description, modifier.fillMaxSize()
-        .onSizeChanged { container = it }
-        // Read gestures before graphicsLayer so deltas use viewport pixels.
-        .pointerInput(subject, fitted) {
-            // Pinches are claimed at once, one-finger drags only while zoomed; a fitted image
-            // leaves drags to the pager.
-            awaitEachGesture {
-                awaitFirstDown(requireUnconsumed = false)
-                var claimed = false
-                var travelled = 0f
-                while (true) {
-                    val event = awaitPointerEvent()
-                    val pressed = event.changes.count { it.pressed }
-                    if (pressed == 0) break
-                    val pinching = pressed >= 2
-                    if (!pinching && scale <= FITTED && !claimed) continue
-                    val zoom = event.calculateZoom()
-                    val pan = event.calculatePan()
-                    val centroid = event.calculateCentroid(useCurrent = false)
-                    if (!claimed) {
-                        if (pinching) {
-                            claimed = true
-                        } else {
-                            travelled += pan.getDistance()
-                            if (travelled < viewConfiguration.touchSlop) continue
-                            claimed = true
-                        }
-                    }
-                    val next = (scale * zoom).coerceIn(1f, 12f)
-                    offset = if (next != scale) {
-                        // Keep the image point under the pinch centroid stationary.
-                        val focus = centroid - Offset(container.width / 2f, container.height / 2f)
-                        val ratio = next / scale
-                        bounded(offset * ratio + focus * (1f - ratio) + pan, next)
-                    } else {
-                        bounded(offset + pan, next)
-                    }
-                    scale = next
-                    if (scale <= FITTED) offset = Offset.Zero
-                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+    var previousNativeScale by remember(subject) { mutableFloatStateOf(0f) }
+    LaunchedEffect(nativeScale, showZoomControls) {
+        if (showZoomControls && previousNativeScale > 0f && scale != 1f) {
+            val resized = (scale * nativeScale / previousNativeScale).coerceIn(minScale, maxScale)
+            offset = bounded(offset * (resized / scale), resized)
+            scale = resized
+        }
+        previousNativeScale = nativeScale
+    }
+
+    val measureViewport = Modifier.onSizeChanged { container = it }
+    val gestures = Modifier.pointerInput(subject, fitted, panWithOneFinger, minScale, maxScale) {
+        awaitEachGesture {
+            // Intercept pinches before a crop handle consumes their movement.
+            val pass = if (panWithOneFinger) PointerEventPass.Main else PointerEventPass.Initial
+            awaitFirstDown(requireUnconsumed = false, pass = pass)
+            var claimed = false
+            var travelled = 0f
+            while (true) {
+                val event = awaitPointerEvent(pass)
+                val pressed = event.changes.count { it.pressed }
+                if (pressed == 0) break
+                val pinching = pressed >= 2
+                if (!pinching && !panWithOneFinger) {
+                    if (claimed) event.changes.forEach { if (it.positionChanged()) it.consume() }
+                    continue
                 }
-                // Changing the pager's input modifiers mid-pinch cancels the active pointer sequence.
-                if (claimed) reportScale(scale)
+                if (!pinching && scale <= FITTED && !claimed) continue
+                val zoom = event.calculateZoom()
+                val pan = event.calculatePan()
+                val centroid = event.calculateCentroid(useCurrent = false)
+                if (!claimed && !pinching) {
+                    travelled += pan.getDistance()
+                    if (travelled < viewConfiguration.touchSlop) continue
+                }
+                claimed = true
+                val next = (scale * zoom).coerceIn(minScale, maxScale)
+                offset = if (next != scale) {
+                    // Keep the image point under the pinch centroid stationary.
+                    val focus = centroid - Offset(container.width / 2f, container.height / 2f)
+                    val ratio = next / scale
+                    bounded(offset * ratio + focus * (1f - ratio) + pan, next)
+                } else {
+                    bounded(offset + pan, next)
+                }
+                scale = next
+                if (scale <= FITTED) offset = Offset.Zero
+                event.changes.forEach { if (it.positionChanged()) it.consume() }
+            }
+            // Changing the pager's input modifiers mid-pinch cancels the active pointer sequence.
+            if (claimed) reportScale(scale)
+        }
+    }
+    val taps = Modifier.pointerInput(subject, fitted, nativeScale) {
+        detectTapGestures(
+            onTap = { tapped() },
+            onDoubleTap = { position ->
+                if (scale > FITTED) {
+                    scale = 1f
+                    offset = Offset.Zero
+                } else {
+                    val focus = position - Offset(container.width / 2f, container.height / 2f)
+                    scale = maxOf(3f, nativeScale)
+                    offset = bounded(focus * (1f - scale), scale)
+                }
+                reportScale(scale)
+            },
+        )
+    }
+    if (detail != null || overlay != null || imageBackground != null) {
+        val actualSize = dimensions?.takeIf { showZoomControls && fitted.width > 0f && scale == nativeScale }
+        val width = actualSize?.width?.toFloat() ?: fitted.width * scale
+        val height = actualSize?.height?.toFloat() ?: fitted.height * scale
+        val translation = bounded(offset, scale)
+        val origin = Offset((container.width - width) / 2f + translation.x, (container.height - height) / 2f + translation.y)
+        val aligned = if (actualSize != null) Offset(origin.x.roundToInt().toFloat(), origin.y.roundToInt().toFloat()) else origin
+        val viewport = ZoomImageViewport(Rect(aligned, Size(width, height)), container)
+        Box(modifier.fillMaxSize().clipToBounds().then(measureViewport).then(gestures).then(taps)) {
+            ZoomImageSurface(picture, description, detail, viewport, imageBackground)
+            overlay?.invoke(viewport)
+            if (showZoomControls && dimensions != null && fitted.width > 0f) {
+                Surface(Modifier.align(Alignment.BottomEnd).padding(8.dp), shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh, tonalElevation = 2.dp) {
+                    Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("${(100f * scale / nativeScale).roundToInt().coerceAtLeast(1)}%",
+                            Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.labelMedium)
+                        TextButton(enabled = scale != 1f, onClick = {
+                            scale = 1f
+                            offset = Offset.Zero
+                            reportScale(scale)
+                        }) { Text("Fit") }
+                        TextButton(enabled = scale != nativeScale, onClick = {
+                            offset = bounded(offset * (nativeScale / scale), nativeScale)
+                            scale = nativeScale
+                            reportScale(scale)
+                        }) { Text("1:1") }
+                    }
+                }
             }
         }
-        .graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-            translationX = offset.x
-            translationY = offset.y
-        }
-        .pointerInput(subject, fitted) {
-            detectTapGestures(
-                onTap = { tapped() },
-                onDoubleTap = { position ->
-                    if (scale > FITTED) { scale = 1f; offset = Offset.Zero } else {
-                        val focus = position - Offset(container.width / 2f, container.height / 2f)
-                        scale = 3f
-                        offset = bounded(focus * (1f - 3f), 3f)
-                    }
-                    reportScale(scale)
-                },
-            )
-        }, contentScale = ContentScale.Fit)
+    } else {
+        Image(picture, description, modifier.fillMaxSize().then(measureViewport).then(gestures)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                translationX = offset.x
+                translationY = offset.y
+            }.then(taps), contentScale = ContentScale.Fit)
+    }
 }
 
 private fun sampleSize(width: Int, height: Int): Int {

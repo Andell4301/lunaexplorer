@@ -33,7 +33,7 @@ internal fun FileSettings(
     onFolderViews: () -> Unit,
 ) {
     val preferences = state.preferences
-    SectionHeading("Default view")
+    SettingsSectionHeading("Default view", divider = false)
     Text("What a folder looks like and how it is ordered; individual folder settings take priority.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Spacer(Modifier.height(8.dp))
@@ -68,7 +68,14 @@ internal fun FileSettings(
     SwitchRow("Sections", preferences.sections) { onChange(preferences.copy(sections = it)) }
     SwitchRow("Show hidden files", preferences.showHidden) { onChange(preferences.copy(showHidden = it)) }
     SwitchRow("Thumbnails", preferences.thumbnails) { onChange(preferences.copy(thumbnails = it)) }
-    SectionHeading("Drag and drop")
+    SettingsLink("Per-folder display settings", when (state.folderViews.size) {
+        0 -> "No folder keeps a layout of its own"
+        1 -> "One folder keeps a layout or ordering of its own"
+        else -> "${state.folderViews.size} folders keep a layout or ordering of their own"
+    }, onOpen = onFolderViews)
+    Text("The default layout, sorting, thumbnails and hidden files live in View and sort, on the folder menu.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    SettingsSectionHeading("Drag and drop")
     Text("What a dragged file does when it lands on a folder. Long press one to pick it up.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     DropAction.entries.forEach { action ->
@@ -76,20 +83,13 @@ internal fun FileSettings(
             onChange(preferences.copy(dropAction = action))
         }
     }
-    SectionHeading("Rename")
+    SettingsSectionHeading("Rename")
     SwitchRow("Rename includes extension", preferences.renameIncludesExtension) {
         onChange(preferences.copy(renameIncludesExtension = it))
     }
-    Spacer(Modifier.height(8.dp))
-    SettingsLink("Media categories", "Choose which files appear in Photos, Videos, Documents and other categories", onMediaCategories)
-    SettingsLink("Default apps", "What opens each kind of file", onOpenDefaults)
-    SettingsLink("Per-folder display settings", when (state.folderViews.size) {
-        0 -> "No folder keeps a layout of its own"
-        1 -> "One folder keeps a layout or ordering of its own"
-        else -> "${state.folderViews.size} folders keep a layout or ordering of their own"
-    }, onFolderViews)
-    Text("The default layout, sorting, thumbnails and hidden files live in View and sort, on the folder menu.",
-        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    SettingsSectionHeading("File types")
+    SettingsLink("Media categories", "Choose which files appear in Photos, Videos, Documents and other categories", onOpen = onMediaCategories)
+    SettingsLink("Default apps", "What opens each kind of file", onOpen = onOpenDefaults)
     Spacer(Modifier.height(8.dp))
 }
 

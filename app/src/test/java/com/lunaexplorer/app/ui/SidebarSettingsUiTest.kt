@@ -33,8 +33,8 @@ class SidebarSettingsUiTest : RobolectricBrowserUiTest() {
         drawerText(fixture.token).assertIsDisplayed()
 
         openSidebarSettings()
-        changeShortcut("Storage analysis")
-        changeShortcut("Photos")
+        removeShortcut("Storage analysis")
+        removeShortcut("Photos")
         setRecentCount(1f)
         closeSettings()
         openDrawer()
@@ -48,7 +48,7 @@ class SidebarSettingsUiTest : RobolectricBrowserUiTest() {
 
         openSidebarSettings()
         for (label in listOf("Applications", "Stored procedures", "Video", "Audio", "Documents", "Archives", "App packages")) {
-            changeShortcut(label)
+            removeShortcut(label)
         }
         setRecentCount(0f)
         closeSettings()
@@ -69,7 +69,7 @@ class SidebarSettingsUiTest : RobolectricBrowserUiTest() {
 
         openSidebarSettings()
         for (label in newShortcuts) {
-            shortcutToggle(label).performScrollTo().assertIsOff().performClick()
+            shortcutControl("Add $label").performScrollTo().performClick()
         }
         closeSettings()
 
@@ -87,8 +87,8 @@ class SidebarSettingsUiTest : RobolectricBrowserUiTest() {
         drawerText("Home").performClick()
 
         compose.onNodeWithContentDescription("Customize Home screen").performClick()
-        changeShortcut("Applications")
-        changeShortcut("Audio")
+        removeShortcut("Applications")
+        removeShortcut("Audio")
         moveUp("Storage analysis")
         moveUp("Video")
         closeSettings(1)
@@ -101,11 +101,11 @@ class SidebarSettingsUiTest : RobolectricBrowserUiTest() {
 
         openDrawer()
         compose.onNodeWithContentDescription("Customize sidebar").performClick()
-        shortcutToggle("Applications").performScrollTo().assertIsOn()
-        shortcutToggle("Audio").performScrollTo().assertIsOn()
+        shortcutControl("Remove Applications").assertExists()
+        shortcutControl("Remove Audio").assertExists()
         moveUp("Applications")
         moveUp("Audio")
-        changeShortcut("Photos")
+        removeShortcut("Photos")
         closeSettings(1)
 
         openDrawer()
@@ -138,15 +138,16 @@ class SidebarSettingsUiTest : RobolectricBrowserUiTest() {
         compose.onNode(hasText("Sidebar") and hasClickAction() and hasAnyAncestor(isDialog())).performScrollTo().performClick()
     }
 
-    private fun changeShortcut(label: String) {
-        shortcutToggle(label).performScrollTo().performClick()
+    private fun removeShortcut(label: String) {
+        shortcutControl("Remove $label").performScrollTo().performClick()
     }
 
-    private fun shortcutToggle(label: String) =
-        compose.onNode(hasContentDescription(label) and isToggleable() and hasAnyAncestor(isDialog()))
+    private fun shortcutControl(label: String) =
+        compose.onNode(hasContentDescription(label) and hasAnyAncestor(isDialog()))
 
     private fun moveUp(label: String) {
-        compose.onNode(hasContentDescription("Move $label up") and hasAnyAncestor(isDialog())).performScrollTo().performClick()
+        shortcutControl("Reorder $label").performScrollTo().performClick()
+        compose.onNodeWithText("Move up").performClick()
     }
 
     private fun setRecentCount(count: Float) {

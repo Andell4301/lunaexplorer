@@ -16,6 +16,12 @@ enum class ConflictPolicy { ASK, REPLACE, SKIP, KEEP_BOTH, MERGE }
 enum class ItemStatus { SUCCESS, SKIPPED, CONFLICT, FAILED, CANCELLED }
 
 @Serializable
+data class ExpectedReplacement(val ref: NodeRef, val modified: Long?, val version: String?, val bytes: Long, val sha256: String) {
+    fun matches(entry: Entry): Boolean = !entry.directory && !entry.link && entry.ref == ref && entry.modified == modified &&
+        entry.version == version && (entry.size == null || entry.size == bytes)
+}
+
+@Serializable
 data class OperationRequest(
     val id: String = UUID.randomUUID().toString(),
     val type: OperationType,
@@ -35,6 +41,7 @@ data class OperationRequest(
     val overwriteSource: Boolean = false,
     val vaultConfirmed: Boolean = false,
     val retryVaults: Set<String> = emptySet(),
+    val expectedReplacement: ExpectedReplacement? = null,
 )
 
 val OperationRequest.involvesVault: Boolean
@@ -140,6 +147,8 @@ class OperationEngine(
         if (request.type == OperationType.EXTRACT_ARCHIVE && sources.size != 1) {
             throw IllegalArgumentException("Extract accepts exactly one archive")
         }
+        require(request.expectedReplacement == null || request.type == OperationType.COPY && sources.size == 1 &&
+            request.conflictPolicy == ConflictPolicy.REPLACE && request.name != null) { "A guarded replacement requires one file" }
         onEvent(OperationEvent.Started(request.id, sources.size))
         // DeferredWrites providers read this context element to group the run's writes until flush.
         val run = StorageRun(sourcesContainVaultData = request.sources.any { it.isVaultEntry })
@@ -264,6 +273,11 @@ class OperationEngine(
             } else {
                 target.child(parent, wantedName)
             }
+            val expected = request.expectedReplacement
+            if (expected != null) {
+                if (original.directory) throw StorageException(StorageError.UNSUPPORTED, "Folders cannot replace a file")
+                requireExpectedReplacement(existing, expected)
+            }
             if (existing != null && existing.directory && original.directory && mergesDirectories()) {
                 // Check source deletability before a merge move can leave the tree partially moved.
                 if (request.type == OperationType.MOVE) requireDeletableTree(origin, original, mutableSetOf(), overwrite = request.overwriteSource)
@@ -303,8 +317,14 @@ class OperationEngine(
                 journal(JournalPhase.COMMITTING, message = "Publishing as $finalName")
                 registry.protectVaultBacking(parent)
                 replace?.let { registry.protectVaultBacking(it.ref) }
+                val verifiedReplace = if (expected == null) replace else {
+                    val previous = requireExpectedReplacement(target.child(parent, finalName), expected)
+                    val digest = hash(target, previous.ref, expected.bytes)
+                    if (digest.size != expected.bytes || digest.digest.toHexString() != expected.sha256) failChangedReplacement()
+                    requireExpectedReplacement(target.child(parent, finalName), expected)
+                }
                 try {
-                    target.commit(created.ref, parent, finalName, replace) { retained, message ->
+                    target.commit(created.ref, parent, finalName, verifiedReplace) { retained, message ->
                         retainedByCommit += retained
                         journal(JournalPhase.RETAINED_ARTIFACT, retained, message)
                     }
@@ -922,7 +942,15 @@ class OperationEngine(
     /** A name collision, which a retry with another [ConflictPolicy] can resolve; other CONFLICT errors cannot. */
     private class NameConflictException(message: String, val directory: Boolean, val name: String) : Exception(message)
 
-    private suspend fun hash(provider: StorageProvider, ref: NodeRef): Hash {
+    private fun requireExpectedReplacement(entry: Entry?, expected: ExpectedReplacement): Entry {
+        if (entry == null || !expected.matches(entry)) failChangedReplacement()
+        return entry
+    }
+
+    private fun failChangedReplacement(): Nothing = throw StorageException(StorageError.CONFLICT,
+        "The original file changed while it was open. Save a copy or reopen it.")
+
+    private suspend fun hash(provider: StorageProvider, ref: NodeRef, limit: Long = Long.MAX_VALUE): Hash {
         val digest = MessageDigest.getInstance("SHA-256")
         var count = 0L
         provider.openRead(ref).use { input ->
@@ -932,6 +960,7 @@ class OperationEngine(
                 val read = input.read(buffer)
                 if (read < 0) break
                 if (read == 0) continue
+                if (read > limit - count) failChangedReplacement()
                 digest.update(buffer, 0, read)
                 count += read
             }

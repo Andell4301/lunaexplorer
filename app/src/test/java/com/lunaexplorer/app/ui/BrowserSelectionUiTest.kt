@@ -69,11 +69,35 @@ class BrowserSelectionUiTest : RobolectricBrowserUiTest() {
             compose.waitForIdle()
             compose.onAllNodesWithText("Properties").fetchSemanticsNodes().isNotEmpty()
         }
-        listOf("Go to location", "Add to archive", "Look inside", "Properties").forEach {
+        awaitText("Copy to clipboard")
+        listOf("Open", "Copy to clipboard", "Add to archive", "Properties").forEach {
             compose.onNodeWithText(it).assertExists()
         }
-        compose.onNodeWithText("Look inside").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Go to location").performScrollTo().assertIsNotEnabled()
+        listOf("Go to location", "Look inside", "Extract", "Share without metadata", "Edit metadata").forEach {
+            compose.onNodeWithText(it).assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun mixedSelectionOmitsSingleFileAndShareActionsFromMore() {
+        awaitListing()
+        compose.onNodeWithContentDescription("Select beta.txt").performClick()
+        compose.onNodeWithContentDescription("Select alpha").performClick()
+
+        compose.onNodeWithText("More").performClick()
+        awaitText("Properties")
+        compose.onNodeWithText("Add to archive").assertExists()
+        compose.onNodeWithText("Open").assertDoesNotExist()
+        compose.onNodeWithText("Copy to clipboard").assertDoesNotExist()
+    }
+
+    @Test
+    fun moreCanOpenTheTerminalForASelectionInAFolder() {
+        awaitListing()
+        compose.onNodeWithContentDescription("Select beta.txt").performClick()
+        compose.onNodeWithText("More").performClick()
+        awaitText("Open terminal here")
+        compose.onNodeWithText("Open terminal here").performScrollTo().assertIsEnabled()
     }
 
     @Test

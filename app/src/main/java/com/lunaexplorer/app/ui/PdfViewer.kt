@@ -3,6 +3,7 @@ package com.lunaexplorer.app.ui
 import android.content.ClipData
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -26,22 +27,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.model.Preferences
 import java.io.Closeable
 import java.io.File
 import kotlin.math.sqrt
+import kotlin.math.ceil
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -109,6 +111,31 @@ internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, chec
     }
 
     @Synchronized
+    fun renderTile(index: Int, source: IntSize, region: IntRect, sample: Int, checkActive: () -> Unit): ImageBitmap {
+        check(!closed) { "The PDF has been closed." }
+        checkActive()
+        return renderer.openPage(index).use { page ->
+            val bitmap = Bitmap.createBitmap(ceil(region.width.toFloat() / sample).toInt(),
+                ceil(region.height.toFloat() / sample).toInt(), Bitmap.Config.ARGB_8888)
+            try {
+                bitmap.eraseColor(AndroidColor.WHITE)
+                val matrix = Matrix().apply {
+                    setScale(bitmap.width.toFloat() / region.width * source.width / page.width,
+                        bitmap.height.toFloat() / region.height * source.height / page.height)
+                    postTranslate(-region.left.toFloat() * bitmap.width / region.width,
+                        -region.top.toFloat() * bitmap.height / region.height)
+                }
+                page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                checkActive()
+                bitmap.asImageBitmap()
+            } catch (error: Throwable) {
+                bitmap.recycle()
+                throw error
+            }
+        }
+    }
+
+    @Synchronized
     fun select(index: Int, request: PdfSelectionRequest): PdfTextSelection? {
         check(!closed) { "The PDF has been closed." }
         if (Build.VERSION.SDK_INT < 35) return null
@@ -123,8 +150,6 @@ internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, chec
     }
 }
 
-private data class PdfPageSelectionRequest(val page: Int, val selection: PdfSelectionRequest)
-
 @Composable
 internal fun PdfPages(
     pdf: PdfReadingFile,
@@ -135,14 +160,19 @@ internal fun PdfPages(
     onFullScreenChange: (Boolean) -> Unit = {},
     findOpen: Boolean = false,
     onCloseFind: () -> Unit = {},
+    initialPage: Int = 0,
+    onPageChanged: (Int) -> Unit = {},
 ) {
-    var savedPage by rememberSaveable(pdf) { mutableIntStateOf(0) }
+    var savedPage by rememberSaveable(pdf) { mutableIntStateOf(initialPage) }
     val viewport = remember(pdf, preferences.pdfDirection, preferences.pdfPageLayout) {
         PdfViewportState(pdf.pageSizes, preferences.pdfDirection, preferences.pdfPageLayout, savedPage)
     }
     val currentViewport by rememberUpdatedState(viewport)
     val page = viewport.page
-    LaunchedEffect(page) { savedPage = page }
+    LaunchedEffect(page) {
+        savedPage = page
+        onPageChanged(page)
+    }
     val frames = remember(pdf) { mutableStateMapOf<Int, PdfPageFrame>() }
     val renderLock = remember(pdf) { Mutex() }
     var goTo by remember { mutableStateOf(false) }
@@ -152,15 +182,15 @@ internal fun PdfPages(
     var selectionMessage by remember(pdf) { mutableStateOf<String?>(null) }
     var selectionBusy by remember(pdf) { mutableStateOf(false) }
     var pageText by remember(pdf) { mutableStateOf<Pair<Int, PdfPageFrame>?>(null) }
-    var requestSerial by remember(pdf) { mutableLongStateOf(0L) }
-    val selectionRequests = remember(pdf) { MutableStateFlow<PdfPageSelectionRequest?>(null) }
+    val selectionRequests = remember(pdf) { PdfSelectionRequests() }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var query by remember(pdf, findOpen) { mutableStateOf("") }
     val term = query
     val find = remember(pdf, findOpen, term) { PdfFindResults(term.isNotBlank()) }
     fun clearSelection() {
-        selectionRequests.value = null
+        selectionRequests.clear()
+        selectionBusy = false
         selection = null
         selectionPage = null
         selectionMessage = null
@@ -211,33 +241,30 @@ internal fun PdfPages(
         }
     }
     fun requestSelection(index: Int, start: PdfTextBoundary, end: PdfTextBoundary, clear: Boolean = false) {
-        if (fullScreen) onFullScreenChange(false)
-        if (clear || selectionPage != index) selection = null
+        val restart = clear || selectionPage != index
+        if (!selectionRequests.request(index, start, end, restart)) return
+        if (restart) selection = null
         selectionPage = index
         selectionMessage = null
-        selectionRequests.value = PdfPageSelectionRequest(index, PdfSelectionRequest(start, end, ++requestSerial))
+        selectionBusy = true
     }
     LaunchedEffect(viewport, page) {
         if (selectionPage != null && selectionPage !in frames) clearSelection()
     }
     LaunchedEffect(pdf, selectionRequests) {
-        selectionRequests.collectLatest { request ->
-            if (request == null) return@collectLatest
-            selectionBusy = true
-            try {
-                val selected = withContext(Dispatchers.IO) {
-                    renderLock.withLock { ensureActive(); pdf.select(request.page, request.selection) }
+        selectionRequests.collect(
+            select = { index, range -> withContext(Dispatchers.IO) {
+                renderLock.withLock { ensureActive(); pdf.select(index, range) }
+            } },
+            publish = { result, settled ->
+                result.getOrNull()?.let { selection = it }
+                if (settled) {
+                    selectionBusy = false
+                    selectionMessage = result.exceptionOrNull()?.let { it.message ?: "This text could not be selected." }
+                        ?: "No selectable text here.".takeIf { selection == null }
                 }
-                if (selectionRequests.value != request) return@collectLatest
-                selection = selected
-                if (selected == null) selectionMessage = "No selectable text here."
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) {
-                ensureActive()
-                if (selectionRequests.value == request) selectionMessage = error.message ?: "This text could not be selected."
-            }
-            finally { selectionBusy = false }
-        }
+            },
+        )
     }
     Column(modifier.fillMaxWidth()) {
         if (!fullScreen) {
@@ -316,12 +343,28 @@ internal fun PdfPages(
             }
             val frame = frames[index]
             when {
-                frame != null -> PdfSelectablePage(frame.image, index + 1, frame.width, frame.height,
-                    textSelectable = !findOpen && !frame.text.isNullOrBlank(),
-                    selection = selection.takeIf { !findOpen && selectionPage == index },
-                    onSelect = { start, end, clear -> requestSelection(index, start, end, clear) },
-                    displayScale = viewport.zoom, modifier = Modifier.fillMaxSize(),
-                    findMatches = if (findOpen) find.page(index) else emptyList(), currentMatch = find.current)
+                frame != null -> {
+                    val painter = remember(frame.image) { BitmapPainter(frame.image) }
+                    val detail = remember(pdf, index, frame.width, frame.height) {
+                        val scale = minOf(32.0, 131_072.0 / maxOf(frame.width, frame.height))
+                        val size = IntSize((frame.width * scale).toInt().coerceAtLeast(1),
+                            (frame.height * scale).toInt().coerceAtLeast(1))
+                        ZoomImageDetail(size) { region, sample ->
+                            withContext(Dispatchers.IO) {
+                                renderLock.withLock { pdf.renderTile(index, size, region, sample) { ensureActive() } }
+                            }
+                        }
+                    }
+                    PdfSelectablePage(frame.image, index + 1, frame.width, frame.height,
+                        textSelectable = !findOpen && !frame.text.isNullOrBlank(),
+                        selection = selection.takeIf { !findOpen && selectionPage == index },
+                        onSelect = { start, end, clear -> requestSelection(index, start, end, clear) },
+                        displayScale = viewport.zoom, modifier = Modifier.fillMaxSize(),
+                        findMatches = if (findOpen) find.page(index) else emptyList(), currentMatch = find.current,
+                        selectionPending = selectionBusy && selectionPage == index,
+                        onSelectionGestureEnd = { if (fullScreen) onFullScreenChange(false) },
+                        imageContent = { ZoomImageSurface(painter, "Page ${index + 1}", detail, viewport.imageViewport(index), fillCanvas = true) })
+                }
                 else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     if (failure != null) Text(failure!!, color = Color.White, modifier = Modifier.padding(24.dp))
                     else CircularProgressIndicator()

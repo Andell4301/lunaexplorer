@@ -8,14 +8,12 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.ArrowForward
-import androidx.compose.material.icons.automirrored.outlined.NoteAdd
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -43,9 +41,8 @@ internal fun PathBar(
     onGoToPath: () -> Unit,
     onSystemBrowser: () -> Unit,
     onBack: (() -> Unit)? = null,
+    selectionMenu: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
 ) {
-    var menu by remember { mutableStateOf(false) }
-    var pathMenu by remember { mutableStateOf(false) }
     var vaultFolder by remember { mutableStateOf<Pair<Entry, Boolean>?>(null) }
     vaultFolder?.let { (entry, cryptomator) ->
         FileVaultDialog(entry, viewModel, cryptomator = cryptomator) { vaultFolder = null }
@@ -58,9 +55,12 @@ internal fun PathBar(
     val browsing = state.screen == Screen.BROWSER
     val folder = browsing && state.view is View.Folder
     val category = (state.view as? View.Category)?.category
-    val volume = (state.view as? View.Search)?.root ?: state.location?.ref
+    val search = state.view as? View.Search
+    val volume = search?.root ?: state.location?.ref
     val vault = volume?.takeIf { browsing && category == null && it.isVaultEntry }
-    var importing by remember(vault) { mutableStateOf(false) }
+    val selection = if (browsing && selectionMenu != null) state.selected else emptySet()
+    var pathMenu by remember(state.activeTabId, state.screen, state.location?.ref, search?.filter, category) { mutableStateOf(false) }
+    var importing by remember(vault, folder) { mutableStateOf(false) }
     if (importing && vault != null && folder) {
         VaultImportChooser(viewModel, state.preferences.showHidden, vault, onDismiss = { importing = false }) { files ->
             importing = false
@@ -151,9 +151,8 @@ internal fun PathBar(
                             leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
                             onClick = { pathMenu = false; onPinPath() })
                     }
-                    DropdownMenuItem(text = { Text("Properties") },
+                    if (state.directory != null) DropdownMenuItem(text = { Text("Properties") },
                         leadingIcon = { Icon(Icons.Outlined.Info, null) },
-                        enabled = state.directory != null,
                         onClick = { pathMenu = false; onProperties() })
                 }
             }
@@ -168,134 +167,134 @@ internal fun PathBar(
             ToolIcon(Icons.Outlined.Search,
                 if (state.screen == Screen.HOME) "Search storage" else "Search this folder",
                 enabled = searchable, onClick = onSearch)
-            Box {
-                ToolIcon(Icons.Outlined.MoreVert, if (browsing) "Folder actions" else "Page actions", onClick = { menu = true })
-                FastDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    if (folder && viewModel.canPinShortcut()) {
-                        DropdownMenuItem(text = { Text("Pin to home screen") },
-                            leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
-                            onClick = { menu = false; viewModel.pinCurrentFolder() })
-                    }
-                    if (browsing) {
-                        DropdownMenuItem(text = { Text(if (folder) "Filter this folder" else "Filter files") },
-                            leadingIcon = { Icon(Icons.Outlined.FilterAlt, null) },
-                            onClick = { menu = false; onFilter() })
-                        DropdownMenuItem(text = { Text("View and sort") },
-                            leadingIcon = { Icon(Icons.Outlined.Tune, null) },
-                            onClick = { menu = false; onView() })
-                    }
-                    if (folder && Capability.CREATE in state.directory?.capabilities.orEmpty() && !state.searchActive) {
-                        DropdownMenuItem(text = { Text("New folder") },
-                            leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, null) },
-                            onClick = { menu = false; onCreate() })
-                        DropdownMenuItem(text = { Text("New file") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.NoteAdd, null) },
-                            onClick = { menu = false; onNewFile() })
-                    }
-                    if (browsing) {
-                        DropdownMenuItem(text = { Text("Select all") },
-                            leadingIcon = { Icon(Icons.Outlined.SelectAll, null) },
-                            enabled = state.entries.isNotEmpty(), onClick = { menu = false; viewModel.selectAll() })
-                    }
-                    if (folder) {
-                        DropdownMenuItem(
-                            text = { Text(if (state.preferences.showHidden) "Hide hidden files" else "Show hidden files") },
-                            leadingIcon = {
-                                Icon(if (state.preferences.showHidden) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, null)
-                            },
-                            onClick = {
-                                menu = false
-                                viewModel.setPreferences(state.preferences.copy(showHidden = !state.preferences.showHidden))
-                            })
-                    }
-                    if (browsing) HorizontalDivider()
-                    val canBookmarkVault = volume?.isVaultEntry == true && viewModel.bookmarks.vaultProposal(volume) != null
-                    DropdownMenuItem(
-                        text = { Text(if (state.proposesVaultRoot && canBookmarkVault) "Bookmark vault" else "Bookmark") },
-                        leadingIcon = { Icon(Icons.Outlined.BookmarkAdd, null) },
-                        enabled = state.location != null || state.screen != Screen.BROWSER,
-                        onClick = { menu = false; onAddBookmarkPath() })
-                    DropdownMenuItem(text = { Text("New tab") }, leadingIcon = { Icon(Icons.Outlined.Add, null) },
-                        enabled = state.location != null, onClick = { menu = false; viewModel.newTab() })
-                    if (browsing) {
-                        DropdownMenuItem(text = { Text("Forward") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.ArrowForward, null) },
-                            enabled = tab != null && tab.index < tab.history.lastIndex,
-                            onClick = { menu = false; viewModel.forward() })
-                        DropdownMenuItem(text = { Text("Refresh") }, leadingIcon = { Icon(Icons.Outlined.Refresh, null) },
-                            onClick = { menu = false; viewModel.refresh() })
-                    }
-                    if (folder) {
-                        HorizontalDivider()
-                        val directory = state.directory
-                        if (volume?.isVaultEntry == true) {
-                            if (directory?.ref == volume && Capability.CREATE in directory.capabilities) {
-                                DropdownMenuItem(text = { Text("Import files and folders…") },
-                                    leadingIcon = { Icon(Icons.Outlined.FileDownload, null) },
-                                    onClick = { menu = false; importing = true })
+            key(state.activeTabId, state.screen, volume, folder, search?.filter, category, selection) {
+                var menu by remember { mutableStateOf(false) }
+                val label = when {
+                    selection.isNotEmpty() -> "Selection actions"
+                    browsing && state.searchActive -> "Results actions"
+                    browsing -> "Folder actions"
+                    else -> "Page actions"
+                }
+                Box {
+                    ToolIcon(Icons.Outlined.MoreVert, label, onClick = { menu = true })
+                    val dismiss = { menu = false }
+                    FastDropdownMenu(expanded = menu, onDismissRequest = dismiss) {
+                        if (selection.isNotEmpty()) {
+                            selectionMenu?.invoke(dismiss)
+                        } else {
+                            val configured = state.preferences.explorerMenus.actions(ExplorerSurface.LOCATION_MENU)
+                            val directory = state.directory.takeIf { folder && it?.ref == volume }
+                            val vaultBookmark = volume?.takeIf { it.isVaultEntry }?.let(viewModel.bookmarks::vaultProposal)
+                            val path = state.directoryPath
+                            val hasRows = state.entries.isNotEmpty() && (!folder || state.listingRef == volume)
+                            val canCreate = Capability.CREATE in directory?.capabilities.orEmpty()
+                            val create = buildList {
+                                if (canCreate) {
+                                    add(PathMenuAction(ExplorerAction.NEW_FOLDER, onClick = onCreate))
+                                    add(PathMenuAction(ExplorerAction.NEW_FILE, onClick = onNewFile))
+                                    if (vault != null) add(PathMenuAction(ExplorerAction.IMPORT_VAULT) {
+                                        importing = true
+                                    })
+                                }
                             }
-                            DropdownMenuItem(text = { Text("Vault thumbnails") },
-                                leadingIcon = { Icon(Icons.Outlined.Image, null) },
-                                onClick = { menu = false; thumbnailVault = volume.provider })
-                            if (state.preferences.blockVaultScreenshots) {
+                            val listing = buildList {
+                                if (browsing) {
+                                    if (hasRows || state.filter.isNotEmpty()) add(PathMenuAction(ExplorerAction.FILTER,
+                                        label = if (folder) "Filter this folder" else "Filter files", onClick = onFilter))
+                                    add(PathMenuAction(ExplorerAction.VIEW_SORT, onClick = onView))
+                                    if (folder) {
+                                        val hidden = state.preferences.showHidden
+                                        add(PathMenuAction(ExplorerAction.HIDDEN_FILES,
+                                            icon = if (hidden) Icons.Outlined.VisibilityOff else ExplorerAction.HIDDEN_FILES.actionIcon,
+                                            label = if (hidden) "Hide hidden files" else "Show hidden files") {
+                                            viewModel.setPreferences(state.preferences.copy(showHidden = !hidden))
+                                        })
+                                    }
+                                    if (hasRows) add(PathMenuAction(ExplorerAction.SELECT_ALL, onClick = viewModel::selectAll))
+                                    if (state.view != null || state.location != null) {
+                                        add(PathMenuAction(ExplorerAction.REFRESH, onClick = viewModel::refresh))
+                                    }
+                                }
+                            }
+                            val navigation = buildList {
+                                if (browsing && tab != null && tab.index < tab.history.lastIndex) {
+                                    add(PathMenuAction(ExplorerAction.FORWARD, onClick = viewModel::forward))
+                                }
+                                if (folder || !browsing) add(PathMenuAction(ExplorerAction.BOOKMARK,
+                                    label = if (state.proposesVaultRoot && vaultBookmark != null) "Bookmark vault" else "Bookmark", onClick = onAddBookmarkPath))
+                                if (folder && !path.isNullOrBlank() && viewModel.canPinShortcut()) {
+                                    add(PathMenuAction(ExplorerAction.PIN_HOME, onClick = viewModel::pinCurrentFolder))
+                                }
+                                if (state.location != null) add(PathMenuAction(ExplorerAction.NEW_TAB, onClick = viewModel::newTab))
+                            }
+                            val tools = buildList {
+                                if (directory != null) {
+                                    add(PathMenuAction(ExplorerAction.PROPERTIES, onClick = onProperties))
+                                    if (vault == null && path != null) add(PathMenuAction(ExplorerAction.SYSTEM_FILES, onClick = onSystemBrowser))
+                                    if (viewModel.canOpenTerminalHere()) add(PathMenuAction(ExplorerAction.TERMINAL_HERE) {
+                                        viewModel.showOverlay(Overlay.Terminal(directory.ref, state.selectedEntries))
+                                    })
+                                } else if (!browsing) {
+                                    add(PathMenuAction(ExplorerAction.TERMINAL) { viewModel.showOverlay(Overlay.Terminal()) })
+                                }
+                            }
+                            val vaultActions = if (folder && vault != null) {
                                 val exceptions by viewModel.vaultScreenshotExceptions.collectAsState()
-                                val allowed = volume.provider in exceptions
-                                DropdownMenuItem(text = { Text(if (allowed) "Block screenshots again" else "Allow screenshots temporarily") },
-                                    leadingIcon = { Icon(Icons.Outlined.Screenshot, null) },
-                                    onClick = { menu = false; viewModel.allowVaultScreenshots(volume.provider, !allowed) })
-                            }
-                            DropdownMenuItem(text = { Text("Vault configuration") },
-                                leadingIcon = { Icon(Icons.Outlined.Info, null) },
-                                onClick = { menu = false; configId = volume.provider })
-                            if (!state.proposesVaultRoot && canBookmarkVault) DropdownMenuItem(text = { Text("Bookmark vault") },
-                                leadingIcon = { Icon(Icons.Outlined.BookmarkAdd, null) },
-                                onClick = {
-                                    menu = false
-                                    viewModel.bookmarks.vaultProposal(volume)?.let { viewModel.showOverlay(Overlay.AddBookmark(it)) }
-                                })
-                            DropdownMenuItem(text = { Text("Lock vault") },
-                                leadingIcon = { Icon(Icons.Outlined.Lock, null) },
-                                onClick = { menu = false; viewModel.lockFileVaults(volume.provider) })
-                        } else if (menu && directory != null && directory.ref == volume && viewModel.isLocalFolder(directory.ref)) {
-                            key(directory.ref) {
+                                val allowed = vault.provider in exceptions
+                                buildList {
+                                    add(PathMenuAction(ExplorerAction.VAULT_THUMBNAILS) { thumbnailVault = vault.provider })
+                                    add(PathMenuAction(ExplorerAction.VAULT_CONFIG) { configId = vault.provider })
+                                    if (state.preferences.blockVaultScreenshots) add(PathMenuAction(ExplorerAction.VAULT_SCREENSHOTS,
+                                        label = if (allowed) "Block screenshots again" else "Allow screenshots temporarily") {
+                                        viewModel.allowVaultScreenshots(vault.provider, !allowed)
+                                    })
+                                    if (!state.proposesVaultRoot && vaultBookmark != null) add(PathMenuAction(ExplorerAction.BOOKMARK_VAULT) { viewModel.showOverlay(Overlay.AddBookmark(vaultBookmark)) })
+                                    add(PathMenuAction(ExplorerAction.LOCK_VAULT) { viewModel.lockFileVaults(vault.provider) })
+                                }
+                            } else if (menu && directory != null && viewModel.isLocalFolder(directory.ref) &&
+                                (ExplorerAction.GOCRYPTFS_VAULT in configured || ExplorerAction.CRYPTOMATOR_VAULT in configured)) {
                                 val action by produceState<FileVaultAction?>(null, directory, state.refreshing) {
                                     value = viewModel.fileVaultAction(directory.ref)
                                 }
-                                if (action == FileVaultAction.CREATE || action == FileVaultAction.UNLOCK)
-                                    DropdownMenuItem(text = { Text("gocryptfs vault…") },
-                                        leadingIcon = { Icon(Icons.Outlined.LockOpen, null) },
-                                        onClick = { menu = false; vaultFolder = directory to false })
-                                if (action == FileVaultAction.CREATE || action == FileVaultAction.CRYPTOMATOR_UNLOCK)
-                                    DropdownMenuItem(text = { Text("Cryptomator vault…") },
-                                        leadingIcon = { Icon(Icons.Outlined.LockOpen, null) },
-                                        onClick = { menu = false; vaultFolder = directory to true })
-                            }
+                                buildList {
+                                    if (action == FileVaultAction.CREATE || action == FileVaultAction.UNLOCK) {
+                                        add(PathMenuAction(ExplorerAction.GOCRYPTFS_VAULT) { vaultFolder = directory to false })
+                                    }
+                                    if (action == FileVaultAction.CREATE || action == FileVaultAction.CRYPTOMATOR_UNLOCK) {
+                                        add(PathMenuAction(ExplorerAction.CRYPTOMATOR_VAULT) { vaultFolder = directory to true })
+                                    }
+                                }
+                            } else emptyList()
+                            PathMenuGroups(listOf(create, listing, navigation, tools, vaultActions), configured, dismiss)
                         }
-                        DropdownMenuItem(text = { Text("Properties") }, leadingIcon = { Icon(Icons.Outlined.Info, null) },
-                            enabled = state.directory != null, onClick = { menu = false; onProperties() })
-                        if (volume?.isVaultEntry != true) DropdownMenuItem(text = { Text("Open in system files app") },
-                            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) },
-                            onClick = { menu = false; onSystemBrowser() })
-                    }
-                    if (!folder) {
-                        HorizontalDivider()
-                        DropdownMenuItem(text = { Text("Terminal") },
-                            leadingIcon = { Icon(Icons.Outlined.Terminal, null) },
-                            onClick = { menu = false; viewModel.showOverlay(Overlay.Terminal()) })
-                    }
-                    if (folder && viewModel.canOpenTerminalHere()) {
-                        HorizontalDivider()
-                        DropdownMenuItem(text = { Text("Open terminal here") },
-                            leadingIcon = { Icon(Icons.Outlined.Terminal, null) },
-                            onClick = {
-                                menu = false
-                                viewModel.showOverlay(Overlay.Terminal(state.directory?.ref, state.selectedEntries))
-                            })
                     }
                 }
             }
         }
         if (vault != null) VaultScreenshotStatus(vault.provider, Modifier.fillMaxWidth())
+    }
+}
+
+private data class PathMenuAction(
+    val id: ExplorerAction,
+    val icon: ImageVector = id.actionIcon,
+    val label: String = id.label,
+    val onClick: () -> Unit,
+)
+
+@Composable
+private fun PathMenuGroups(groups: List<List<PathMenuAction>>, configured: List<ExplorerAction>, dismiss: () -> Unit) {
+    val available = groups.flatMapIndexed { index, group -> group.map { it.id to (index to it) } }.toMap()
+    val visible = configured.mapNotNull(available::get)
+    if (visible.isEmpty()) {
+        DropdownMenuItem(text = { Text("No actions here") }, enabled = false, onClick = {})
+    }
+    var previousGroup = -1
+    for ((group, action) in visible) {
+        if (previousGroup >= 0 && group != previousGroup) HorizontalDivider()
+        previousGroup = group
+        DropdownMenuItem(text = { Text(action.label) }, leadingIcon = { Icon(action.icon, null) },
+            onClick = { dismiss(); action.onClick() })
     }
 }
 

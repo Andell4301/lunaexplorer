@@ -159,6 +159,7 @@ data class Preferences(
     val sidebarCategories: List<MediaCategory> = MediaCategory.entries,
     val sidebarRecentCount: Int = 4,
     val requestEmojiFontOnStartup: Boolean = false,
+    val explorerMenus: ExplorerMenus = ExplorerMenus(),
 ) {
     fun thumbnailsOn(provider: String): NetworkThumbnails = networkThumbnails.on(provider)
 

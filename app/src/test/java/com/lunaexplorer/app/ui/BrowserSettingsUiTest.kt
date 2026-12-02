@@ -155,7 +155,8 @@ class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
                 compose.onNodeWithText("Unlock").performScrollTo().performClick()
             }
             fun awaitMissingFile(after: Int) = awaitCondition("Missing WebDAV vault file", 15_000) {
-                server.requests.size > after && compose.onAllNodesWithText("404", substring = true).fetchSemanticsNodes().isNotEmpty()
+                server.requests.size > after &&
+                    compose.onAllNodesWithText("HTTP 404", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
             unlock()
             awaitText("Remember approval")

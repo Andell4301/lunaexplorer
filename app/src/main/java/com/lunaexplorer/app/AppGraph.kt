@@ -10,6 +10,7 @@ import com.lunaexplorer.app.storage.ApkInstaller
 import com.lunaexplorer.app.storage.AppInventory
 import com.lunaexplorer.app.storage.CredentialVault
 import com.lunaexplorer.app.storage.ClipFiles
+import com.lunaexplorer.app.storage.MetadataShareFiles
 import com.lunaexplorer.app.storage.RemoteFailure
 import com.lunaexplorer.app.storage.DeviceStorage
 import com.lunaexplorer.app.storage.FileInspector
@@ -69,6 +70,7 @@ import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.RecycleBin
 import com.lunaexplorer.core.SearchEngine
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.VAULT_PROVIDER_PREFIX
 import com.lunaexplorer.core.sweepArchiveStaging
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -133,9 +135,10 @@ class AppGraph(
     private val assistedLocal = AssistedLocalProvider(local, application.packageName) { shizuku.files }
     internal val clipFiles = ClipFiles(File(application.filesDir, "video-clips"), probe)
     internal val vaultSubtitleInputs = VaultSubtitleInputs { it in fileVaults.unlocked.value }
+    internal val vaultImageInputs = MemoryOperationInputs("${VAULT_PROVIDER_PREFIX}image-inputs", "Image") { it in fileVaults.unlocked.value }
     internal val settingsExportInputs = MemoryOperationInputs("settings-export-inputs", "Settings")
     val providers: ProviderRegistry = ProviderRegistry(listOf(assistedLocal, saf, insideArchives, smb, b2, ftp, sftp, incoming,
-        clipFiles.provider, vaultSubtitleInputs, settingsExportInputs))
+        clipFiles.provider, vaultSubtitleInputs, vaultImageInputs, settingsExportInputs))
 
     /** Whether Android closes [ref] to file managers (Android/data and Android/obb since Android 11). */
     fun closedToApps(ref: NodeRef): Boolean = assistedLocal.closes(ref)
@@ -145,11 +148,14 @@ class AppGraph(
     val queue = OperationQueue(application, database) {
         incoming.discardFinishedCopies(database::pendingSources)
         vaultSubtitleInputs.discardFinished(database::pendingSources)
+        vaultImageInputs.discardFinished(database::pendingSources)
         settingsExportInputs.discardFinished(database::pendingSources)
     }
     internal val vaultShares = VaultShares(application, providers)
+    internal val metadataShares = MetadataShareFiles(application)
     val fileVaults: FileVaults = FileVaults(providers, { id ->
         vaultSubtitleInputs.revoke(id)
+        vaultImageInputs.revoke(id)
         vaultShares.revokeMount(id)
         queue.closeVault(id)
     }, VaultNotifications(application)::post,

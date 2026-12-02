@@ -1,0 +1,249 @@
+package com.lunaexplorer.app.storage
+
+import android.content.Context
+import com.artifex.mupdf.fitz.Document
+import com.artifex.mupdf.fitz.Font
+import com.artifex.mupdf.fitz.PDFDocument
+import com.artifex.mupdf.fitz.PDFObject
+import com.artifex.mupdf.fitz.PDFPage
+import com.artifex.mupdf.fitz.Point
+import com.artifex.mupdf.fitz.SeekableStream
+import com.googlecode.tesseract.android.TessBaseAPI
+import java.io.Closeable
+import java.io.File
+import java.math.BigDecimal
+import java.math.RoundingMode
+import kotlin.math.roundToInt
+
+internal data class PdfOcrWord(val text: String, val bounds: PdfEditBounds)
+internal data class PdfOcrResult(val text: String, val words: List<PdfOcrWord>)
+
+internal class PdfOcr(context: Context) : Closeable {
+    private val engine = TessBaseAPI()
+    private var closed = false
+
+    init {
+        try {
+            engine.setDebug(false)
+            check(engine.init(installOcrModel(context).absolutePath, "eng", TessBaseAPI.OEM_LSTM_ONLY,
+                mapOf("debug_file" to "/dev/null"))) { "Could not load the OCR language model." }
+            engine.pageSegMode = TessBaseAPI.PageSegMode.PSM_AUTO
+        } catch (error: Throwable) {
+            engine.recycle()
+            throw error
+        }
+    }
+
+    @Synchronized
+    fun recognize(file: PdfEditFile, page: Int, checkActive: () -> Unit = {}): PdfOcrResult {
+        check(!closed) { "OCR has closed." }
+        require(file.canCopyText) { "This PDF restricts text copying." }
+        checkActive()
+        val image = file.render(page, maxSide = 3200, checkActive = checkActive)
+        try {
+            engine.setImage(image)
+            val dpi = (72f * image.width / file.info.pages[page].width).roundToInt().coerceIn(70, 2400)
+            engine.setVariable("user_defined_dpi", dpi.toString())
+            val text = engine.getUTF8Text().orEmpty()
+            checkActive()
+            if (text.isBlank()) return PdfOcrResult(text, emptyList())
+            val words = buildList {
+                val iterator = engine.resultIterator ?: return@buildList
+                try {
+                    iterator.begin()
+                    val word = TessBaseAPI.PageIteratorLevel.RIL_WORD
+                    do {
+                        checkActive()
+                        val value = iterator.getUTF8Text(word).orEmpty()
+                        if (value.isBlank()) continue
+                        val box = iterator.getBoundingBox(word) ?: continue
+                        if (box.size < 4) continue
+                        val bounds = PdfEditBounds(
+                            box[0].coerceIn(0, image.width).toFloat() / image.width,
+                            box[1].coerceIn(0, image.height).toFloat() / image.height,
+                            box[2].coerceIn(0, image.width).toFloat() / image.width,
+                            box[3].coerceIn(0, image.height).toFloat() / image.height,
+                        )
+                        if (bounds.right > bounds.left && bounds.bottom > bounds.top) add(PdfOcrWord(value, bounds))
+                    } while (iterator.next(word))
+                } finally {
+                    iterator.delete()
+                }
+            }
+            return PdfOcrResult(text, words)
+        } finally {
+            try { engine.clear() } finally { image.recycle() }
+        }
+    }
+
+    @Synchronized
+    fun writeSearchablePdf(source: PdfEditSource, reader: PdfEditFile, output: PdfEditOutput, password: String?,
+        checkActive: () -> Unit, onPage: (Int, Int) -> Unit,
+    ) {
+        check(!closed) { "OCR has closed." }
+        checkActive()
+        source.openDescriptor().use { descriptor ->
+            val pdf = openEditablePdf(PdfEditInput(descriptor, checkActive), password, checkActive)
+            try {
+                val access = PdfEditingAccess.inspect(pdf, checkActive)
+                require(access.reason == null) { access.reason ?: "This PDF restricts editing." }
+                require(pdf.hasPermission(Document.PERMISSION_EDIT) && pdf.hasPermission(Document.PERMISSION_COPY) && reader.canCopyText) {
+                    "This PDF restricts text copying or editing."
+                }
+                val pageCount = pdf.countPages()
+                require(pageCount == reader.info.pages.size) { "The PDF has changed." }
+                val recognized = mutableListOf<Int>()
+                val helvetica = Font("Helvetica")
+                try {
+                    pdf.newHelveticaResource().usePdfObject { font ->
+                        for (index in 0 until pageCount) {
+                            checkActive()
+                            onPage(index + 1, pageCount)
+                            if (pdf.withPdfPage(index) { it.hasOcrText() }) continue
+                            val words = recognize(reader, index, checkActive).words
+                            if (words.isEmpty()) continue
+                            pdf.withPdfPage(index) { page -> page.appendOcrText(pdf, font, helvetica, words, checkActive) }
+                            recognized += index
+                        }
+                    }
+                } finally { helvetica.destroy() }
+                require(recognized.isNotEmpty()) { "No new text was recognized." }
+                verifyOcrOutput(pdf, output, password, pageCount, recognized, checkActive)
+            } finally { pdf.destroy() }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        if (closed) return
+        closed = true
+        engine.recycle()
+    }
+}
+
+private val ocrInstallLock = Any()
+
+private fun installOcrModel(context: Context): File = synchronized(ocrInstallLock) {
+    val root = File(context.noBackupFilesDir, "pdf-ocr-v1")
+    val folder = File(root, "tessdata")
+    check(folder.isDirectory || folder.mkdirs()) { "Could not set up OCR storage." }
+    val model = File(folder, "eng.traineddata")
+    if (!model.isFile || model.length() == 0L) {
+        val temporary = File.createTempFile("eng-", ".model", folder)
+        try {
+            context.assets.open("ocr/eng.traineddata").use { input -> temporary.outputStream().use { input.copyTo(it) } }
+            check(temporary.renameTo(model)) { "Could not install the OCR language model." }
+        } finally { temporary.delete() }
+    }
+    root
+}
+
+private fun PDFPage.hasOcrText(): Boolean {
+    val text = toStructuredText()
+    try { return text.asText().isNotBlank() } finally { text.destroy() }
+}
+
+internal fun PDFDocument.newHelveticaResource(): PDFObject = newDictionary().usePdfObject { dictionary ->
+    for ((key, value) in listOf("Type" to "Font", "Subtype" to "Type1", "BaseFont" to "Helvetica", "Encoding" to "WinAnsiEncoding")) {
+        newName(value).usePdfObject { dictionary.put(key, it) }
+    }
+    createIndirectPdfObject(dictionary)
+}
+
+internal fun PDFObject.copyDictionaryInto(destination: PDFObject) {
+    if (isNull) return
+    require(isDictionary) { "Invalid PDF page resources." }
+    for (key in this) key.usePdfObject { name -> get(name).usePdfObject { destination.put(name, it) } }
+}
+
+private fun PDFPage.appendOcrText(pdf: PDFDocument, font: PDFObject, helvetica: Font, words: List<PdfOcrWord>,
+    checkActive: () -> Unit,
+) = `object`.usePdfObject { page ->
+    val fontName = pdf.newDictionary().usePdfObject { resources ->
+        page.getInheritable("Resources").usePdfObject { it.copyDictionaryInto(resources) }
+        pdf.newDictionary().usePdfObject { fonts ->
+            resources.get("Font").usePdfObject { it.copyDictionaryInto(fonts) }
+            var name = "LunaOCR"
+            while (!fonts.get(name).usePdfObject { it.isNull }) {
+                checkActive()
+                name += "_"
+                require(name.length < 128) { "Could not name the OCR font." }
+            }
+            fonts.put(name, font)
+            resources.put("Font", fonts)
+            page.put("Resources", resources)
+            name
+        }
+    }
+    val text = ocrTextStream(fontName, helvetica, words, checkActive)
+    page.get("Contents").usePdfObject { previous ->
+        if (previous.isNull) {
+            pdf.addStream(text).usePdfObject { page.put("Contents", it) }
+        } else pdf.newArray().usePdfObject { streams ->
+            // Place the text before the existing streams so it uses the page's initial graphics state.
+            pdf.addStream(text).usePdfObject(streams::appendPdfObject)
+            if (previous.isArray) {
+                for (stream in previous) stream.usePdfObject(streams::appendPdfObject)
+            } else streams.appendPdfObject(previous)
+            page.put("Contents", streams)
+        }
+    }
+}
+
+private val ocrCharset = charset("windows-1252")
+
+private fun PDFPage.ocrTextStream(fontName: String, helvetica: Font, words: List<PdfOcrWord>,
+    checkActive: () -> Unit,
+): String {
+    val inverse = transform.invert()
+    val crop = bounds
+    val width = crop.x1 - crop.x0
+    val height = crop.y1 - crop.y0
+    return buildString {
+        append("q\nBT\n/").append(fontName).append(" 1 Tf\n3 Tr\n")
+        for (word in words) {
+            checkActive()
+            val box = word.bounds
+            val data = word.text.toByteArray(ocrCharset)
+            val glyphWidth = String(data, ocrCharset).sumOf { c ->
+                helvetica.advanceGlyph(helvetica.encodeCharacter(c.code), false).toDouble()
+            }
+            if (!glyphWidth.isFinite() || glyphWidth <= 0.0) continue
+            val left = crop.x0 + box.left * width
+            val fontHeight = (box.bottom - box.top) * height
+            val baseline = crop.y0 + box.bottom * height - fontHeight * .18f
+            val unitWidth = ((box.right - box.left) * width / glyphWidth).toFloat()
+            val origin = Point(left, baseline).transform(inverse)
+            val x = Point(left + unitWidth, baseline).transform(inverse)
+            val y = Point(left, baseline - fontHeight).transform(inverse)
+            for (part in listOf(x.x - origin.x, x.y - origin.y, y.x - origin.x, y.y - origin.y, origin.x, origin.y)) {
+                require(part.isFinite()) { "Invalid OCR text position." }
+                append(BigDecimal.valueOf(part.toDouble()).setScale(5, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()).append(' ')
+            }
+            append("Tm\n<").append(data.toHexString()).append("> Tj\n")
+        }
+        append("ET\nQ\n")
+    }
+}
+
+private fun verifyOcrOutput(pdf: PDFDocument, output: PdfEditOutput, password: String?, pageCount: Int,
+    recognized: List<Int>, checkActive: () -> Unit,
+) {
+    output.checkActive = checkActive
+    try {
+        output.seek(0, SeekableStream.SEEK_SET)
+        output.truncate()
+        pdf.save(output, "compress,garbage=compact,encrypt=keep")
+        checkActive()
+        output.seek(0, SeekableStream.SEEK_SET)
+        val verified = openEditablePdf(output, password, checkActive)
+        try {
+            check(verified.countPages() == pageCount && verified.isUnencryptedPDF == pdf.isUnencryptedPDF &&
+                !verified.wasRepaired() && recognized.all { page ->
+                    checkActive()
+                    verified.withPdfPage(page) { it.hasOcrText() }
+                }) { "Could not verify recognized text in the PDF." }
+        } finally { verified.destroy() }
+        checkActive()
+    } finally { output.checkActive = {} }
+}

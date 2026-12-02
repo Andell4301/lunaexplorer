@@ -33,8 +33,8 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 22
-        versionName = "1.11.0"
+        versionCode = 23
+        versionName = "1.12.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
@@ -96,6 +96,7 @@ dependencies {
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("com.github.termux.termux-app:terminal-view:v0.118.3")
     implementation("com.artifex.mupdf:fitz:1.28.5")
+    implementation("cz.adaptech.tesseract4android:tesseract4android:4.9.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.3")
     implementation("androidx.work:work-runtime-ktx:2.10.4")
@@ -303,12 +304,57 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         }
         val documentMethods = listOf(
             Triple("Context", "initNative", "()I"),
+            Triple("Context\$Log", "error", "(Ljava/lang/String;)V"),
+            Triple("Context\$Log", "warning", "(Ljava/lang/String;)V"),
             Triple("Document", "layout", "(FFF)V"),
             Triple("SeekableInputStream", "read", "([B)I"),
+            Triple("SeekableOutputStream", "write", "([BII)V"),
+            Triple("SeekableOutputStream", "truncate", "()V"),
+            Triple("SeekableStream", "seek", "(JI)J"),
+            Triple("SeekableStream", "position", "()J"),
             Triple("Link", "getURI", "()Ljava/lang/String;"),
         )
         require(documentMethods.all { (cls, name, sig) -> hasMethod("Lcom/artifex/mupdf/fitz/$cls;", name, sig) }) {
             "Release DEX is missing MuPDF JNI entry points"
+        }
+        val pdfStreamCallbacks = listOf("PdfEditInput", "PdfEditOutput").flatMap { type ->
+            listOf(Triple(type, "read", "([B)I"), Triple(type, "seek", "(JI)J"), Triple(type, "position", "()J"))
+        } + listOf(Triple("PdfEditOutput", "write", "([BII)V"), Triple("PdfEditOutput", "truncate", "()V"),
+            Triple("PdfEditQuietLog", "error", "(Ljava/lang/String;)V"), Triple("PdfEditQuietLog", "warning", "(Ljava/lang/String;)V"))
+        require(pdfStreamCallbacks.all { (cls, name, sig) -> hasMethod("Lcom/lunaexplorer/app/storage/$cls;", name, sig) }) {
+            "Release DEX is missing PDF editing JNI callbacks"
+        }
+        // Fitz 1.28.5 has missing, crashing, and ownership-unsafe JNI bindings.
+        val unsafeFitzCalls = listOf(
+            "PDFDocument;.setPageTreeCache:",
+            "PDFAnnotation;.setRichDefaults:",
+            "PDFAnnotation;.setLineCaptionOffset:",
+            "PDFWidget;.incrementalChangesSinceSigning:",
+            "PDFDocument;.wasPureXFA:",
+            "PDFDocument;.addObject:",
+            "PDFObject;.push:(Lcom/artifex/mupdf/fitz/PDFObject;)V",
+        )
+        val unsafeInvocations = mutableSetOf<String>()
+        dexes.forEach { dex ->
+            val process = ProcessBuilder(dexdump.absolutePath, "-d", dex.absolutePath).redirectErrorStream(true).start()
+            process.inputStream.bufferedReader(Charsets.ISO_8859_1).forEachLine { line ->
+                if ("invoke-" in line && "Lcom/artifex/mupdf/fitz/" in line) {
+                    unsafeFitzCalls.filterTo(unsafeInvocations) { it in line }
+                }
+            }
+            check(process.waitFor() == 0) { "dexdump failed for $dex" }
+        }
+        require(unsafeInvocations.isEmpty()) { "Release invokes unsafe Fitz JNI methods: $unsafeInvocations" }
+        val ocrBindings = listOf(
+            Triple("tesseract/android/TessBaseAPI", "nativeClassInit", "()V"),
+            Triple("tesseract/android/TessBaseAPI", "onProgressValues", "(IIIIIIIII)V"),
+            Triple("tesseract/android/TessBaseAPI", "nativeInitParams", "(JLjava/lang/String;Ljava/lang/String;I[Ljava/lang/String;[Ljava/lang/String;)Z"),
+            Triple("tesseract/android/TessBaseAPI", "nativeGetResultIterator", "(J)J"),
+            Triple("tesseract/android/ResultIterator", "nativeGetUTF8Text", "(JI)Ljava/lang/String;"),
+            Triple("leptonica/android/ReadFile", "nativeReadBitmap", "(Landroid/graphics/Bitmap;)J"),
+        )
+        require(ocrBindings.all { (cls, name, sig) -> hasMethod("Lcom/googlecode/$cls;", name, sig) }) {
+            "Release DEX is missing OCR JNI bindings"
         }
         val fields = mapOf(
             "Lorg/cryptomator/cryptolib/common/MasterkeyFile;" to "encMasterKey",

@@ -43,7 +43,7 @@ internal fun NetworkSettings(state: BrowserState, onKind: (NetworkKind) -> Unit)
 
 @Composable
 internal fun SmbSettings(state: BrowserState, onChange: (Preferences) -> Unit, onCredentials: () -> Unit, onEdit: (SmbAccount, Boolean) -> Unit) {
-    SectionHeading("Servers")
+    SettingsSectionHeading("Servers", divider = false)
     if (state.smbAccounts.isEmpty()) {
         Text("Folders on other machines, reached over the network as if they were here. " +
             "A server's top level is every share it has; name one share instead to make that the root.",
@@ -59,7 +59,7 @@ internal fun SmbSettings(state: BrowserState, onChange: (Preferences) -> Unit, o
     Spacer(Modifier.height(6.dp))
     OutlinedButton(onClick = { onEdit(SmbAccount(name = "", host = ""), true) }) { Text("Add an SMB server") }
 
-    SettingsLink("Credential vault", "SMB passwords", onCredentials)
+    SettingsLink("Credential vault", "SMB passwords", onOpen = onCredentials)
     ThumbnailsOn(NetworkKind.SMB, state.preferences, onChange)
 }
 
@@ -67,7 +67,7 @@ internal fun SmbSettings(state: BrowserState, onChange: (Preferences) -> Unit, o
 internal fun B2Settings(state: BrowserState, viewModel: BrowserViewModel, onCredentials: () -> Unit, onEdit: (B2Account, Boolean) -> Unit) {
     val preferences = state.preferences
     val onChange = viewModel::setPreferences
-    SectionHeading("Accounts")
+    SettingsSectionHeading("Accounts", divider = false)
     if (state.b2Accounts.isEmpty()) {
         Text("Backblaze B2 buckets, reached with an application key. An account's top level is every bucket " +
             "the key can see; name one bucket instead to make that the root.",
@@ -77,10 +77,10 @@ internal fun B2Settings(state: BrowserState, viewModel: BrowserViewModel, onCred
     Spacer(Modifier.height(6.dp))
     OutlinedButton(onClick = { onEdit(B2Account(name = "", keyId = ""), true) }) { Text("Add a B2 account") }
 
-    SettingsLink("Credential vault", "B2 application keys", onCredentials)
+    SettingsLink("Credential vault", "B2 application keys", onOpen = onCredentials)
     ThumbnailsOn(NetworkKind.B2, preferences, onChange)
 
-    SectionHeading("Cached lists")
+    SettingsSectionHeading("Cached lists")
     Text("Folder lists are kept on this device until refreshed.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     val cached by viewModel.b2.cachedBytes.collectAsState()
@@ -90,7 +90,7 @@ internal fun B2Settings(state: BrowserState, viewModel: BrowserViewModel, onCred
         Text(if (cached > 0) "Clear cached lists  ·  ${formatBytes(cached)}" else "Clear cached lists")
     }
 
-    SectionHeading("Deleting")
+    SettingsSectionHeading("Deleting")
     VersionedDelete.entries.forEach { choice ->
         ChoiceRow(choice.label, choice == preferences.versionedDelete) {
             onChange(preferences.copy(versionedDelete = choice))
@@ -109,7 +109,7 @@ internal fun TransferSettings(
     onEdit: (TransferAccount, Boolean) -> Unit,
 ) {
     val protocol = if (kind == NetworkKind.FTP) TransferProtocol.FTP else TransferProtocol.SFTP
-    SectionHeading("Servers")
+    SettingsSectionHeading("Servers", divider = false)
     state.transferAccounts.filter { it.protocol == protocol }.forEach { account ->
         SettingsLink(account.name.ifEmpty { account.host }, if (kind == NetworkKind.SSH)
             "${account.username}@${account.host}:${account.port}" else "${account.host}:${account.port}${account.rootPath}") { onEdit(account, false) }
@@ -119,13 +119,13 @@ internal fun TransferSettings(
         onEdit(TransferAccount(name = "", host = "", protocol = protocol,
             port = if (protocol == TransferProtocol.SFTP) 22 else 21), true)
     }) { Text("Add an ${kind.title} server") }
-    SettingsLink("Credential vault", if (kind == NetworkKind.FTP) "FTP passwords" else "Passwords, private keys and passphrases", onCredentials)
+    SettingsLink("Credential vault", if (kind == NetworkKind.FTP) "FTP passwords" else "Passwords, private keys and passphrases", onOpen = onCredentials)
     if (kind != NetworkKind.SSH) ThumbnailsOn(kind, state.preferences, onChange)
 }
 
 @Composable
 private fun ThumbnailsOn(kind: NetworkKind, preferences: Preferences, onChange: (Preferences) -> Unit) {
-    Spacer(Modifier.height(22.dp))
+    SettingsDivider()
     NetworkThumbnailSetting(preferences.thumbnailsOn(kind.id)) { limit ->
         onChange(preferences.copy(networkThumbnails = preferences.networkThumbnails + (kind.id to limit)))
     }

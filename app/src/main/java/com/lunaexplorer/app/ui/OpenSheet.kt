@@ -31,6 +31,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.storage.OpenCandidate
+import com.lunaexplorer.app.storage.isPsd
+import com.lunaexplorer.app.storage.isSvg
 import com.lunaexplorer.core.ArchiveEngine
 import com.lunaexplorer.core.BROWSABLE_ARCHIVE_EXTENSIONS
 import com.lunaexplorer.core.Entry
@@ -197,7 +199,11 @@ internal data class InternalTarget(val key: String, val title: String, val detai
 internal fun internalTargets(entry: Entry, archives: ArchiveEngine? = null): List<Pair<ViewerKind, InternalTarget>> = buildList {
     add(ViewerKind.TEXT to InternalTarget("luna:text", "Text editor", "Edit as text", Icons.Outlined.Description))
     add(ViewerKind.CODE to InternalTarget("luna:code", "Code editor", "Edit with syntax highlighting", Icons.Outlined.Code))
-    add(ViewerKind.IMAGE to InternalTarget("luna:image", "Image viewer", "Show as a picture", Icons.Outlined.ImageIcon))
+    if (isPsd(entry)) {
+        add(ViewerKind.PSD to InternalTarget("luna:psd", "PSD viewer", "", Icons.Outlined.ImageIcon))
+    } else {
+        add(ViewerKind.IMAGE to InternalTarget("luna:image", "Image viewer", "Show as a picture", Icons.Outlined.ImageIcon))
+    }
     add(ViewerKind.MEDIA to InternalTarget("luna:media", "Player", "Play as audio or video", Icons.Outlined.PlayArrow))
     if (!entry.ref.isVaultEntry || Build.VERSION.SDK_INT >= 30) {
         add(ViewerKind.PDF to InternalTarget("luna:pdf", "PDF viewer", "Read PDF pages", Icons.Outlined.PictureAsPdf))
@@ -239,8 +245,10 @@ private fun OpenRow(
         Spacer(Modifier.width(16.dp))
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(detail, style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (detail.isNotEmpty()) {
+                Text(detail, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
         if (highlight) {
             Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, Modifier.size(16.dp),
@@ -252,7 +260,8 @@ private fun OpenRow(
 private fun suits(entry: Entry, kind: ViewerKind, declared: String): Boolean {
     val extension = entry.name.substringAfterLast('.', "").lowercase()
     return when (kind) {
-        ViewerKind.IMAGE -> declared.startsWith("image/")
+        ViewerKind.IMAGE -> declared.startsWith("image/") || isSvg(entry) || isEditablePhoto(entry)
+        ViewerKind.PSD -> isPsd(entry, declared)
         ViewerKind.MEDIA -> declared.startsWith("audio/") || declared.startsWith("video/")
         ViewerKind.PDF -> declared == "application/pdf" || extension == "pdf"
         ViewerKind.DOCUMENT -> extension in setOf("epub", "docx", "pptx") || declared in setOf(

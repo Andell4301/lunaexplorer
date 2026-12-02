@@ -114,3 +114,10 @@
 
 # MuPDF initializes its Java wrappers, fields and stream callbacks by name from JNI.
 -keep class com.artifex.mupdf.fitz.** { *; }
+-keep class com.lunaexplorer.app.storage.PdfEditInput { public <methods>; }
+-keep class com.lunaexplorer.app.storage.PdfEditOutput { public <methods>; }
+-keep class com.lunaexplorer.app.storage.PdfEditQuietLog { public <methods>; }
+
+# Tesseract and Leptonica resolve their Android bridge classes and callbacks through JNI.
+-keep class com.googlecode.tesseract.android.** { *; }
+-keep class com.googlecode.leptonica.android.** { *; }

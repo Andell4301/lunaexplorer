@@ -222,6 +222,8 @@ internal class PdfViewportState(
         IntSize(it.width.roundToInt().coerceAtLeast(1), it.height.roundToInt().coerceAtLeast(1))
     } ?: IntSize.Zero
 
+    fun imageViewport(index: Int): ZoomImageViewport = ZoomImageViewport(bounds(index), viewport)
+
     fun turn(delta: Int) { if (page + delta in pageSizes.indices) goToPage(page + delta) }
 }
 

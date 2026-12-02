@@ -34,6 +34,7 @@ import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.PsdDocument
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.isVaultEntry
@@ -77,7 +78,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         if (entry.ref.isVaultEntry) {
             return !entry.directory && Capability.READ in entry.capabilities && (entry.size ?: -1L) in 1..vaultLimit &&
                 (networkLimit != 0L || !remote(entry.ref)) &&
-                (entry.mimeType.startsWith("image/") || entry.mimeType.startsWith("video/") || entry.mimeType.startsWith("audio/") ||
+                (previewableImage(entry) || entry.mimeType.startsWith("video/") || entry.mimeType.startsWith("audio/") ||
                     entry.mimeType == "application/pdf" && Build.VERSION.SDK_INT >= 30)
         }
         if (entry.directory) {
@@ -87,11 +88,13 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         if (Capability.READ !in entry.capabilities) return false
         if (entry.size == 0L) return false
         if (networkLimit == 0L && remote(entry.ref)) return false
-        return entry.mimeType.startsWith("image/") || entry.mimeType.startsWith("video/") ||
+        return previewableImage(entry) || entry.mimeType.startsWith("video/") ||
             entry.mimeType.startsWith("audio/") || entry.mimeType == "application/pdf" ||
             entry.mimeType == "application/vnd.android.package-archive" ||
             entry.name.substringAfterLast('.', "").lowercase() in BUNDLE_EXTENSIONS
     }
+
+    private fun previewableImage(entry: Entry): Boolean = entry.mimeType.startsWith("image/") || isPsd(entry) || isSvg(entry)
 
     private fun remote(ref: NodeRef): Boolean = networkOf(ref) != null
 
@@ -244,10 +247,14 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
             }
             return firstPdfPage(descriptor, sizePx)
         }
-        val made = if (entry.mimeType.startsWith("image/")) {
+        val made = if (previewableImage(entry)) {
             previewChannel(provider, entry.ref, budget)?.use { channel ->
                 if (channel.size() !in 1..limit) return null
-                image(entry.ref, null, null, sizePx, budget, signal, channel)
+                when {
+                    isPsd(entry) -> psdThumbnail(entry, sizePx, budget, signal, channel)
+                    isSvg(entry) -> svgThumbnail(entry, sizePx, budget, signal, channel)
+                    else -> image(entry.ref, null, null, sizePx, budget, signal, channel)
+                }
             }
         } else {
             mediaSource(entry, provider, signal, budget)?.use { source ->
@@ -260,6 +267,8 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
     }
 
     private fun decode(entry: Entry, sizePx: Int, signal: CancellationSignal, budget: ReadBudget?): Bitmap? {
+        if (isPsd(entry)) return psdThumbnail(entry, sizePx, budget, signal)
+        if (isSvg(entry)) return svgThumbnail(entry, sizePx, budget, signal)
         val provider = registry.provider(entry.ref)
         val path = (provider as? PathAddressable)?.pathOf(entry.ref)
         val uri = (provider as? ContentAddressable)?.contentUri(entry.ref)
@@ -358,6 +367,24 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
     private fun providerThumbnail(uri: Uri, sizePx: Int, signal: CancellationSignal): Bitmap? = runCatching {
         DocumentsContract.getDocumentThumbnail(resolver, uri, Point(sizePx, sizePx), signal)
     }.getOrNull()
+
+    private fun psdThumbnail(entry: Entry, sizePx: Int, budget: ReadBudget?, signal: CancellationSignal,
+        channel: SeekableByteChannel? = null): Bitmap? {
+        val jpeg = openStream(entry.ref, null, null, budget, signal, channel)?.buffered()?.use {
+            PsdDocument.thumbnailJpeg(it, signal::throwIfCanceled)
+        } ?: return null
+        signal.throwIfCanceled()
+        return decodePsdThumbnail(jpeg, sizePx)
+    }
+
+    private fun svgThumbnail(entry: Entry, sizePx: Int, budget: ReadBudget?, signal: CancellationSignal,
+        channel: SeekableByteChannel? = null): Bitmap? {
+        val limit = minOf(MAX_SVG_BYTES.toLong(), budget?.remaining ?: Long.MAX_VALUE)
+        if (entry.size?.let { it > limit } == true) return null
+        return openStream(entry.ref, null, null, budget, signal, channel)?.use {
+            SvgPreview.decode(it, sizePx, signal::throwIfCanceled)
+        }
+    }
 
     private fun image(ref: NodeRef, path: String?, uri: Uri?, sizePx: Int, budget: ReadBudget?, signal: CancellationSignal,
         channel: SeekableByteChannel? = null): Bitmap? {

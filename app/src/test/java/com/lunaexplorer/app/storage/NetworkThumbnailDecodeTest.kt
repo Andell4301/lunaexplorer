@@ -25,6 +25,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.util.Base64
 
 @RunWith(RobolectricTestRunner::class)
@@ -113,6 +114,66 @@ class NetworkThumbnailDecodeTest {
                 assertEquals("Cache hits and Off fetch nothing", afterSuccess, connector.share.bytesServed)
                 assertEquals(openedAfterSuccess, connector.share.readersOpened)
             }
+        } finally {
+            provider.disconnect(account.id)
+        }
+    }
+
+    @Test fun `PSD thumbnail reads only the embedded JPEG within the allowance`() = runBlocking {
+        val source = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val jpeg = ByteArrayOutputStream().also {
+            assertTrue(source.compress(Bitmap.CompressFormat.JPEG, 90, it))
+            source.recycle()
+        }.toByteArray()
+        val length = 28 + jpeg.size
+        val psd = ByteArrayOutputStream().also { bytes ->
+            DataOutputStream(bytes).use { output ->
+                output.writeBytes("8BPS")
+                output.writeShort(1)
+                output.write(ByteArray(6))
+                output.writeShort(3)
+                output.writeInt(160)
+                output.writeInt(160)
+                output.writeShort(8)
+                output.writeShort(3)
+                output.writeInt(0)
+                output.writeInt(12 + length + length % 2)
+                output.writeBytes("8BIM")
+                output.writeShort(1036)
+                output.writeShort(0)
+                output.writeInt(length)
+                output.writeInt(1)
+                output.writeInt(8)
+                output.writeInt(8)
+                output.writeInt(24)
+                output.writeInt(192)
+                output.writeInt(jpeg.size)
+                output.writeShort(24)
+                output.writeShort(1)
+                output.write(jpeg)
+                if (length % 2 != 0) output.writeByte(0)
+                output.writeInt(0)
+                output.writeShort(0)
+                output.write(ByteArray(160 * 160 * 3))
+            }
+        }.toByteArray()
+        val connector = FakeSmbConnector()
+        connector.share.put("design.psd", psd)
+        val account = SmbAccount(id = "nas", name = "NAS", host = "nas.local", guest = true)
+        val provider = SmbStorageProvider({ listOf(account) }, { it }, connector)
+        val entry = Entry(NodeRef("smb", "nas:media:design.psd"), "design.psd", directory = false,
+            size = psd.size.toLong(), mimeType = "application/octet-stream", capabilities = setOf(Capability.READ))
+        val loader = ThumbnailLoader(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider)))
+        try {
+            assertNull(loader.load(entry, sizePx = 32, networkBudget = 64))
+            val afterFailure = connector.share.bytesServed
+            assertTrue(afterFailure in 1L..64L)
+            assertEquals(0, connector.share.readersOpen)
+
+            val bitmap = requireNotNull(loader.load(entry, sizePx = 32, networkBudget = 4096))
+            assertEquals(Color.WHITE, bitmap.getPixel(4, 4))
+            assertTrue(connector.share.bytesServed - afterFailure <= 4096)
+            assertEquals(0, connector.share.readersOpen)
         } finally {
             provider.disconnect(account.id)
         }

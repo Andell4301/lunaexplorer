@@ -31,11 +31,11 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
         }
         return
     }
+    SettingsSectionHeading("Open or create a vault", divider = false)
     SettingsLink("Remembered vaults", "") { viewModel.showOverlay(Overlay.ManageVaults()) }
-    SectionHeading("Open or create a vault")
     SettingsLink(VaultFormat.GOCRYPTFS.title, "") { choosing = VaultKind.GOCRYPTFS }
     SettingsLink(VaultFormat.CRYPTOMATOR.title, "") { navigate(location.copy(vaultFormat = VaultFormat.CRYPTOMATOR)) }
-    SectionHeading("Security")
+    SettingsSectionHeading("Security")
     SwitchRow("Block screenshots in vaults", preferences.blockVaultScreenshots) {
         onChange(preferences.copy(blockVaultScreenshots = it))
     }
@@ -51,7 +51,7 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
     SettingsLink("Credential vault", "Local vault passwords, WebDAV logins and S3 credentials") {
         navigate(SettingsLocation(SettingsPage.CREDENTIALS))
     }
-    SectionHeading("Previews")
+    SettingsSectionHeading("Previews")
     val vaultLimit = preferences.vaultThumbnailsMaxMb
     SwitchRow("Vault thumbnails", vaultLimit > 0) {
         onChange(preferences.copy(vaultThumbnailsMaxMb = if (it) 10 else 0))

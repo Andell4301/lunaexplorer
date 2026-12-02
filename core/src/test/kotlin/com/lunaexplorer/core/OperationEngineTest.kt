@@ -20,6 +20,46 @@ class OperationEngineTest {
     private fun request(source: NodeRef, type: OperationType = OperationType.COPY, policy: ConflictPolicy = ConflictPolicy.ASK) =
         OperationRequest(type = type, sources = listOf(source), destination = destination, conflictPolicy = policy)
 
+    @Test fun `a guarded replacement detects edits after the copy was verified even without a new version token`() = runBlocking {
+        val input = storage.file(sourceFolder, "draft", "edited")
+        val original = storage.file(destination, "original", "before")
+        val expected = storage.stat(original)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest("before".toByteArray()).toHexString()
+        val result = engine.run(request(input, policy = ConflictPolicy.REPLACE).copy(name = expected.name,
+            expectedReplacement = ExpectedReplacement(original, expected.modified, expected.version, 6, digest))) { event ->
+            if (event is OperationEvent.Journal && event.phase == JournalPhase.COMMITTING) {
+                storage.openWrite(original).use { it.write("newest".toByteArray()) }
+            }
+        }
+        assertEquals(StorageError.CONFLICT, result.outcomes.single().error)
+        assertEquals("newest", storage.text(original))
+        assertFalse(storage.hasStages())
+    }
+
+    @Test fun `a guarded copy does not recreate a removed original`() = runBlocking {
+        val input = storage.file(sourceFolder, "draft", "edited")
+        val original = storage.file(destination, "original", "before")
+        val expected = storage.stat(original)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest("before".toByteArray()).toHexString()
+        storage.delete(original)
+        val result = engine.run(request(input, policy = ConflictPolicy.REPLACE).copy(name = expected.name,
+            expectedReplacement = ExpectedReplacement(original, expected.modified, expected.version, 6, digest)))
+        assertEquals(StorageError.CONFLICT, result.outcomes.single().error)
+        assertNull(storage.childRef(destination, expected.name))
+    }
+
+    @Test fun `a guarded replacement can publish over the verified original`() = runBlocking {
+        val input = storage.file(sourceFolder, "draft", "edited")
+        val original = storage.file(destination, "original", "before")
+        val expected = storage.stat(original)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest("before".toByteArray()).toHexString()
+        val result = engine.run(request(input, policy = ConflictPolicy.REPLACE).copy(name = expected.name,
+            expectedReplacement = ExpectedReplacement(original, expected.modified, expected.version, 6, digest)))
+        assertTrue(result.successful)
+        assertEquals("edited", storage.text(requireNotNull(storage.childRef(destination, expected.name))))
+        assertFalse(storage.hasStages())
+    }
+
     @Test fun `vault transfers require a decision before either side changes`() = runBlocking {
         val vault = MemoryStorageProvider("${VAULT_PROVIDER_PREFIX}test")
         val source = storage.file(sourceFolder, "note", "secret")

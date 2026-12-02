@@ -2,4 +2,5 @@
     <!-- The root mapping supports shared file URIs; callers grant access to individual URIs. -->
     <root-path name="device" path="/" />
     <cache-path name="operation_reports" path="reports/" />
+    <cache-path name="metadata_shares" path="metadata-shares/" />
 </paths>

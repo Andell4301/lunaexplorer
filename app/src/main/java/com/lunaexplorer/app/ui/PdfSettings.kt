@@ -12,6 +12,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.model.PdfDirection
 import com.lunaexplorer.app.model.PdfPageLayout
@@ -47,15 +49,19 @@ internal fun PdfSettings(
     SwitchRow("Swipe to turn pages", preferences.pdfSwipeToTurn) {
         onChange(preferences.copy(pdfSwipeToTurn = it))
     }
-    Spacer(Modifier.height(16.dp))
-    Text("Direction", Modifier.settingsSearchAnchor("Direction"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    if (onFullScreenChange == null) SettingsDivider()
+    else Spacer(Modifier.height(16.dp))
+    Text("Direction", Modifier.settingsSearchAnchor("Direction").semantics { heading() },
+        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
     PdfDirection.entries.forEach { direction ->
         ChoiceRow(direction.label, preferences.pdfDirection == direction) {
             onChange(preferences.copy(pdfDirection = direction))
         }
     }
-    Spacer(Modifier.height(16.dp))
-    Text("Layout", Modifier.settingsSearchAnchor("Layout"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+    if (onFullScreenChange == null) SettingsDivider()
+    else Spacer(Modifier.height(16.dp))
+    Text("Layout", Modifier.settingsSearchAnchor("Layout").semantics { heading() },
+        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
     PdfPageLayout.entries.forEach { layout ->
         ChoiceRow(layout.label, preferences.pdfPageLayout == layout) {
             onChange(preferences.copy(pdfPageLayout = layout))

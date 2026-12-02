@@ -21,7 +21,7 @@ internal enum class NetworkCredentialType { SMB, B2, TRANSFER }
 internal fun CredentialVaultSettings(state: BrowserState, viewModel: BrowserViewModel, actions: LunaActions,
     manageNetwork: () -> Unit, discard: () -> Unit) {
     val open by viewModel.vault.secrets.collectAsState()
-    SectionHeading("Network credentials")
+    SettingsSectionHeading("Network credentials", divider = false)
     SettingsLink("Manage network credentials", "SMB and FTP passwords, B2 application keys, SFTP and SSH credentials") {
         withVault(viewModel, actions) { if (viewModel.vault.open()) manageNetwork() }
     }
@@ -35,11 +35,11 @@ internal fun CredentialVaultSettings(state: BrowserState, viewModel: BrowserView
             actions.unlockVault { proved -> if (proved) viewModel.vault.open() }
         }) { Text("Unlock") }
     }
-    SectionHeading("File vaults")
+    SettingsSectionHeading("File vaults")
     SettingsLink("Manage vault credentials", "Remembered locations, vault passwords, WebDAV logins, S3 keys and session tokens") {
         viewModel.showOverlay(Overlay.ManageVaults(fromCredentialSettings = true))
     }
-    Spacer(Modifier.height(16.dp))
+    SettingsDivider()
     TextButton(onClick = discard, modifier = Modifier.settingsSearchAnchor("Discard the vault")) { Text("Discard the vault") }
 }
 
@@ -92,7 +92,7 @@ internal fun NetworkCredentialEntries(state: BrowserState, viewModel: BrowserVie
 private fun NetworkCredentialRow(entry: NetworkCredential, edit: (() -> Unit)?, forget: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            if (edit != null) SettingsLink(entry.title, entry.provider, edit)
+            if (edit != null) SettingsLink(entry.title, entry.provider, onOpen = edit)
             else {
                 Text(entry.title, style = MaterialTheme.typography.bodyLarge)
                 Text(entry.provider, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

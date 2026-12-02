@@ -126,7 +126,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                 graph.queue.running.remove(request.id)
                 graph.queue.forgetSecret(request.id)
                 if (request.sources.any { it.provider in setOf(
-                    graph.incoming.id, graph.vaultSubtitleInputs.id, graph.settingsExportInputs.id,
+                    graph.incoming.id, graph.vaultSubtitleInputs.id, graph.vaultImageInputs.id, graph.settingsExportInputs.id,
                 ) }) {
                     withContext(NonCancellable) { graph.queue.discardFinishedInputs() }
                 }

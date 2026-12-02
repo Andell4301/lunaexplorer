@@ -6,7 +6,10 @@ dependencyResolutionManagement {
         mavenCentral()
         exclusiveContent {
             forRepository { maven("https://jitpack.io") }
-            filter { includeGroup("com.github.termux.termux-app") }
+            filter {
+                includeGroup("com.github.termux.termux-app")
+                includeGroup("cz.adaptech.tesseract4android")
+            }
         }
         exclusiveContent {
             forRepository { maven("https://maven.ghostscript.com") }
