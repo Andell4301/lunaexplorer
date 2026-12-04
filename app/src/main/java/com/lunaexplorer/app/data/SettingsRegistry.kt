@@ -17,7 +17,7 @@ object SettingsRegistry {
         "Appearance", "Home screen", "Sidebar", "Where Luna opens", "Files and folders", "Explorer actions", "Vaults", "Media categories",
         "Video player", "Audio player", "Subtitles", "PDF viewer", "Terminal",
         "Deleting", "Storage access", "Open with Luna", "Document provider", "Network", "Credential vault",
-        "Bookmarks", "Stored procedures", "Default apps", "Debug log", "Advanced",
+        "Bookmarks", "Stored procedures", "Virtual folders", "Default apps", "Debug log", "Advanced",
     )
 
     val units: List<TransferUnit> = buildList {
@@ -88,6 +88,24 @@ object SettingsRegistry {
         add(flag("files.renameIncludesExtension", "Files and folders", "Rename includes extension",
             { it.renameIncludesExtension }, { p, v -> p.copy(renameIncludesExtension = v) }))
         add(folderViews())
+        add(unit("virtualFolders.configuration", "Virtual folders", "Virtual folders and index sources",
+            claims = setOf("virtualFolders"),
+            read = { source -> source.virtualFolders.persistent().takeIf { it.sources.isNotEmpty() }
+                ?.let { TransferCodec.json.encodeToJsonElement(VirtualFolderConfig.serializer(), it) } },
+            write = { value, source ->
+                try {
+                    val incoming = TransferCodec.json.decodeFromJsonElement(VirtualFolderConfig.serializer(), value.json)
+                    incoming.validate()
+                    require(incoming == incoming.persistent()) { "Vault sources belong to the unlocked session" }
+                    val merged = VirtualFolderConfig(
+                        sources = (source.virtualFolders.sources + incoming.sources).associateBy { it.ref }.values.toList(),
+                        folders = (source.virtualFolders.folders + incoming.folders).associateBy { it.id }.values.toList(),
+                    )
+                    applied(source.copy(virtualFolders = merged))
+                } catch (error: IllegalArgumentException) {
+                    refuse(error.message ?: "Invalid virtual folders")
+                }
+            }))
         ExplorerSurface.entries.forEach { add(explorerMenu(it)) }
 
         add(flag("categories.ignoreDotFiles", "Media categories", "Ignore dot files",

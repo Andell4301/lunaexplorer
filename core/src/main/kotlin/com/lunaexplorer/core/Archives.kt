@@ -150,6 +150,7 @@ class ArchiveEngine(
         onSource: (suspend (Entry, ByteArray?) -> Unit)? = null,
         onVerification: ((suspend () -> Unit) -> Unit)? = null,
         onStage: (suspend (String, NodeRef?) -> Unit)? = null,
+        checkSource: (suspend (Entry) -> Unit)? = null,
     ): Flow<ArchiveProgress> = flow {
         validateName(name)
         if (!options.format.creatable) {
@@ -167,7 +168,9 @@ class ArchiveEngine(
             val plan = mutableListOf<Planned>()
             for (source in sources) {
                 val provider = registry.provider(source)
-                plan(provider, provider.stat(source), "", plan)
+                val entry = provider.stat(source)
+                checkSource?.invoke(entry)
+                plan(provider, entry, "", plan)
             }
             if (verify) {
                 val paths = plan.map { normalizedMemberPath(it.path) }
@@ -201,14 +204,15 @@ class ArchiveEngine(
             target.openWrite(staged.ref).use { raw ->
                 val sink = BufferedOutputStream(if (verify) DigestOutputStream(raw, digest) else raw, 128 * 1024)
                 when (options.format) {
-                    ArchiveFormat.ZIP -> writeZip(plan, sink, options, onEntry, onSource)
-                    ArchiveFormat.TAR -> writeTar(plan, sink, onEntry, onSource)
-                    ArchiveFormat.TAR_GZ -> GZIPOutputStream(sink).use { writeTar(plan, it, onEntry, onSource) }
-                    ArchiveFormat.TAR_XZ -> XZOutputStream(sink, xzOptions(options.level)).use { writeTar(plan, it, onEntry, onSource) }
+                    ArchiveFormat.ZIP -> writeZip(plan, sink, options, onEntry, onSource, checkSource)
+                    ArchiveFormat.TAR -> writeTar(plan, sink, onEntry, onSource, checkSource)
+                    ArchiveFormat.TAR_GZ -> GZIPOutputStream(sink).use { writeTar(plan, it, onEntry, onSource, checkSource) }
+                    ArchiveFormat.TAR_XZ -> XZOutputStream(sink, xzOptions(options.level)).use { writeTar(plan, it, onEntry, onSource, checkSource) }
                     ArchiveFormat.GZIP, ArchiveFormat.XZ -> {
                         val single = plan.singleOrNull { !it.entry.directory }
                             ?: throw StorageException(StorageError.UNSUPPORTED,
                                 "${options.format.label} holds a single file; choose Tar + ${options.format.label.lowercase()} for more than one")
+                        checkSource?.invoke(single.entry)
                         val wrapped = if (options.format == ArchiveFormat.XZ) {
                             XZOutputStream(sink, xzOptions(options.level))
                         } else {
@@ -256,9 +260,11 @@ class ArchiveEngine(
         sourceDigest: ByteArray? = null,
         keepBoth: Boolean = false,
         onStage: (suspend (String, NodeRef?) -> Unit)? = null,
+        checkSource: (suspend (Entry) -> Unit)? = null,
     ): Flow<ArchiveProgress> = flow {
         val source = registry.provider(archive)
         val item = source.stat(archive)
+        checkSource?.invoke(item)
         val verifiedSource = sourceDigest?.let { stageVerifiedSource(source, archive, it) }
         try {
             val target = registry.provider(parent)
@@ -269,6 +275,7 @@ class ArchiveEngine(
                 target.create(parent, name, directory = true).ref
             }
             emit(ArchiveProgress(target = destination))
+            checkSource?.invoke(item)
             val format = formatOf(item.name)
             var done = 0
             var bytes = 0L
@@ -382,6 +389,7 @@ class ArchiveEngine(
         options: ArchiveOptions,
         onEntry: suspend (String, Long) -> Unit,
         onSource: (suspend (Entry, ByteArray?) -> Unit)?,
+        checkSource: (suspend (Entry) -> Unit)?,
     ) {
         val encrypting = options.encryption != ZipEncryption.NONE && options.password.isNotEmpty()
         // zip4j closes its output stream; the sink belongs to the caller.
@@ -392,6 +400,7 @@ class ArchiveEngine(
 
         for (planned in plan) {
             currentCoroutineContext().ensureActive()
+            checkSource?.invoke(planned.entry)
             val provider = registry.provider(planned.entry.ref)
             val directory = planned.entry.directory
             val parameters = ZipParameters().apply {
@@ -428,6 +437,7 @@ class ArchiveEngine(
         sink: OutputStream,
         onEntry: suspend (String, Long) -> Unit,
         onSource: (suspend (Entry, ByteArray?) -> Unit)?,
+        checkSource: (suspend (Entry) -> Unit)?,
     ) {
         val tar = TarArchiveOutputStream(NonClosing(sink))
         // POSIX (pax) records carry paths longer than the ustar name field.
@@ -435,6 +445,7 @@ class ArchiveEngine(
         tar.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
         for (planned in plan) {
             currentCoroutineContext().ensureActive()
+            checkSource?.invoke(planned.entry)
             val provider = registry.provider(planned.entry.ref)
             val directory = planned.entry.directory
             val record = TarArchiveEntry(if (directory) "${planned.path}/" else planned.path)

@@ -34,6 +34,7 @@ internal enum class SettingsPage(val title: String, val section: SettingsSection
     SIDEBAR("Sidebar", NAVIGATION, Icons.AutoMirrored.Outlined.ViewSidebar),
     EXPLORER("Explorer actions", NAVIGATION, Icons.Outlined.MoreVert),
     FILES("Files and folders", STORAGE, Icons.Outlined.FolderOpen),
+    VIRTUAL_FOLDERS("Virtual folders", STORAGE, Icons.Outlined.FolderSpecial),
     ACCESS("Storage access", STORAGE, Icons.Outlined.Storage),
     NETWORK("Network", STORAGE, Icons.Outlined.Lan),
     VAULTS("Vaults", STORAGE, Icons.Outlined.Lock),

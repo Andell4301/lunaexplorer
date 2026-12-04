@@ -6,6 +6,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
+import com.lunaexplorer.app.storage.mp3Recovery
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageProvider
@@ -26,6 +27,7 @@ internal class StorageDataSource(
     private val ref: NodeRef,
     private val sidecars: Map<Uri, NodeRef> = emptyMap(),
     private val mediaUri: Uri? = null,
+    private val recoverMp3: Boolean = false,
 ) : BaseDataSource(Feature.NETWORK in provider.features) {
     private var channel: SeekableByteChannel? = null
     private var stream: InputStream? = null
@@ -38,7 +40,8 @@ internal class StorageDataSource(
         transferInitializing(dataSpec)
         try {
             checkInterrupted()
-            val requested = if (dataSpec.uri.scheme == "luna-subtitle") {
+            val subtitle = dataSpec.uri.scheme == "luna-subtitle"
+            val requested = if (subtitle) {
                 sidecars[dataSpec.uri]?.takeIf { it.provider == ref.provider } ?: throw IOException("Unknown subtitle")
             } else {
                 if (mediaUri != null && dataSpec.uri != mediaUri) throw IOException("Unknown media source")
@@ -49,6 +52,9 @@ internal class StorageDataSource(
                 if (channel == null) stream = provider.openRead(requested)
             }
             checkInterrupted()
+            if (recoverMp3 && !subtitle) channel?.let { original ->
+                mp3Recovery(original, ::checkInterrupted)?.let { channel = it.open(original) }
+            }
             val seekable = channel
             val size = seekable?.size() ?: if (requested != ref) runBlocking { provider.stat(requested).size } else null
             if (requested != ref && (size == null || size !in 1..MAX_SUBTITLE_BYTES)) {

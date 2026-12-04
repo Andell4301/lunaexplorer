@@ -45,13 +45,28 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
             val request = graph.database.claimNext() ?: break
             var completedMutation = false
             var stepType: OperationType? = null
+            var stepDestination: NodeRef? = null
             var procedureResult: ProcedureExecutionResult? = null
+            val changed = mutableSetOf<NodeRef>()
             try {
                 supervisorScope {
                     val job = async(start = CoroutineStart.LAZY) {
                         if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
                         val emit: suspend (OperationEvent) -> Unit = { event ->
                             record(event, request)
+                            if (event is OperationEvent.ItemFinished && (event.outcome.status == ItemStatus.SUCCESS || event.outcome.destination != null)) {
+                                val type = stepType ?: request.type
+                                val source = event.outcome.source.takeIf { type in setOf(OperationType.MOVE, OperationType.DELETE, OperationType.RENAME) || request.deleteAfterArchive }
+                                for (ref in listOfNotNull(source, event.outcome.destination, stepDestination ?: request.destination)) {
+                                    if (ref.provider !in graph.virtualSourceProviders) continue
+                                    changed.add(ref)
+                                    if (!graph.virtualIndex.requiresExplicitRefresh(ref)) {
+                                        try { graph.providers.provider(ref).parentOf(ref)?.let(changed::add) }
+                                        catch (cancelled: CancellationException) { throw cancelled }
+                                        catch (_: Exception) { currentCoroutineContext().ensureActive() }
+                                    }
+                                }
+                            }
                             if (event is OperationEvent.ItemFinished && event.outcome.status == ItemStatus.SUCCESS) completedMutation = true
                             if (event is OperationEvent.ItemFinished && stepType in setOf(OperationType.MOVE, OperationType.DELETE, OperationType.RENAME)) {
                                 graph.database.reconcileTrash(request.id, listOf(event.outcome))
@@ -67,11 +82,12 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                                 onStep = { number, step ->
                                     if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
                                     stepType = step.type.takeIf { step.control == null }
+                                    stepDestination = null
                                     val action = step.control?.name ?: step.type.name
                                     val title = step.label.ifEmpty { action.lowercase().replace('_', ' ') }
                                     graph.database.journal(request.id,
                                         "Step $number/${request.steps.size}: $title", emptyList())
-                                }, onEvent = emit, onStepFinished = { number, step, result ->
+                                }, onEvent = emit, onOperation = { stepDestination = it.destination }, onStepFinished = { number, step, result ->
                                     val action = step.control?.name ?: step.type.name
                                     val title = step.label.ifEmpty { action.lowercase().replace('_', ' ') }
                                     val detail = "Step $number/${request.steps.size}: $title — " +
@@ -125,6 +141,11 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
             } finally {
                 graph.queue.running.remove(request.id)
                 graph.queue.forgetSecret(request.id)
+                if (changed.isNotEmpty()) withContext(NonCancellable) {
+                    try { graph.virtualIndex.markChanged(changed) } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { currentCoroutineContext().ensureActive() }
+                    graph.virtualFolderChanges.trySend(changed.toSet())
+                }
                 if (request.sources.any { it.provider in setOf(
                     graph.incoming.id, graph.vaultSubtitleInputs.id, graph.vaultImageInputs.id, graph.settingsExportInputs.id,
                 ) }) {

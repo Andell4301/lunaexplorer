@@ -6,6 +6,7 @@ import com.lunaexplorer.app.AppGraph
 import com.lunaexplorer.app.data.*
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Preferences
+import com.lunaexplorer.app.model.VirtualFolderConfig
 import com.lunaexplorer.app.model.inFileVault
 import com.lunaexplorer.app.storage.Secrets
 import com.lunaexplorer.app.storage.VaultPasswordImportException
@@ -50,6 +51,7 @@ class SettingsTransfer(
     private val persist: () -> Unit,
     private val message: (String) -> Unit,
     private val setPreferences: (Preferences) -> Unit,
+    private val importVirtualFolders: (VirtualFolderConfig) -> Unit,
     private val refreshAccess: () -> Unit,
 ) {
     private val _preview = MutableStateFlow<TransferPreview?>(null)
@@ -68,6 +70,7 @@ class SettingsTransfer(
             bookmarks = current.bookmarks.filterNot { it.inFileVault },
             homeBookmarks = current.homeBookmarks.filterNot { it.inFileVault },
             folderViews = current.folderViews,
+            virtualFolders = current.virtualFolders.persistent(),
             smbAccounts = current.smbAccounts,
             b2Accounts = current.b2Accounts,
             transferAccounts = current.transferAccounts,
@@ -421,6 +424,7 @@ class SettingsTransfer(
             }
 
             // Preferences last, through setPreferences for its side effects.
+            if (after.virtualFolders != before.virtualFolders) importVirtualFolders(after.virtualFolders)
             setPreferences(after.preferences)
             persist()
             refreshAccess()

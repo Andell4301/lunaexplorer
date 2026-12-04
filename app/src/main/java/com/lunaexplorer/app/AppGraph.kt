@@ -35,6 +35,7 @@ import com.lunaexplorer.app.storage.ThumbnailLoader
 import com.lunaexplorer.app.storage.VaultShares
 import com.lunaexplorer.app.storage.VaultSubtitleInputs
 import com.lunaexplorer.app.storage.VaultKeys
+import com.lunaexplorer.app.storage.VirtualFolderIndex
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.b2.B2Connector
 import com.lunaexplorer.app.storage.b2.B2ListingCache
@@ -76,6 +77,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -140,6 +142,9 @@ class AppGraph(
     internal val settingsExportInputs = MemoryOperationInputs("settings-export-inputs", "Settings")
     val providers: ProviderRegistry = ProviderRegistry(listOf(assistedLocal, saf, insideArchives, smb, b2, ftp, sftp, incoming,
         clipFiles.provider, vaultSubtitleInputs, vaultImageInputs, settingsExportInputs))
+    internal val virtualIndex = VirtualFolderIndex(application, providers)
+    @Volatile internal var virtualSourceProviders = emptySet<String>()
+    internal val virtualFolderChanges = Channel<Set<NodeRef>>(Channel.UNLIMITED)
 
     /** Whether Android closes [ref] to file managers (Android/data and Android/obb since Android 11). */
     fun closedToApps(ref: NodeRef): Boolean = assistedLocal.closes(ref)
@@ -155,6 +160,7 @@ class AppGraph(
     internal val vaultShares = VaultShares(application, providers)
     internal val metadataShares = MetadataShareFiles(application)
     val fileVaults: FileVaults = FileVaults(providers, { id ->
+        virtualIndex.lockVault(id)
         vaultSubtitleInputs.revoke(id)
         vaultImageInputs.revoke(id)
         vaultShares.revokeMount(id)
@@ -217,6 +223,7 @@ class AppGraph(
         withContext(Dispatchers.IO) {
             if (saved != null) {
                 restoreAccounts(saved)
+                virtualSourceProviders = saved.virtualFolders.sources.mapTo(HashSet()) { it.ref.provider }
                 appDataVisible = saved.preferences.showAppData
                 refreshRoots(saved.preferences.showDeviceRoot)
                 shizuku.setEnabled(saved.preferences.shizuku && Build.VERSION.SDK_INT >= 30)

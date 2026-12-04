@@ -41,7 +41,7 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-internal fun rememberThumbnail(entry: Entry, sizePx: Int, folders: Boolean = false): ImageBitmap? {
+internal fun rememberThumbnail(entry: Entry, sizePx: Int, folders: Boolean = false, networkReads: Boolean = true): ImageBitmap? {
     val loader = LocalThumbnails.current
     val limits = LocalNetworkThumbnails.current
     val network = remember(loader, entry.ref) { loader?.networkOf(entry.ref) }
@@ -59,9 +59,12 @@ internal fun rememberThumbnail(entry: Entry, sizePx: Int, folders: Boolean = fal
         mutableStateOf(if (supported) loader?.cached(entry, sizePx)?.asImageBitmap() else null)
     }
     var shownPx by remember(entry.ref, entry.modified, entry.size, supported) { mutableIntStateOf(sizePx) }
-    LaunchedEffect(entry.ref, entry.modified, entry.size, sizePx, supported, limit, vaultLimit, unlocked) {
+    LaunchedEffect(entry.ref, entry.modified, entry.size, sizePx, supported, limit, vaultLimit, unlocked, networkReads) {
         if (!supported) return@LaunchedEffect
-        if ((bitmap == null || shownPx != sizePx) && (unlocked == null || entry.ref.provider in unlocked.value)) {
+        if (!networkReads && network != null) {
+            bitmap = loader?.cached(entry, sizePx)?.asImageBitmap()
+            shownPx = sizePx
+        } else if ((bitmap == null || shownPx != sizePx) && (unlocked == null || entry.ref.provider in unlocked.value)) {
             loader?.load(entry, sizePx, limit, vaultLimit)?.let { bitmap = it.asImageBitmap(); shownPx = sizePx }
         }
         if (unlocked != null) {

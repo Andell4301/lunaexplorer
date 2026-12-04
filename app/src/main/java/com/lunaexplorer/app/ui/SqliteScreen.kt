@@ -27,6 +27,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.app.storage.*
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.*
 
 @Composable
@@ -138,9 +139,10 @@ fun SqliteScreen(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Uni
         } finally { if (pageGeneration == generation) loading = false }
     }
 
-    Dialog(onDismissRequest = ::back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = ::back, properties = DialogProperties(usePlatformDefaultWidth = false,
+        decorFitsSystemWindows = false, securePolicy = LocalVaultScreenshots.current.dialog(entry.ref.takeIf { it.isVaultEntry }?.provider))) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = ::back) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") }
@@ -305,7 +307,6 @@ fun SqliteScreen(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Uni
                     }
                     SqlPanel.ROWS -> Unit
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
         deleting?.let { identity ->

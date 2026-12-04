@@ -20,6 +20,7 @@ sealed interface Overlay {
     data object ViewOptions : Overlay
     data class Terminal(val directory: NodeRef? = null, val entries: List<Entry> = emptyList()) : Overlay
     data object Settings : Overlay
+    data object VirtualFolderSettings : Overlay
     data object HomeSettings : Overlay
     data object SidebarSettings : Overlay
     data object VaultSettings : Overlay
@@ -36,7 +37,7 @@ sealed interface Overlay {
         override fun toString() = "RemoteVaultLogin"
     }
     data class Properties(val entries: List<Entry>) : Overlay
-    data class Viewer(val entry: Entry, val kind: ViewerKind) : Overlay
+    data class Viewer(val entry: Entry, val kind: ViewerKind, val initialPage: Int = 0) : Overlay
     data class Package(val entry: Entry) : Overlay
     data class Install(val entry: Entry) : Overlay
     data class Manifest(val entry: Entry) : Overlay

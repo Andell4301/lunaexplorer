@@ -39,6 +39,7 @@ internal fun LocationsPanel(
     val screenshots = LocalVaultScreenshots.current
     val categories = state.preferences.sidebarCategories
     val tools = state.preferences.sidebarTools
+    val virtual = (state.view as? View.VirtualFolder)?.takeIf { state.screen == Screen.BROWSER }
     val trashDetail: (@Composable () -> Unit)? = if (state.trashCount > 0) ({
         Text("${state.trashCount} ${if (state.trashCount == 1) "item" else "items"}",
             style = MaterialTheme.typography.bodySmall,
@@ -71,7 +72,7 @@ internal fun LocationsPanel(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
                         LocationRow(root.title, rootIcon(root), rootHue(root),
-                            selected = state.location?.crumbs?.firstOrNull()?.ref == root.ref,
+                            selected = virtual == null && state.location?.crumbs?.firstOrNull()?.ref == root.ref,
                             onClick = { viewModel.navigateRoot(root); onNavigated() }) {
                             if (root.totalBytes != null && root.freeBytes != null) {
                                 UsageBar(root.freeBytes!!, root.totalBytes!!)
@@ -115,7 +116,7 @@ internal fun LocationsPanel(
                         index = index,
                         count = state.bookmarks.size,
                         list = BookmarkList.SIDEBAR,
-                        selected = state.location?.ref?.let { here ->
+                        selected = virtual == null && state.location?.ref?.let { here ->
                             (bookmark.destination as? Destination.Place)?.location?.ref == here
                         } == true,
                         viewModel = viewModel,
@@ -124,6 +125,12 @@ internal fun LocationsPanel(
                     )
                 }
             }
+            val pinned = state.virtualFolders.folders.filter { it.pinSidebar }
+            item { VirtualFoldersHeading() }
+            items(pinned, key = { "virtual:${it.id}" }) { folder ->
+                VirtualFolderRow(folder, viewModel, selected = virtual?.id == folder.id, onOpen = onNavigated)
+            }
+            item { ManageVirtualFoldersRow { onNavigated(); viewModel.openVirtualFolderSettings() } }
             if (categories.isNotEmpty()) {
                 item { SectionLabel("ON THIS DEVICE") }
                 item {

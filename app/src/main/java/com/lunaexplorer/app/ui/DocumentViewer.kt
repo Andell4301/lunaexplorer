@@ -82,12 +82,13 @@ internal fun DocumentViewer(
     onFindChange: (Boolean) -> Unit = {},
     editorOpen: Boolean = false,
     onEditorChange: (Boolean) -> Unit = {},
+    initialPage: Int = 0,
 ) {
     var pdf by remember(entry.ref) { mutableStateOf<PdfReadingFile?>(null) }
     var book by remember(entry.ref) { mutableStateOf<ReadingDocument?>(null) }
     var failure by remember(entry.ref) { mutableStateOf<String?>(null) }
     var pdfRevision by remember(entry.ref) { mutableIntStateOf(0) }
-    var pdfPage by rememberSaveable(entry.ref) { mutableIntStateOf(0) }
+    var pdfPage by rememberSaveable(entry.ref, initialPage) { mutableIntStateOf(initialPage) }
     val browserState by viewModel.state.collectAsState()
     val extension = remember(entry, asPdf) { if (asPdf) "pdf" else documentExtension(entry) }
     if (extension == "pdf" && !editorOpen) SystemBars(shown = !fullScreen)

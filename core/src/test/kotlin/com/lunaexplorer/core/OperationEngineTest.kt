@@ -20,6 +20,59 @@ class OperationEngineTest {
     private fun request(source: NodeRef, type: OperationType = OperationType.COPY, policy: ConflictPolicy = ConflictPolicy.ASK) =
         OperationRequest(type = type, sources = listOf(source), destination = destination, conflictPolicy = policy)
 
+    @Test fun `a stale selection neither copies nor mutates a replaced source`() = runBlocking {
+        val source = storage.file(sourceFolder, "original", "first")
+        val selected = ExpectedOperationSource(storage.stat(source))
+        storage.setText(source, "other")
+        for (type in listOf(OperationType.COPY, OperationType.MOVE, OperationType.DELETE, OperationType.RENAME)) {
+            val operation = if (type == OperationType.RENAME) request(source, type).copy(destination = sourceFolder, name = "renamed")
+                else request(source, type)
+            val result = engine.run(operation.copy(expectedSources = listOf(selected)))
+            assertEquals(StorageError.CONFLICT, result.outcomes.single().error)
+            assertEquals("other", storage.text(source))
+            assertNull(storage.childRef(destination, "original"))
+            assertNull(storage.childRef(sourceFolder, "renamed"))
+            assertFalse(storage.hasStages())
+        }
+    }
+
+    @Test fun `a guarded rename rechecks the source after journaling`() = runBlocking {
+        val source = storage.file(sourceFolder, "original", "first")
+        val selected = ExpectedOperationSource(storage.stat(source))
+        val operation = request(source, OperationType.RENAME).copy(destination = sourceFolder, name = "renamed",
+            expectedSources = listOf(selected))
+        val result = engine.run(operation) { event ->
+            if (event is OperationEvent.Journal && event.phase == JournalPhase.COMMITTING) storage.setText(source, "other")
+        }
+        assertEquals(StorageError.CONFLICT, result.outcomes.single().error)
+        assertEquals("other", storage.text(source))
+        assertNull(storage.childRef(sourceFolder, "renamed"))
+    }
+
+    @Test fun `a guarded archive does not read a source replaced during setup`() = runBlocking {
+        val source = storage.file(sourceFolder, "original", "first")
+        val selected = ExpectedOperationSource(storage.stat(source))
+        var reads = 0
+        val provider = object : StorageProvider by storage {
+            override suspend fun openRead(ref: NodeRef): java.io.InputStream {
+                if (ref == source) reads++
+                return storage.openRead(ref)
+            }
+        }
+        val result = OperationEngine(ProviderRegistry(listOf(provider))).run(OperationRequest(
+            type = OperationType.CREATE_ARCHIVE, sources = listOf(source), destination = destination,
+            name = "out.zip", archive = ArchiveSpec(), expectedSources = listOf(selected),
+        )) { event ->
+            if (event is OperationEvent.Journal && event.phase == JournalPhase.STAGING && event.artifact != null) {
+                storage.setText(source, "other")
+            }
+        }
+        assertEquals(StorageError.CONFLICT, result.outcomes.single().error)
+        assertEquals(0, reads)
+        assertNull(storage.childRef(destination, "out.zip"))
+        assertFalse(storage.hasStages())
+    }
+
     @Test fun `a guarded replacement detects edits after the copy was verified even without a new version token`() = runBlocking {
         val input = storage.file(sourceFolder, "draft", "edited")
         val original = storage.file(destination, "original", "before")

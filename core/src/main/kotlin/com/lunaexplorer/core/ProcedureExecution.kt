@@ -40,6 +40,7 @@ class ProcedureExecution(
         request: OperationRequest,
         onStep: suspend (Int, ProcedureStep) -> Unit,
         onEvent: suspend (OperationEvent) -> Unit,
+        onOperation: suspend (OperationRequest) -> Unit = {},
         onStepFinished: suspend (Int, ProcedureStep, ProcedureStepResult) -> Unit = { _, _, _ -> },
     ): ProcedureExecutionResult = withContext(Dispatchers.IO) {
         validateProcedureSteps(request.steps)
@@ -70,6 +71,7 @@ class ProcedureExecution(
             var outputCount = 0
             try {
                 val actions = planner.plan(step, names) { preparation ->
+                    onOperation(preparation)
                     val result = engine.run(preparation.copy(id = request.id), onEvent = onEvent)
                     outcomes += result.outcomes
                     if (!result.successful) throw StepFailed()
@@ -77,6 +79,7 @@ class ProcedureExecution(
                 }
                 for (action in actions) {
                     currentCoroutineContext().ensureActive()
+                    onOperation(action)
                     val result = engine.run(action.copy(id = request.id), onEvent = onEvent)
                     outcomes += result.outcomes
                     outputCount += result.outcomes.count { it.status == ItemStatus.SUCCESS }

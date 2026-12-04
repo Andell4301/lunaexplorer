@@ -10,6 +10,7 @@ import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.View
+import com.lunaexplorer.app.model.VirtualFolder
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.isVaultEntry
@@ -28,6 +29,9 @@ internal data class VaultScreenshots(
         return roots.find { it.ref.provider == vault.ref.provider }?.title ?: "Vault"
     }
 
+    fun virtualTitle(folder: VirtualFolder, active: Boolean): String =
+        if (block && !active && folder.vaultRefs.isNotEmpty()) "Vault virtual folder" else folder.title
+
     fun dialog(vault: String?): SecureFlagPolicy = when {
         vault == null -> SecureFlagPolicy.Inherit
         block && allowed != vault -> SecureFlagPolicy.SecureOn
@@ -40,12 +44,16 @@ internal data class VaultScreenshots(
     fun secureBrowser(state: BrowserState): Boolean {
         if (!block) return false
         if (state.screen == Screen.BROWSER) {
-            if (state.view !is View.Category && state.location?.crumbs?.any { blocks(it.ref) } == true) return true
+            if (state.view !is View.Category && state.view !is View.VirtualFolder &&
+                state.location?.crumbs?.any { blocks(it.ref) } == true) return true
             if (state.clipboard?.entries?.any { blocks(it.ref) } == true) return true
             when (val view = state.view) {
                 is View.Folder -> if (blocks(view.ref) || blocks(view.listingRef)) return true
                 is View.Search -> if (blocks(view.root)) return true
                 is View.Category -> if (state.entries.any { blocks(it.ref) }) return true
+                is View.VirtualFolder -> if (state.virtualFolders.folders.firstOrNull { it.id == view.id }
+                        ?.vaultRefs?.isNotEmpty() == true || view.sources.any { it.ref.isVaultEntry } ||
+                        state.entries.any { it.ref.isVaultEntry }) return true
                 null -> Unit
             }
         }
@@ -76,7 +84,7 @@ internal val BrowserState.screenshotVault: String? get() {
     if (!preferences.blockVaultScreenshots || screen != Screen.BROWSER) return null
     val folder = location?.ref ?: return null
     val shown = when (val current = view) {
-        is View.Category -> return null
+        is View.Category, is View.VirtualFolder -> return null
         is View.Search -> current.root
         is View.Folder -> current.ref
         null -> folder

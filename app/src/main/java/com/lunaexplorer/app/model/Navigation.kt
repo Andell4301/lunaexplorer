@@ -1,6 +1,8 @@
 package com.lunaexplorer.app.model
 
 import com.lunaexplorer.app.storage.MediaCategory
+import com.lunaexplorer.app.storage.VirtualFolderMatch
+import com.lunaexplorer.app.storage.VirtualSourceStatus
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.SearchFilter
@@ -22,6 +24,7 @@ data class BrowserTab(
     val index: Int = 0,
     /** History index where this browsing session began. Back stops here and returns to the previous screen. */
     val floor: Int = 0,
+    val virtualFolderId: String? = null,
     /** Transient so a restored tab does not override the configured start screen. */
     @Transient val screen: Screen = Screen.BROWSER,
     @Transient val backStack: List<Screen> = emptyList(),
@@ -84,6 +87,16 @@ sealed interface View {
         val category: MediaCategory,
         override val summary: String,
         override val note: String,
+        override val from: Screen? = null,
+    ) : Results
+
+    data class VirtualFolder(
+        val id: String,
+        val title: String,
+        val matches: Map<NodeRef, VirtualFolderMatch> = emptyMap(),
+        val sources: List<VirtualSourceStatus> = emptyList(),
+        override val summary: String = "Reading index",
+        override val note: String = "",
         override val from: Screen? = null,
     ) : Results
 }

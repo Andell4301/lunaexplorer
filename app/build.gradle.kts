@@ -33,8 +33,8 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 24
-        versionName = "1.13.0"
+        versionCode = 25
+        versionName = "1.14.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
@@ -349,6 +349,8 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
             Triple("tesseract/android/TessBaseAPI", "nativeClassInit", "()V"),
             Triple("tesseract/android/TessBaseAPI", "onProgressValues", "(IIIIIIIII)V"),
             Triple("tesseract/android/TessBaseAPI", "nativeInitParams", "(JLjava/lang/String;Ljava/lang/String;I[Ljava/lang/String;[Ljava/lang/String;)Z"),
+            Triple("tesseract/android/TessBaseAPI", "nativeGetUTF8Text", "(J)Ljava/lang/String;"),
+            Triple("tesseract/android/TessBaseAPI", "nativeStop", "(J)V"),
             Triple("tesseract/android/TessBaseAPI", "nativeGetResultIterator", "(J)J"),
             Triple("tesseract/android/ResultIterator", "nativeGetUTF8Text", "(JI)Ljava/lang/String;"),
             Triple("leptonica/android/ReadFile", "nativeReadBitmap", "(Landroid/graphics/Bitmap;)J"),

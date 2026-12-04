@@ -44,6 +44,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -68,11 +69,16 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.RootKind
+import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun FolderChooser(viewModel: BrowserViewModel, showHidden: Boolean, onDismiss: () -> Unit, onChoose: (String) -> Unit) {
@@ -119,6 +125,12 @@ internal fun FolderDestinationChooser(viewModel: BrowserViewModel, showHidden: B
 }
 
 @Composable
+internal fun ReadableFolderChooser(viewModel: BrowserViewModel, showHidden: Boolean, onDismiss: () -> Unit,
+    roots: List<StorageRoot>? = null, onChoose: (NodeRef, String) -> Unit) {
+    FolderChooserContent(viewModel, showHidden, onDismiss, pathsOnly = false, readableRoots = roots, onChooseReadable = onChoose)
+}
+
+@Composable
 internal fun VaultImportChooser(viewModel: BrowserViewModel, showHidden: Boolean, destination: NodeRef,
     onDismiss: () -> Unit, onImport: (List<Entry>) -> Unit) {
     var showThumbnails by remember(destination) { mutableStateOf(viewModel.state.value.preferences.thumbnails) }
@@ -145,12 +157,19 @@ private fun FolderChooserContent(
     importDestination: NodeRef? = null,
     onToggleThumbnails: () -> Unit = {},
     onImport: (List<Entry>) -> Unit = {},
+    readableRoots: List<StorageRoot>? = null,
+    onChooseReadable: ((NodeRef, String) -> Unit)? = null,
 ) {
     // The way down from a storage; empty at the list of storages.
     var trail by remember { mutableStateOf(emptyList<Pair<NodeRef, String>>()) }
     val here = trail.lastOrNull()?.first
     var rows by remember(here) { mutableStateOf<List<Entry>?>(null) }
     var failure by remember(here) { mutableStateOf<String?>(null) }
+    var needsCredentials by remember(here) { mutableStateOf(false) }
+    var unlocking by remember(here) { mutableStateOf(false) }
+    var retry by remember(here) { mutableIntStateOf(0) }
+    val authenticate = LocalUnlockCredentialVault.current
+    val scope = rememberCoroutineScope()
     var path by remember(here) { mutableStateOf<String?>(null) }
     var destination by remember(here) { mutableStateOf<Entry?>(null) }
     var naming by remember(here) { mutableStateOf(false) }
@@ -170,10 +189,15 @@ private fun FolderChooserContent(
         if (checked) addSelection(listOf(entry)) else selected = selected - entry.ref
     }
     val vault = here?.isVaultEntry == true
+    if (onChooseReadable != null && here != null && vault && here.provider !in unlocked) {
+        LaunchedEffect(here) { onDismiss() }
+        return
+    }
     ProtectDialogOverview(localVault || vault && LocalVaultScreenshots.current.block)
 
-    LaunchedEffect(here, unlocked, showHidden, vaultKind, deviceOnly) {
+    LaunchedEffect(here, unlocked, showHidden, vaultKind, deviceOnly, readableRoots, retry) {
         rows = null; failure = null; path = null; destination = null; vaultFolder = null
+        needsCredentials = false
         if (sourceVault != null && sourceVault !in unlocked) {
             onDismiss()
             return@LaunchedEffect
@@ -186,6 +210,9 @@ private fun FolderChooserContent(
         try {
             if (here == null) {
                 val roots = when {
+                    onChooseReadable != null -> (readableRoots ?: viewModel.state.value.roots).filter {
+                        !it.hidden && (!it.ref.isVaultEntry || it.ref.provider in unlocked)
+                    }
                     localVault -> viewModel.state.value.roots.filter { !it.hidden && viewModel.isLocalFolder(it.ref) }
                     pathsOnly -> viewModel.files.pathRoots()
                     importDestination != null -> viewModel.state.value.roots.filter {
@@ -205,7 +232,9 @@ private fun FolderChooserContent(
                     ?: if (pathsOnly) null else trail.joinToString(" / ") { it.second }
                 if (localVault) vaultFolder = viewModel.inspectLocalVaultFolder(here)
                 val canCreateVaultFolder = !existingOnly && (vaultFolder == LocalVaultFolder.EMPTY || vaultFolder == LocalVaultFolder.NOT_EMPTY)
-                if ((!pathsOnly && !importing) || canCreateVaultFolder) destination = viewModel.files.folderForSaving(here)
+                if ((!pathsOnly && !importing && onChooseReadable == null) || canCreateVaultFolder) {
+                    destination = viewModel.files.folderForSaving(here)
+                }
                 rows = if (vaultFolder?.kind != null) emptyList()
                     else viewModel.files.chooserEntries(here, showHidden, includeFiles = importing)
             }
@@ -214,6 +243,28 @@ private fun FolderChooserContent(
         } catch (error: Exception) {
             ensureActive()
             rows = emptyList(); failure = error.message ?: "This folder could not be read"
+            needsCredentials = (importing || onChooseReadable != null) && here != null && !vault &&
+                (error as? StorageException)?.reason == StorageError.AUTH && viewModel.vault.locked &&
+                !viewModel.vault.isOpen && viewModel.files.overNetwork(here)
+        }
+    }
+
+    fun unlock() {
+        if (authenticate == null || unlocking) return
+        val request = trail
+        unlocking = true
+        authenticate { proved ->
+            scope.launch {
+                if (trail !== request) return@launch
+                try {
+                    if (!proved) return@launch
+                    val reason = withContext(Dispatchers.IO) { viewModel.vault.openOrWhy() }
+                    if (trail !== request) return@launch
+                    if (reason == null) retry++ else failure = reason
+                } finally {
+                    if (trail === request) unlocking = false
+                }
+            }
         }
     }
 
@@ -259,7 +310,8 @@ private fun FolderChooserContent(
                 val previewSize = 40.dp
                 val thumbPx = with(LocalDensity.current) { previewSize.roundToPx() }
                 val showSelections = importing && here != null
-                LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                val listModifier = Modifier.weight(1f).fillMaxWidth()
+                LazyColumn(if (onChooseReadable != null) listModifier.testTag("readable-folder-chooser") else listModifier) {
                     items(rows.orEmpty(), key = { it.ref.provider + it.ref.key }) { entry ->
                         val ref = entry.ref
                         val childVault = if (localVault && here != null) produceState<LocalVaultFolder?>(null, ref) {
@@ -316,6 +368,10 @@ private fun FolderChooserContent(
                             Text(it, Modifier.padding(horizontal = 20.dp, vertical = 16.dp), style = MaterialTheme.typography.bodyMedium,
                                 color = if (failure != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        if (needsCredentials && authenticate != null) {
+                            FilledTonalButton(onClick = ::unlock, enabled = !unlocking,
+                                modifier = Modifier.padding(start = 20.dp)) { Text("Unlock") }
+                        }
                     }
                 }
                 HorizontalDivider()
@@ -331,13 +387,20 @@ private fun FolderChooserContent(
                             Text(if (selected.isEmpty()) "Import" else "Import (${selected.size})")
                         }
                     } else FilledTonalButton(enabled = when {
+                        onChooseReadable != null -> here != null && rows != null && failure == null
                         vaultKind != null -> rows != null && failure == null && vaultFolder?.selectableFor(vaultKind, existingOnly) == true
                         pathsOnly -> path != null
                         else -> destination != null
                     },
                         onClick = {
-                            val folder = if (localVault && here != null) Entry(here, trail.last().second, directory = true) else destination
-                            onChoose(folder, path)
+                            if (onChooseReadable != null && here != null) {
+                                if (!vault || here.provider in viewModel.unlockedFileVaults.value) {
+                                    onChooseReadable(here, requireNotNull(path))
+                                }
+                            } else {
+                                val folder = if (localVault && here != null) Entry(here, trail.last().second, directory = true) else destination
+                                onChoose(folder, path)
+                            }
                         }) { Text("Choose this folder") }
                 }
                 Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))

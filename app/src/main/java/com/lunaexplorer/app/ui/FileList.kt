@@ -7,6 +7,7 @@ import androidx.compose.ui.platform.LocalContext
 import android.content.Context
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -48,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.storage.SystemNames
+import com.lunaexplorer.app.storage.VirtualFolderMatch
 import com.lunaexplorer.core.*
 import com.lunaexplorer.app.model.*
 
@@ -61,6 +63,7 @@ internal fun BrowserContent(
 ) {
     val tabScrollState = rememberSaveableStateHolder()
     val archives = LocalArchives.current
+    val virtual = state.view as? View.VirtualFolder
     val listingLocation = (state.view as? View.Folder)?.listingLocation
     val openEntry: (Entry) -> Unit = remember(viewModel, archives, state.selected.isEmpty(), listingLocation) { { entry ->
         when {
@@ -76,7 +79,7 @@ internal fun BrowserContent(
     val tileThumb = remember(density) { with(density) { 108.dp.roundToPx() } }
 
     val positions = rememberSaveable { HashMap<List<String?>, IntArray>() }
-    val listingKey = listOf(state.activeTabId, state.listingRef?.provider, state.listingRef?.key)
+    val listingKey = listOf(state.activeTabId, state.listingRef?.provider, state.listingRef?.key) + listOfNotNull(virtual?.id)
     val position = positions[listingKey]
     val listState = key(listingKey) {
         rememberLazyListState(position?.get(0) ?: 0, position?.get(1) ?: 0)
@@ -136,7 +139,7 @@ internal fun BrowserContent(
         .background(if (hereHovered) MaterialTheme.colorScheme.tertiaryContainer else Color.Transparent)) {
         when {
             !state.ready -> EmptyState(Icons.Outlined.NightlightRound, "Opening", null)
-            state.location == null -> EmptyState(Icons.Outlined.FolderOpen, "No storage available",
+            state.location == null && virtual == null -> EmptyState(Icons.Outlined.FolderOpen, "No storage available",
                 "Turn on full storage access, or add a location through Android's picker.",
                 primary = "Turn on full access" to { actions.requestFullAccess() },
                 secondary = "Add a location" to { actions.grantFolder(null) })
@@ -170,9 +173,13 @@ internal fun BrowserContent(
                     "Add this folder" to { actions.grantFolder(state.directoryPath) }
                 } else null)
             state.entries.isEmpty() && !state.loading && !state.searching ->
-                if (state.searchActive) EmptyState(Icons.Outlined.SearchOff, "Nothing found", null,
-                    primary = "Close search" to { viewModel.closeSearch() })
-                else EmptyState(Icons.Outlined.FolderOpen, "Empty folder", null)
+                when {
+                    virtual != null -> EmptyState(Icons.Outlined.SearchOff, "No indexed matches", null,
+                        primary = "Edit virtual folder" to { viewModel.openVirtualFolderSettings(virtual.id) })
+                    state.searchActive -> EmptyState(Icons.Outlined.SearchOff, "Nothing found", null,
+                        primary = "Close search" to { viewModel.closeSearch() })
+                    else -> EmptyState(Icons.Outlined.FolderOpen, "Empty folder", null)
+                }
             else -> Column(Modifier.fillMaxSize()) {
                 state.error?.let { error ->
                     Surface(color = MaterialTheme.colorScheme.errorContainer) {
@@ -208,9 +215,11 @@ internal fun BrowserContent(
                                 val rows = state.entries
                                 val runs = state.rowSections
                                 val tile: @Composable (Entry) -> Unit = { entry ->
+                                    val match = virtual?.matches?.get(entry.ref)
                                     FileTile(entry, entry.ref in state.selected, selecting, tileThumb,
                                         gallery = mode == ViewMode.GALLERY,
                                         hoveredByArea = areaHover.value?.ref == entry.ref,
+                                        match = match, onMatch = { viewModel.openVirtualPage(entry) }, networkReads = virtual == null,
                                         onClick = { openEntry(entry) }, onSelect = { viewModel.toggleSelection(entry.ref) },
                                         onDrag = { viewModel.beginDrag(entry) },
                                         onDrop = if (entry.directory) ({ items: List<Entry> ->
@@ -237,9 +246,11 @@ internal fun BrowserContent(
                                 val rows = state.entries
                                 val runs = state.rowSections
                                 val row: @Composable (Entry) -> Unit = { entry ->
+                                    val match = virtual?.matches?.get(entry.ref)
                                     FileRow(entry, entry.ref in state.selected, selecting, rowThumb,
                                         mode = mode,
                                         hoveredByArea = areaHover.value?.ref == entry.ref,
+                                        match = match, onMatch = { viewModel.openVirtualPage(entry) }, networkReads = virtual == null,
                                         onClick = { openEntry(entry) }, onSelect = { viewModel.toggleSelection(entry.ref) },
                                         onDrag = { viewModel.beginDrag(entry) },
                                         onDrop = if (entry.directory) ({ items: List<Entry> ->
@@ -303,10 +314,13 @@ private fun FileRow(
     onDrag: () -> List<Entry>,
     onDrop: ((List<Entry>) -> Unit)?,
     hoveredByArea: Boolean,
+    match: VirtualFolderMatch?,
+    onMatch: () -> Unit,
+    networkReads: Boolean,
 ) {
     val compact = mode == ViewMode.COMPACT
     val detailed = mode == ViewMode.DETAILED
-    val thumbnail = if (compact) null else rememberThumbnail(entry, thumbPx)
+    val thumbnail = if (compact) null else rememberThumbnail(entry, thumbPx, networkReads = networkReads)
     val appIcon = rememberAppIcon(entry)
     val kind = fileKind(entry)
     val hiddenFade = LocalHiddenFade.current
@@ -368,6 +382,7 @@ private fun FileRow(
                 Text(detailedLine(entry), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            if (match != null) VirtualMatchDetail(match, onMatch.takeUnless { selecting })
         }
         if (entry.directory && !selecting) {
             Icon(Icons.Outlined.ChevronRight, null, Modifier.padding(start = 8.dp).size(16.dp).alpha(textFade),
@@ -395,8 +410,11 @@ private fun FileTile(
     onDrag: () -> List<Entry>,
     onDrop: ((List<Entry>) -> Unit)?,
     hoveredByArea: Boolean,
+    match: VirtualFolderMatch?,
+    onMatch: () -> Unit,
+    networkReads: Boolean,
 ) {
-    val thumbnail = rememberThumbnail(entry, thumbPx, folders = true)
+    val thumbnail = rememberThumbnail(entry, thumbPx, folders = true, networkReads = networkReads)
     val appIcon = rememberAppIcon(entry)
     val kind = fileKind(entry)
     val hiddenFade = LocalHiddenFade.current
@@ -444,14 +462,43 @@ private fun FileTile(
                 }
             }
         }
-        if (!gallery) {
+        if (!gallery || match != null) {
             Spacer(Modifier.height(4.dp))
             Text(entry.name, Modifier.fillMaxWidth().alpha(textFade), style = MaterialTheme.typography.bodyMedium, maxLines = 2,
                 minLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(if (entry.directory) "Folder" else formatBytes(entry.size), Modifier.fillMaxWidth().alpha(textFade),
+            if (!gallery) Text(if (entry.directory) "Folder" else formatBytes(entry.size), Modifier.fillMaxWidth().alpha(textFade),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
         }
+        if (match != null) Column(Modifier.fillMaxWidth().alpha(textFade)) {
+            VirtualMatchDetail(match, onMatch.takeUnless { selecting })
+        }
     }
+}
+
+@Composable
+private fun VirtualMatchDetail(match: VirtualFolderMatch, onMatch: (() -> Unit)?) {
+    Text(match.location, style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+    val page = match.page?.takeIf { viewerFor(match.entry) == ViewerKind.PDF }?.plus(1)
+    val preview = listOfNotNull(page?.let { "Page $it" }, match.snippet?.takeUnless { it.isBlank() }).joinToString("  ·  ")
+    if (preview.isNotEmpty()) {
+        val link = page != null && onMatch != null
+        Text(preview,
+            modifier = if (page != null && onMatch != null) Modifier.clickable(onClickLabel = "Open page $page", role = Role.Button, onClick = onMatch)
+                .padding(vertical = 4.dp) else Modifier,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (link) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+private fun BrowserViewModel.openVirtualPage(entry: Entry) {
+    val current = state.value
+    if (current.screen != Screen.BROWSER || current.selected.isNotEmpty() || viewerFor(entry) != ViewerKind.PDF) return
+    if (entry.ref.isVaultEntry && entry.ref.provider !in unlockedFileVaults.value) return
+    val view = current.view as? View.VirtualFolder ?: return
+    val page = view.matches[entry.ref]?.page ?: return
+    requireArchivePassword(entry) { showOverlay(Overlay.Viewer(entry, ViewerKind.PDF, page)) }
 }
 
 private fun rowDetail(entry: Entry): String = listOfNotNull(

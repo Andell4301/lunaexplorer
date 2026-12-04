@@ -16,6 +16,7 @@ import com.lunaexplorer.app.model.ExplorerAction
 import com.lunaexplorer.app.model.ExplorerAction.*
 import com.lunaexplorer.app.model.ExplorerSurface
 import com.lunaexplorer.app.model.Overlay
+import com.lunaexplorer.app.model.View
 import com.lunaexplorer.app.storage.metadataFormat
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
@@ -104,8 +105,11 @@ internal fun selectionActionItems(
     onExtract: () -> Unit,
 ): List<SelectionActionItem> {
     val menus = state.preferences.explorerMenus
-    val configured = menus.actions(surface)
     val customized = menus.isCustomized(surface)
+    val actions = menus.actions(surface)
+    val configured = if (surface == ExplorerSurface.SELECTION_MENU && !customized && state.view is View.VirtualFolder) {
+        listOf(GO_TO_LOCATION) + actions
+    } else actions
     val defaultBar = surface == ExplorerSurface.SELECTION_BAR && !customized
     val entries = selection.entries
     val single = selection.single
@@ -153,7 +157,9 @@ internal fun selectionActionItems(
                 }
             }
             GO_TO_LOCATION -> if (single != null && state.searchActive) {
-                action(id) { viewModel.revealEntry(single) }
+                action(id, label = if (state.view is View.VirtualFolder) "Open containing folder" else id.label) {
+                    viewModel.revealEntry(single)
+                }
             } else null
             TERMINAL_HERE -> if (terminal != null && canOpenTerminal) {
                 action(id) { viewModel.showOverlay(terminal) }
@@ -187,7 +193,8 @@ internal fun selectionActionItems(
             EXTRACT_ARCHIVE -> if (!selection.insideArchive && single != null && selection.canOpenAs && archives?.canExtract(single) == true) {
                 action(id, label = "Extract", activate = onExtract)
             } else null
-            ADD_TO_ARCHIVE -> if (selection.canCopy && (state.dropHere != null || state.searchActive && state.location != null)) {
+            ADD_TO_ARCHIVE -> if (selection.canCopy && (state.dropHere != null || state.view is View.VirtualFolder ||
+                    state.searchActive && state.location != null)) {
                 action(id, activate = onArchive)
             } else null
             MERGE_PDFS -> if (selection.resolved && canMergePdfs(entries)) {

@@ -5,15 +5,16 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.BrowserTab
 import com.lunaexplorer.app.model.FolderView
 import com.lunaexplorer.app.model.Location
-import com.lunaexplorer.app.model.inFileVault
-import com.lunaexplorer.app.model.withoutLocations
-import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.RECENT_LOCATION_LIMIT
+import com.lunaexplorer.app.model.VirtualFolderConfig
+import com.lunaexplorer.app.model.inFileVault
+import com.lunaexplorer.app.model.withoutLocations
 import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
 import com.lunaexplorer.app.storage.transfer.TransferAccount
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -26,6 +27,7 @@ data class SessionDocument(
     val homeBookmarks: List<Bookmark> = emptyList(),
     val recent: List<Location> = emptyList(),
     val preferences: Preferences = Preferences(),
+    val virtualFolders: VirtualFolderConfig = VirtualFolderConfig(),
     val folderViews: Map<String, FolderView> = emptyMap(),
     val smbAccounts: List<SmbAccount> = emptyList(),
     val b2Accounts: List<B2Account> = emptyList(),
@@ -37,25 +39,33 @@ data class SessionDocument(
 object SessionCodec {
     val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; encodeDefaults = false }
 
-    fun encode(state: BrowserState): String = json.encodeToString(SessionDocument(
-        tabs = state.tabs.mapNotNull { tab -> tab.withoutLocations { location -> location.crumbs.any { it.ref.isVaultEntry } } },
-        activeTabId = state.activeTabId,
-        bookmarks = state.bookmarks.filterNot { it.inFileVault },
-        homeBookmarks = state.homeBookmarks.filterNot { it.inFileVault },
-        recent = state.recent.filterNot { location -> location.crumbs.any { it.ref.isVaultEntry } }.take(RECENT_LOCATION_LIMIT),
-        preferences = state.preferences,
-        folderViews = state.folderViews,
-        smbAccounts = state.smbAccounts,
-        b2Accounts = state.b2Accounts,
-        transferAccounts = state.transferAccounts,
-        webDavCertificates = state.webDavCertificates,
-        vaultLocked = state.vaultLocked,
-    ))
+    fun encode(state: BrowserState): String {
+        val virtual = state.virtualFolders.persistent()
+        val ids = virtual.folders.mapTo(HashSet()) { it.id }
+        return json.encodeToString(SessionDocument(
+            tabs = state.tabs.mapNotNull { tab -> tab.withoutLocations { location -> location.crumbs.any { it.ref.isVaultEntry } }
+                ?.copy(virtualFolderId = tab.virtualFolderId?.takeIf { it in ids }) },
+            activeTabId = state.activeTabId,
+            bookmarks = state.bookmarks.filterNot { it.inFileVault },
+            homeBookmarks = state.homeBookmarks.filterNot { it.inFileVault },
+            recent = state.recent.filterNot { location -> location.crumbs.any { it.ref.isVaultEntry } }.take(RECENT_LOCATION_LIMIT),
+            preferences = state.preferences,
+            virtualFolders = virtual,
+            folderViews = state.folderViews,
+            smbAccounts = state.smbAccounts,
+            b2Accounts = state.b2Accounts,
+            transferAccounts = state.transferAccounts,
+            webDavCertificates = state.webDavCertificates,
+            vaultLocked = state.vaultLocked,
+        ))
+    }
 
     fun decode(raw: String): BrowserState {
         val document = json.decodeFromString<SessionDocument>(raw)
+        val virtual = document.virtualFolders.persistent()
+        val ids = virtual.folders.mapTo(HashSet()) { it.id }
         val tabs = document.tabs.filter { it.history.isNotEmpty() }
-            .map { it.copy(index = it.index.coerceIn(it.history.indices)) }
+            .map { it.copy(index = it.index.coerceIn(it.history.indices), virtualFolderId = it.virtualFolderId?.takeIf { id -> id in ids }) }
             .take(12)
         return BrowserState(
             tabs = tabs,
@@ -64,6 +74,7 @@ object SessionCodec {
             homeBookmarks = document.homeBookmarks,
             recent = document.recent.take(RECENT_LOCATION_LIMIT),
             preferences = document.preferences,
+            virtualFolders = virtual,
             folderViews = document.folderViews,
             smbAccounts = document.smbAccounts,
             b2Accounts = document.b2Accounts,

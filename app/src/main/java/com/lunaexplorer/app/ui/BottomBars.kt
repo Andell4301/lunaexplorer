@@ -221,10 +221,15 @@ internal fun selectionCapabilities(state: BrowserState, viewModel: BrowserViewMo
     val resolved = state.screen == Screen.BROWSER && entries.isNotEmpty() && entries.size == state.selected.size
     val canCopy = resolved && entries.all { it.directory || Capability.READ in it.capabilities }
     val canDelete = resolved && entries.all { Capability.DELETE in it.capabilities }
+    val canRenameHere = when {
+        state.view is View.VirtualFolder -> entries.size == 1
+        state.searchActive -> entries.size > 1
+        else -> true
+    }
     return SelectionCapabilities(entries, resolved, viewModel.insideArchive(), canCopy,
         canMove = canCopy && canDelete,
         canShare = resolved && entries.all { !it.directory && Capability.READ in it.capabilities },
-        canRename = resolved && (!state.searchActive || entries.size > 1) && entries.all { Capability.RENAME in it.capabilities },
+        canRename = resolved && canRenameHere && entries.all { Capability.RENAME in it.capabilities },
         canDelete = canDelete)
 }
 

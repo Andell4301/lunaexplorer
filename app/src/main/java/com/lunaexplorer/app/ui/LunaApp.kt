@@ -62,6 +62,7 @@ internal val LocalThumbnails = staticCompositionLocalOf<ThumbnailLoader?> { null
 internal val LocalVaultThumbnailLimits = compositionLocalOf<Map<String, Long>> { emptyMap() }
 internal val LocalUnlockedVaults = staticCompositionLocalOf<StateFlow<Set<String>>?> { null }
 internal val LocalAuthenticateFileVault = staticCompositionLocalOf<suspend () -> Boolean> { { false } }
+internal val LocalUnlockCredentialVault = staticCompositionLocalOf<(((Boolean) -> Unit) -> Unit)?> { null }
 internal val LocalNetworkThumbnails = compositionLocalOf<Map<String, NetworkThumbnails>> { emptyMap() }
 
 @Composable
@@ -100,6 +101,7 @@ fun LunaApp(viewModel: BrowserViewModel, actions: LunaActions,
                 LocalVaultThumbnailLimits provides vaultLimits,
                 LocalUnlockedVaults provides viewModel.unlockedFileVaults,
                 LocalAuthenticateFileVault provides actions.authenticateFileVault,
+                LocalUnlockCredentialVault provides actions.unlockVault,
                 LocalNetworkThumbnails provides state.preferences.networkThumbnails,
                 LocalArchives provides viewModel.archives,
                 LocalPinching provides pinching,
@@ -191,7 +193,8 @@ private fun LunaScaffold(
 
     // The settings window covers this one and shows messages itself.
     val covered = when (state.overlay) {
-        Overlay.Settings, Overlay.HomeSettings, Overlay.SidebarSettings, Overlay.VaultSettings, Overlay.CredentialSettings -> true
+        Overlay.Settings, Overlay.HomeSettings, Overlay.SidebarSettings, Overlay.VaultSettings, Overlay.CredentialSettings,
+        Overlay.VirtualFolderSettings -> true
         else -> false
     }
     LaunchedEffect(state.message, covered) {
@@ -251,11 +254,16 @@ private fun LunaScaffold(
                                 enter = expandVertically() + fadeIn(),
                                 exit = shrinkVertically() + fadeOut(),
                             ) { TabsBar(state, viewModel) }
-                            AnimatedVisibility(
-                                visible = state.searchActive && state.screen == Screen.BROWSER,
-                                enter = expandVertically() + fadeIn(),
-                                exit = shrinkVertically() + fadeOut(),
-                            ) { SearchStrip(state, viewModel) }
+                            val virtual = state.view as? View.VirtualFolder
+                            if (virtual != null && state.screen == Screen.BROWSER) {
+                                VirtualFolderStrip(virtual, state, viewModel)
+                            } else {
+                                AnimatedVisibility(
+                                    visible = state.searchActive && state.screen == Screen.BROWSER,
+                                    enter = expandVertically() + fadeIn(),
+                                    exit = shrinkVertically() + fadeOut(),
+                                ) { SearchStrip(state, viewModel) }
+                            }
                             // Holds the last value so the strip keeps its content during the exit animation.
                             val shownOpening = remember { arrayOfNulls<ArchiveOpening>(1) }
                             state.openingArchive?.let { shownOpening[0] = it }
@@ -412,8 +420,12 @@ private fun LunaScaffold(
             presets = DOT_FILES, onDismiss = dismiss) {
             viewModel.files.createTextFile(it); dismiss()
         }
-        Overlay.Archive -> ArchiveDialog(state.selectedEntries, onDismiss = dismiss) { name, options, deleteAfter ->
-            viewModel.operations.createArchive(state.selectedEntries, name, options, deleteAfter); dismiss()
+        Overlay.Archive -> if (state.view is View.VirtualFolder) {
+            VirtualFolderArchiveDialog(state, viewModel, dismiss)
+        } else {
+            ArchiveDialog(state.selectedEntries, onDismiss = dismiss) { name, options, deleteAfter ->
+                viewModel.operations.createArchive(state.selectedEntries, name, options, deleteAfter); dismiss()
+            }
         }
         Overlay.Extract -> if (viewModel.insideArchive()) {
             LaunchedEffect(Unit) {
@@ -422,7 +434,8 @@ private fun LunaScaffold(
                 dismiss()
             }
         } else state.selectedEntries.singleOrNull()?.let { archive ->
-            ExtractDialog(archive, onDismiss = dismiss) { into, password, here, deleteAfter, keepBoth ->
+            ExtractDialog(archive, onDismiss = dismiss, canExtractHere = state.view !is View.VirtualFolder) {
+                into, password, here, deleteAfter, keepBoth ->
                 if (here) viewModel.operations.extractArchive(archive, into, password, deleteAfter, keepBoth)
                 else {
                     viewModel.operations.carryExtract(archive, ExtractPlan(into, password, deleteAfter, keepBoth))
@@ -447,12 +460,14 @@ private fun LunaScaffold(
             onChange = viewModel::setViewOptions,
             onDismiss = dismiss,
         )
-        Overlay.Settings, Overlay.HomeSettings, Overlay.SidebarSettings, Overlay.VaultSettings, Overlay.CredentialSettings -> SettingsScreen(state, viewModel, actions,
+        Overlay.Settings, Overlay.HomeSettings, Overlay.SidebarSettings, Overlay.VaultSettings, Overlay.CredentialSettings,
+        Overlay.VirtualFolderSettings -> SettingsScreen(state, viewModel, actions,
             initialPage = when (overlay) {
                 Overlay.HomeSettings -> SettingsPage.HOME
                 Overlay.SidebarSettings -> SettingsPage.SIDEBAR
                 Overlay.VaultSettings -> SettingsPage.VAULTS
                 Overlay.CredentialSettings -> SettingsPage.CREDENTIALS
+                Overlay.VirtualFolderSettings -> SettingsPage.VIRTUAL_FOLDERS
                 else -> null
             },
             onRecycleBin = { viewModel.showScreen(Screen.RECYCLE_BIN) }, onDismiss = dismiss)
@@ -471,7 +486,7 @@ private fun LunaScaffold(
             onConfirm = { viewModel.operations.confirmOverwrite(overlay) },
         )
         is Overlay.Properties -> PropertiesScreen(overlay.entries, viewModel, dismiss)
-        is Overlay.Viewer -> ViewerScreen(overlay.entry, overlay.kind, viewModel, dismiss)
+        is Overlay.Viewer -> ViewerScreen(overlay.entry, overlay.kind, viewModel, overlay.initialPage, dismiss)
         is Overlay.Package -> PackageSheet(overlay.entry, viewModel,
             onInstall = { show(Overlay.Install(overlay.entry)) },
             onBrowse = { dismiss(); viewModel.browseArchive(overlay.entry) },

@@ -23,6 +23,7 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
 import com.lunaexplorer.app.storage.transfer.TransferAccount
+import com.lunaexplorer.core.isVaultEntry
 
 @Composable
 internal fun SettingsScreen(
@@ -65,7 +66,9 @@ internal fun SettingsScreen(
     var editingTransfer by remember { mutableStateOf<Pair<TransferAccount, Boolean>?>(null) }
     var confirmDiscard by remember { mutableStateOf(false) }
     var viewingLog by remember { mutableStateOf(false) }
-    val procedureBack = remember { ProcedureSettingsBack() }
+    val procedureBack = remember { SettingsEditorBack() }
+    val virtualFolderBack = remember { SettingsEditorBack() }
+    var virtualFolderVault by remember { mutableStateOf(false) }
     val recordingLog by viewModel.debugLog.recording.collectAsState()
     val leave: () -> Unit = {
         when {
@@ -74,6 +77,7 @@ internal fun SettingsScreen(
                 query = ""
             }
             page == SettingsPage.PROCEDURES && procedureBack.action != null -> procedureBack.action?.invoke()
+            page == SettingsPage.VIRTUAL_FOLDERS && virtualFolderBack.action != null -> virtualFolderBack.action?.invoke()
             searchResult?.location == location -> showResults()
             location.networkCredentials -> location = location.copy(networkCredentials = false)
             page == SettingsPage.CREDENTIALS && credentialOrigin != null -> {
@@ -108,7 +112,10 @@ internal fun SettingsScreen(
             viewModel.dismissMessage()
         }
     }
-    val protectWindow = vaultKind != null || page == SettingsPage.CREDENTIALS
+    val protectWindow = vaultKind != null || page == SettingsPage.CREDENTIALS ||
+        page == SettingsPage.VIRTUAL_FOLDERS && preferences.blockVaultScreenshots &&
+        (virtualFolderVault || state.virtualFolders.sources.any { it.ref.isVaultEntry } ||
+            state.virtualFolders.folders.any { it.vaultRefs.isNotEmpty() })
     ProtectDialogOverview(protectWindow)
     val properties = if (protectWindow) DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)
         else vaultDialogProperties(usePlatformDefaultWidth = false)
@@ -184,6 +191,8 @@ internal fun SettingsScreen(
                                 onOpenDefaults = { location = location.copy(detail = SettingsDetail.DEFAULTS) },
                                 onFolderViews = { location = location.copy(detail = SettingsDetail.FOLDERS) },
                             )
+                            SettingsPage.VIRTUAL_FOLDERS -> VirtualFolderSettings(state, viewModel,
+                                onProtectVault = { virtualFolderVault = it }, onBackChanged = { virtualFolderBack.action = it })
                             SettingsPage.VAULTS -> if (vaultKind == null) {
                                 VaultSettings(preferences, viewModel, onChange, location, ::navigate)
                             } else key(vaultKind) { RemoteVaultSettings(vaultKind, viewModel, onDismiss) }
@@ -286,4 +295,4 @@ internal fun SettingsScreen(
     })
 }
 
-private class ProcedureSettingsBack { var action: (() -> Unit)? = null }
+private class SettingsEditorBack { var action: (() -> Unit)? = null }

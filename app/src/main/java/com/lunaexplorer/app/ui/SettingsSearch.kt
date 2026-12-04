@@ -72,6 +72,7 @@ private val settingsIndex by lazy {
             SettingsPage.VAULTS -> "encrypted gocryptfs Cryptomator"
             SettingsPage.SIDEBAR -> "drawer navigation"
             SettingsPage.EXPLORER -> "customize action menus rearrange reorder hide show"
+            SettingsPage.VIRTUAL_FOLDERS -> "saved searches indexed sources filters OCR full text"
             else -> ""
         })
         for (surface in ExplorerSurface.entries) addHit(SettingsPage.EXPLORER, surface.label, explorerSurface = surface,

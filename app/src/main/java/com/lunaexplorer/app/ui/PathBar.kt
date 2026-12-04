@@ -56,10 +56,11 @@ internal fun PathBar(
     val folder = browsing && state.view is View.Folder
     val category = (state.view as? View.Category)?.category
     val search = state.view as? View.Search
-    val volume = search?.root ?: state.location?.ref
+    val virtual = (state.view as? View.VirtualFolder)?.takeIf { browsing }
+    val volume = if (virtual != null) null else search?.root ?: state.location?.ref
     val vault = volume?.takeIf { browsing && category == null && it.isVaultEntry }
     val selection = if (browsing && selectionMenu != null) state.selected else emptySet()
-    var pathMenu by remember(state.activeTabId, state.screen, state.location?.ref, search?.filter, category) { mutableStateOf(false) }
+    var pathMenu by remember(state.activeTabId, state.screen, state.location?.ref, search?.filter, category, virtual?.id) { mutableStateOf(false) }
     var importing by remember(vault, folder) { mutableStateOf(false) }
     if (importing && vault != null && folder) {
         VaultImportChooser(viewModel, state.preferences.showHidden, vault, onDismiss = { importing = false }) { files ->
@@ -101,10 +102,12 @@ internal fun PathBar(
                         style = MaterialTheme.typography.titleMedium)
                     category != null -> Text(category.label, Modifier.padding(horizontal = 8.dp),
                         style = MaterialTheme.typography.titleMedium)
+                    virtual != null -> Text(virtual.title, Modifier.padding(horizontal = 8.dp),
+                        style = MaterialTheme.typography.titleMedium, maxLines = 1)
                     crumbs.isEmpty() -> Text("Luna", Modifier.padding(horizontal = 8.dp),
                         style = MaterialTheme.typography.titleMedium)
                 }
-                if (tool == null && category == null) crumbs.forEachIndexed { index, crumb ->
+                if (tool == null && category == null && virtual == null) crumbs.forEachIndexed { index, crumb ->
                     if (index > 0) {
                         Icon(Icons.Outlined.ChevronRight, null, Modifier.size(14.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -127,7 +130,7 @@ internal fun PathBar(
                 }
             }
 
-            if (state.screen == Screen.BROWSER && state.entries.isNotEmpty() && !state.loading) {
+            if (state.screen == Screen.BROWSER && virtual == null && state.entries.isNotEmpty() && !state.loading) {
                 Text(state.entries.size.toString(), Modifier.padding(horizontal = 6.dp),
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -164,13 +167,18 @@ internal fun PathBar(
             if (state.screen == Screen.HOME) {
                 ToolIcon(Icons.Outlined.Tune, "Customize Home screen") { viewModel.showOverlay(Overlay.HomeSettings) }
             }
-            ToolIcon(Icons.Outlined.Search,
-                if (state.screen == Screen.HOME) "Search storage" else "Search this folder",
-                enabled = searchable, onClick = onSearch)
-            key(state.activeTabId, state.screen, volume, folder, search?.filter, category, selection) {
+            if (virtual != null) {
+                ToolIcon(Icons.Outlined.FilterAlt, "Filter files", onClick = onFilter)
+            } else {
+                ToolIcon(Icons.Outlined.Search,
+                    if (state.screen == Screen.HOME) "Search storage" else "Search this folder",
+                    enabled = searchable, onClick = onSearch)
+            }
+            key(state.activeTabId, state.screen, volume, folder, search?.filter, category, virtual?.id, selection) {
                 var menu by remember { mutableStateOf(false) }
                 val label = when {
                     selection.isNotEmpty() -> "Selection actions"
+                    virtual != null -> "Virtual folder actions"
                     browsing && state.searchActive -> "Results actions"
                     browsing -> "Folder actions"
                     else -> "Page actions"
@@ -265,7 +273,14 @@ internal fun PathBar(
                                     }
                                 }
                             } else emptyList()
-                            PathMenuGroups(listOf(create, listing, navigation, tools, vaultActions), configured, dismiss)
+                            if (virtual != null) {
+                                state.virtualFolders.folders.firstOrNull { it.id == virtual.id }?.let {
+                                    VirtualFolderActions(it, viewModel, dismiss)
+                                    HorizontalDivider()
+                                }
+                            }
+                            PathMenuGroups(listOf(create, listing, navigation, tools, vaultActions), configured, dismiss,
+                                showEmpty = virtual == null)
                         }
                     }
                 }
@@ -283,10 +298,11 @@ private data class PathMenuAction(
 )
 
 @Composable
-private fun PathMenuGroups(groups: List<List<PathMenuAction>>, configured: List<ExplorerAction>, dismiss: () -> Unit) {
+private fun PathMenuGroups(groups: List<List<PathMenuAction>>, configured: List<ExplorerAction>, dismiss: () -> Unit,
+    showEmpty: Boolean) {
     val available = groups.flatMapIndexed { index, group -> group.map { it.id to (index to it) } }.toMap()
     val visible = configured.mapNotNull(available::get)
-    if (visible.isEmpty()) {
+    if (visible.isEmpty() && showEmpty) {
         DropdownMenuItem(text = { Text("No actions here") }, enabled = false, onClick = {})
     }
     var previousGroup = -1
@@ -306,10 +322,12 @@ internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel) {
             Row(Modifier.weight(1f).fastHorizontalScroll(rememberScrollState())) {
                 state.tabs.forEach { tab ->
                     val active = tab.id == state.activeTabId
+                    val virtual = state.virtualFolders.folders.firstOrNull { it.id == tab.virtualFolderId }
                     val title = tab.screen.title.ifEmpty {
-                        screenshots.concealedTitle(tab.location, state.roots) ?: tab.location.title
+                        virtual?.let { screenshots.virtualTitle(it, active && (state.view as? View.VirtualFolder)?.id == it.id) }
+                            ?: screenshots.concealedTitle(tab.location, state.roots) ?: tab.location.title
                     }
-                    val droppable = tab.screen == Screen.BROWSER
+                    val droppable = tab.screen == Screen.BROWSER && tab.virtualFolderId == null
                     var hovered by remember(tab.id) { mutableStateOf(false) }
                     val target = rememberDropTarget(onHover = { hovered = it }) { items ->
                         viewModel.dropOnto(items, tab.location.ref, tab.location.title)
@@ -325,7 +343,10 @@ internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel) {
                             .then(if (droppable) Modifier.lunaDropTarget(target) else Modifier)) {
                         Column {
                             Row(Modifier.height(48.dp).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                if (tab.screen == Screen.BROWSER && tab.location.ref.isVaultEntry) {
+                                if (tab.screen == Screen.BROWSER && virtual != null) {
+                                    Icon(Icons.Outlined.FolderSpecial, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(4.dp))
+                                } else if (tab.screen == Screen.BROWSER && tab.location.ref.isVaultEntry) {
                                     Icon(Icons.Outlined.Lock, "Vault", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
                                     Spacer(Modifier.width(4.dp))
                                 }

@@ -16,7 +16,8 @@ data class ExtractPlan(
 )
 
 /** With [extract] set, the entry is an archive to unpack at the paste target, not a file to copy. */
-data class Clipboard(val entries: List<Entry>, val move: Boolean, val extract: ExtractPlan? = null)
+data class Clipboard(val entries: List<Entry>, val move: Boolean, val extract: ExtractPlan? = null,
+    val expectedSources: List<ExpectedOperationSource> = emptyList())
 
 @Serializable
 data class ConflictRow(val ref: NodeRef? = null, val directory: Boolean = false, val name: String = "")
@@ -61,6 +62,8 @@ data class BrowserState(
     val roots: List<StorageRoot> = emptyList(), val bookmarks: List<Bookmark> = emptyList(),
     val homeBookmarks: List<Bookmark> = emptyList(),
     val recent: List<Location> = emptyList(), val preferences: Preferences = Preferences(),
+    val virtualFolders: VirtualFolderConfig = VirtualFolderConfig(),
+    val virtualFolderEditorId: String? = null,
     /** Keyed by path, least recently set first. The oldest entries are evicted at the limit. */
     val folderViews: Map<String, FolderView> = emptyMap(),
     val filter: String = "",
@@ -105,7 +108,11 @@ data class BrowserState(
     val directory: Entry? get() = (view as? View.Folder)?.directory
     val directoryPath: String? get() = (view as? View.Folder)?.path
     val folderKey: String? get() = (view as? View.Folder)?.folderKey
-    val folderPreferences: Preferences get() = preferences.inFolder(folderViews[folderKey])
+    val folderPreferences: Preferences get() {
+        val virtual = (view as? View.VirtualFolder)?.let { view -> virtualFolders.folders.find { it.id == view.id } }
+        return if (virtual == null) preferences.inFolder(folderViews[folderKey])
+            else preferences.copy(sort = virtual.sort, descending = virtual.descending, sections = virtual.sections)
+    }
     val listingRef: NodeRef? get() = (view as? View.Folder)?.listingRef
     // Visible rows can still belong to the previous folder while the next listing loads.
     val dropHere: Entry? get() = (view as? View.Folder)

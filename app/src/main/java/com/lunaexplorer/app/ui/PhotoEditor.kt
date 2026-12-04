@@ -305,11 +305,13 @@ private fun PhotoPreview(source: PhotoSource, edits: PhotoEdits, crop: PhotoCrop
 }
 
 @Composable
-private fun CropHandles(crop: PhotoCrop, viewport: ZoomImageViewport, photoSize: IntSize, onChange: (PhotoCrop) -> Unit) {
+internal fun CropHandles(crop: PhotoCrop, viewport: ZoomImageViewport, photoSize: IntSize,
+    onChange: (PhotoCrop) -> Unit, enabled: Boolean = true) {
     val current by rememberUpdatedState(crop)
     val image by rememberUpdatedState(viewport.image)
     val changed by rememberUpdatedState(onChange)
-    Canvas(Modifier.fillMaxSize().pointerInput(photoSize) {
+    Canvas(Modifier.fillMaxSize().pointerInput(photoSize, enabled) {
+        if (!enabled) return@pointerInput
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             val bounds = image

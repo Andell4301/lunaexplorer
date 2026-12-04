@@ -226,12 +226,14 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
             if (original.first.type != OperationType.CREATE_FOLDER && rows.none { it.ref != null }) return@io false
             val retried = if (name == null) rows else rows.take(1)
             val remaining = if (name == null) emptyList() else rows.drop(1)
+            val sources = retried.mapNotNull { it.ref }
             val replacement = original.first.copy(
                 id = UUID.randomUUID().toString(),
-                sources = retried.mapNotNull { it.ref },
+                sources = sources,
                 retryVaults = original.first.vaultProviders,
                 name = name ?: original.first.name,
                 conflictPolicy = if (name == null) policy else ConflictPolicy.ASK,
+                expectedSources = original.first.expectedSources.filter { it.ref in sources },
             )
             insertOperation(replacement, "Resolve: ${original.second}")
             val vault = replacement.involvesVault

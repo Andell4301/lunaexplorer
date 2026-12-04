@@ -64,7 +64,7 @@ internal enum class PhotoFormat(val extension: String, val mimeType: String, val
 internal const val MAX_PHOTO_BYTES = 96L * 1024 * 1024
 private const val MAX_PHOTO_PIXELS = 320_000_000L
 private const val MAX_PHOTO_EDGE = 100_000
-private const val MAX_PHOTO_TILE_PIXELS = 4_194_304L
+internal const val MAX_PHOTO_TILE_PIXELS = 4_194_304L
 
 private val photoExtensions = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic", "heif", "avif")
 private val photoMimeTypes = setOf("image/jpeg", "image/png", "image/webp", "image/bmp", "image/heic", "image/heif", "image/avif")

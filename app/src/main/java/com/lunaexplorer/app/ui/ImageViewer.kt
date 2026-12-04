@@ -29,6 +29,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BurstMode
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -41,6 +42,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -73,6 +75,7 @@ import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -82,6 +85,9 @@ import kotlin.math.roundToInt
 
 /** At or below this scale the image counts as fitted and horizontal drags go to the pager. */
 internal const val FITTED = 1.01f
+
+private data class ImageTextPicture(val bitmap: Bitmap, val detail: PhotoSource? = null)
+private data class ImageTextPage(val entry: Entry, val picture: ImageTextPicture)
 
 @Composable
 internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
@@ -103,11 +109,14 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
     // The bytes of each loaded GIF with more than one frame, so its frames open without a second read.
     val animated = remember { mutableStateMapOf<NodeRef, ByteArray>() }
     val editable = remember { mutableStateMapOf<NodeRef, Boolean>() }
+    val textPictures = remember { mutableStateMapOf<NodeRef, ImageTextPicture>() }
     var editing by remember { mutableStateOf<Entry?>(null) }
     var frames by remember { mutableStateOf<Entry?>(null) }
+    var readingText by remember(entry.ref) { mutableStateOf<ImageTextPage?>(null) }
     val framesOf = frames?.takeIf { it.ref in animated }
+    val textPage = readingText
     var barShown by remember { mutableStateOf(true) }
-    SystemBars(shown = barShown || framesOf != null || editing != null)
+    SystemBars(shown = barShown || framesOf != null || editing != null || textPage != null)
 
     val photo = editing
     if (photo != null) {
@@ -119,8 +128,8 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
         HorizontalPager(
             state = pager,
             modifier = Modifier.fillMaxSize().then(if (pageScale <= FITTED) Modifier.fastScroll(pager) else Modifier)
-                .then(if (framesOf != null) Modifier.clearAndSetSemantics {} else Modifier),
-            userScrollEnabled = pageScale <= FITTED,
+                .then(if (framesOf != null || textPage != null) Modifier.clearAndSetSemantics {} else Modifier),
+            userScrollEnabled = pageScale <= FITTED && textPage == null,
             beyondViewportPageCount = 1,
         ) { page ->
             ImagePage(
@@ -132,10 +141,15 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
                 onEditable = { enabled ->
                     if (enabled) editable[siblings[page].ref] = true else editable -= siblings[page].ref
                 },
+                onTextPicture = { picture ->
+                    if (picture != null) textPictures[siblings[page].ref] = picture else textPictures -= siblings[page].ref
+                },
                 onTap = { barShown = !barShown },
             )
         }
-        if (framesOf != null) {
+        if (textPage != null) {
+            ImageTextViewer(textPage.entry, textPage.picture.bitmap, textPage.picture.detail, viewModel) { readingText = null }
+        } else if (framesOf != null) {
             GifFrames(framesOf.name, animated.getValue(framesOf.ref), onBack = { frames = null })
         } else {
             AnimatedVisibility(barShown, enter = fadeIn(), exit = fadeOut()) {
@@ -149,6 +163,15 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
                             viewModel = viewModel,
                             subtitle = if (siblings.size > 1) "${pager.currentPage + 1} of ${siblings.size}" else null,
                             subtitleColor = Color.White.copy(alpha = 0.7f),
+                            menuItems = { dismiss ->
+                                textPictures[current.ref]?.let { picture ->
+                                    DropdownMenuItem(text = { Text("Copy text") },
+                                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = {
+                                            dismiss()
+                                            readingText = ImageTextPage(current, picture)
+                                        })
+                                }
+                            },
                         ) {
                             if (current.ref in animated) ToolIcon(Icons.Outlined.BurstMode, "Frames") { frames = current }
                             if (current.ref in editable) ToolIcon(Icons.Outlined.Edit, "Edit photo") { editing = current }
@@ -180,6 +203,7 @@ private fun ImagePage(
     onScaleChanged: (Float) -> Unit,
     onFrames: (ByteArray?) -> Unit,
     onEditable: (Boolean) -> Unit,
+    onTextPicture: (ImageTextPicture?) -> Unit,
     onTap: () -> Unit,
 ) {
     val svg = isSvg(entry)
@@ -195,7 +219,7 @@ private fun ImagePage(
         if (moving != null) { if (isCurrent) moving.start() else moving.stop() }
         onDispose { moving?.stop() }
     }
-    DisposableEffect(entry.ref) { onDispose { onFrames(null); onEditable(false) } }
+    DisposableEffect(entry.ref) { onDispose { onFrames(null); onEditable(false); onTextPicture(null) } }
 
     LaunchedEffect(entry.ref, stagedPhoto && isCurrent) {
         if (stagedPhoto) {
@@ -204,8 +228,9 @@ private fun ImagePage(
             try {
                 val file = viewModel.files.stagePhotoForEditor(entry).getOrThrow()
                 staged = file
-                val preview = withContext(Dispatchers.IO) { openPhotoSource(file, photoPreviewPixels).preview.asImageBitmap() }
+                val preview = withContext(Dispatchers.IO) { openPhotoSource(file, photoPreviewPixels).use { it.preview.asImageBitmap() } }
                 image = BitmapPainter(preview)
+                onTextPicture(ImageTextPicture(preview.asAndroidBitmap()))
                 onEditable(true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -219,60 +244,87 @@ private fun ImagePage(
             }
             return@LaunchedEffect
         }
-        val result = viewModel.files.readBytes(entry, limit = if (svg) MAX_SVG_BYTES.toLong() else MAX_PHOTO_BYTES,
-            budgetNetwork = svg)
-        result.fold(
-            onSuccess = { bytes ->
-                if (svg) {
-                    val decoded = withContext(Dispatchers.Default) {
-                        try {
-                            SvgPreview.decode(bytes, checkActive = { ensureActive() }).asImageBitmap()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            ensureActive()
-                            null
-                        } catch (_: LinkageError) {
-                            ensureActive()
-                            null
+        var detail: PhotoSource? = null
+        var vaultBytes: ByteArray? = null
+        try {
+            viewModel.files.readBytes(entry, limit = if (svg) MAX_SVG_BYTES.toLong() else MAX_PHOTO_BYTES,
+                budgetNetwork = svg).fold(
+                onSuccess = { bytes ->
+                    if (entry.ref.isVaultEntry) vaultBytes = bytes
+                    if (svg) {
+                        val decoded = withContext(Dispatchers.Default) {
+                            try {
+                                SvgPreview.decode(bytes, checkActive = { ensureActive() }).asImageBitmap()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                ensureActive()
+                                null
+                            } catch (_: LinkageError) {
+                                ensureActive()
+                                null
+                            }
+                        }
+                        if (decoded == null) failure = "This image could not be decoded"
+                        else {
+                            image = BitmapPainter(decoded)
+                            onTextPicture(ImageTextPicture(decoded.asAndroidBitmap()))
+                        }
+                        return@fold
+                    }
+                    // Animated decode first: a still decode of a GIF yields only its first frame.
+                    val gif = Gif.isGif(bytes)
+                    val stillPhoto = photo && !gif && !isAnimatedWebp(bytes)
+                    val moving = if (stillPhoto) null else withContext(Dispatchers.Default) { decodeAnimated(bytes) }
+                    if (moving != null) {
+                        animation = moving
+                        image = DrawablePainter(moving)
+                    } else {
+                        val decoded = withContext(Dispatchers.Default) {
+                            if (stillPhoto) {
+                                try {
+                                    val retain = bytes.size <= (Runtime.getRuntime().maxMemory() / 32).coerceAtMost(16L * 1024 * 1024)
+                                    val source = openPhotoSource(bytes, photoPreviewPixels, retainDetail = retain)
+                                    if (source.holdsEncodedBytes) detail = source
+                                    source.preview.asImageBitmap()
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    ensureActive()
+                                    null
+                                } catch (_: OutOfMemoryError) {
+                                    ensureActive()
+                                    null
+                                }
+                            } else decodeOriented(bytes)
+                        }
+                        if (decoded == null) failure = "This image could not be decoded"
+                        else {
+                            image = BitmapPainter(decoded)
+                            onTextPicture(ImageTextPicture(decoded.asAndroidBitmap(), detail))
+                            onEditable(stillPhoto)
                         }
                     }
-                    if (decoded == null) failure = "This image could not be decoded"
-                    else image = BitmapPainter(decoded)
-                    return@fold
-                }
-                // Animated decode first: a still decode of a GIF yields only its first frame.
-                val gif = Gif.isGif(bytes)
-                val stillPhoto = photo && !gif && !isAnimatedWebp(bytes)
-                val moving = if (stillPhoto) null else withContext(Dispatchers.Default) { decodeAnimated(bytes) }
-                if (moving != null) {
-                    animation = moving
-                    image = DrawablePainter(moving)
-                } else {
-                    val decoded = withContext(Dispatchers.Default) {
-                        if (stillPhoto) runCatching { openPhotoSource(bytes, photoPreviewPixels).preview.asImageBitmap() }.getOrNull()
-                        else decodeOriented(bytes)
+                    val frames = withContext(Dispatchers.Default) {
+                        if (gif) runCatching { Gif.frameCount(bytes) }.getOrDefault(0) else 0
                     }
-                    if (decoded == null) failure = "This image could not be decoded"
-                    else {
-                        image = BitmapPainter(decoded)
-                        onEditable(stillPhoto)
-                    }
-                }
-                val frames = withContext(Dispatchers.Default) {
-                    if (gif) runCatching { Gif.frameCount(bytes) }.getOrDefault(0) else 0
-                }
-                if (frames > 1) onFrames(bytes)
-            },
-            onFailure = { failure = it.message ?: "This image could not be read" },
-        )
-        if (entry.ref.isVaultEntry) {
-            viewModel.awaitViewerClose(entry.ref)
-            (animation as? Animatable)?.stop()
-            image = null
-            animation = null
-            onFrames(null)
-            onEditable(false)
+                    if (frames > 1) onFrames(bytes)
+                },
+                onFailure = { failure = it.message ?: "This image could not be read" },
+            )
+            if (entry.ref.isVaultEntry) {
+                viewModel.awaitViewerClose(entry.ref)
+                (animation as? Animatable)?.stop()
+                image = null
+                animation = null
+                onFrames(null)
+                onEditable(false)
+                onTextPicture(null)
+            } else if (detail != null) awaitCancellation()
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                try { detail?.close() } finally { vaultBytes?.fill(0) }
+            }
         }
     }
 

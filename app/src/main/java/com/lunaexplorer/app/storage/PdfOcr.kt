@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.storage
 
 import android.content.Context
+import android.graphics.Bitmap
 import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.Font
 import com.artifex.mupdf.fitz.PDFDocument
@@ -18,9 +19,11 @@ import kotlin.math.roundToInt
 internal data class PdfOcrWord(val text: String, val bounds: PdfEditBounds)
 internal data class PdfOcrResult(val text: String, val words: List<PdfOcrWord>)
 
-internal class PdfOcr(context: Context) : Closeable {
-    private val engine = TessBaseAPI()
+internal class PdfOcr(context: Context, isActive: (() -> Boolean)? = null) : Closeable {
+    private val engine = if (isActive == null) TessBaseAPI() else TessBaseAPI { if (!isActive()) stopRecognition() }
     private var closed = false
+
+    private fun stopRecognition() { engine.stop() }
 
     init {
         try {
@@ -32,6 +35,24 @@ internal class PdfOcr(context: Context) : Closeable {
             engine.recycle()
             throw error
         }
+    }
+
+    @Synchronized
+    fun recognizeImage(image: Bitmap, checkActive: () -> Unit, retrySparseText: Boolean = false): String {
+        check(!closed) { "OCR has closed." }
+        checkActive()
+        engine.setVariable("user_defined_dpi", "300")
+        fun read(): String {
+            checkActive()
+            engine.setImage(image)
+            return try { engine.getUTF8Text().orEmpty().also { checkActive() } }
+            finally { engine.clear() }
+        }
+        val text = read()
+        if (!retrySparseText || text.isNotBlank()) return text
+        val previousMode = engine.pageSegMode
+        engine.pageSegMode = TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
+        return try { read() } finally { engine.pageSegMode = previousMode }
     }
 
     @Synchronized

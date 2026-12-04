@@ -203,7 +203,7 @@ internal class PdfEditFile(private val source: ParcelFileDescriptor, private val
     }
 }
 
-private fun PDFPage.renderPdfRegion(region: PdfEditBounds, maxSide: Int, checkActive: () -> Unit): Bitmap {
+internal fun PDFPage.renderPdfRegion(region: PdfEditBounds, maxSide: Int, checkActive: () -> Unit): Bitmap {
     val clip = bounds.mapRegion(region)
     val width = (clip.x1 - clip.x0).toDouble()
     val height = (clip.y1 - clip.y0).toDouble()

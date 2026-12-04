@@ -20,6 +20,7 @@ import com.lunaexplorer.app.storage.MountedFileVault
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.VaultLocked
 import com.lunaexplorer.app.storage.VaultUnreadable
+import com.lunaexplorer.app.storage.VirtualFolderMatch
 import com.lunaexplorer.app.storage.cryptomator.KEY_FILE
 import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
 import com.lunaexplorer.app.storage.cryptomator.VAULT_FILE
@@ -52,6 +53,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private var vaultNameGeneration = 0L
     private var allEntries = emptyList<Entry>()
     private val resolver = PathResolver(graph.providers) { _state.value.roots }
+    private val virtualTasks = VirtualFolderTasks(graph, viewModelScope, { _state.value.virtualFolders.sources }, ::showMessage)
     val bookmarks = Bookmarks(_state, viewModelScope, resolver, graph.providers, ::persist, ::showMessage) {
         runCatching { application.dataDir.absolutePath }.getOrNull()
     }
@@ -63,7 +65,13 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     val packages = Packages(application, graph, viewModelScope, resolver, ::showMessage) { loadDirectory(force = true) }
     val files = BrowserFiles(application, graph, viewModelScope, _state, resolver,
         // Drop the cached listing first, or the reload would reuse it within the freshness window.
-        onChanged = { preserve -> forgetCurrentListing(); loadDirectory(preserveSelection = preserve) }, ::showMessage)
+        onChanged = { ref, preserve ->
+            val showing = _state.value.view as? View.VirtualFolder
+            if (ref != null) virtualTasks.fileChanged(ref, showing?.matches?.get(ref)?.parent)
+            else _state.value.listingRef?.let(virtualTasks::invalidate)
+            forgetCurrentListing()
+            if (showing == null) loadDirectory(preserveSelection = preserve)
+        }, ::showMessage)
     private var activeEditor: TextEditorSession? = null
 
     internal fun editorSession(entry: Entry, code: Boolean): TextEditorSession =
@@ -92,7 +100,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     val operations = BrowserOperations(graph, viewModelScope, _state, resolver, ::showMessage)
     val procedures = Procedures(graph, viewModelScope, resolver, ::showMessage)
     val transfer = SettingsTransfer(application, graph, viewModelScope, _state, resolver, vault, smb, b2, servers, ::persist,
-        ::showMessage, ::setPreferences) { refreshAccess() }
+        ::showMessage, ::setPreferences, ::importVirtualFolders) { refreshAccess() }
     val archives: ArchiveEngine get() = graph.archives
     val tools = StorageTools(application, graph, viewModelScope, resolver, { _state.value.roots },
         delete = { operations.deleteEntries(it, _state.value.recycleBin) }, message = ::showMessage)
@@ -106,7 +114,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private var dragOrigin: NodeRef? = null
 
     /** A tab's search or category query. Its job is separate from [browseJob], so it runs on under a folder or another tab. */
-    private class FlatSession(val tabId: String, val view: View.Results) {
+    private class FlatSession(val tabId: String, var view: View.Results) {
         var raw: List<Entry> = emptyList()
         var visible: List<Entry> = emptyList()
         var sections: List<SectionRun> = emptyList()
@@ -129,6 +137,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             is View.Search -> (session.view as? View.Search)
                 ?.let { it.root == live.root && it.filter == live.filter } == true
             is View.Category -> (session.view as? View.Category)?.category == live.category
+            is View.VirtualFolder -> (session.view as? View.VirtualFolder)?.id == live.id
             else -> false
         }
     }
@@ -162,7 +171,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         val unsorted = session.visible.isEmpty() && session.raw.isNotEmpty()
         _state.update {
             // Extension chips are cleared because publishFlat ignores them for a presorted session.
-            it.copy(view = withSummary(session.view, session.summary), entries = session.visible,
+            it.withVirtualTab((session.view as? View.VirtualFolder)?.id).copy(view = withSummary(session.view, session.summary), entries = session.visible,
                 sections = session.sections, selected = emptySet(), extensions = emptySet(), loading = false,
                 refreshing = false, searching = session.running || unsorted, error = session.error, errorReason = null)
         }
@@ -171,7 +180,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     private fun showFrontTab() {
         val session = flat
+        val virtual = _state.value.tab?.virtualFolderId
         when {
+            session == null && virtual != null && _state.value.screen == Screen.BROWSER -> startVirtualFolder(virtual)
             session == null || session.parkedAt != null -> loadDirectory()
             session.showing -> Unit
             else -> showFlat(session)
@@ -199,18 +210,20 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             val requeried = when (view) {
                 is View.Category -> (it.view as? View.Category)?.category == view.category
                 is View.Search -> (it.view as? View.Search)?.root == view.root
+                is View.VirtualFolder -> (it.view as? View.VirtualFolder)?.id == view.id
             }
             val origin = it.screen.takeIf { screen -> screen != Screen.BROWSER }
                 ?: (it.view as? View.Results)?.from.takeIf { requeried }
             when (view) {
                 is View.Category -> view.copy(from = origin)
                 is View.Search -> view.copy(from = origin)
+                is View.VirtualFolder -> view.copy(from = origin)
             }
         }
         val session = FlatSession(tabId, opened)
         flats[tabId] = session
         _state.update {
-            it.copy(view = opened, searching = true, loading = false, entries = emptyList(),
+            it.withVirtualTab((opened as? View.VirtualFolder)?.id).copy(view = opened, searching = true, loading = false, entries = emptyList(),
                 sections = emptyList(), selected = emptySet(), error = null, errorReason = null)
                 .showing(Screen.BROWSER)
         }
@@ -246,15 +259,22 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         allEntries = raw
         _state.update {
             it.copy(entries = visible, sections = runs, searching = session.running,
-                view = withSummary(it.view, session.summary))
+                selected = if (session.view is View.VirtualFolder) it.selected.keptIn(visible) else it.selected,
+                view = withSummary((session.view as? View.VirtualFolder) ?: it.view, session.summary))
         }
     }
 
     private fun withSummary(view: View?, summary: String): View? = when (view) {
         is View.Search -> view.copy(summary = summary)
         is View.Category -> view.copy(summary = summary)
+        is View.VirtualFolder -> view.copy(summary = summary)
         else -> view
     }
+
+    private fun BrowserState.withVirtualTab(id: String?): BrowserState =
+        if (tab?.virtualFolderId == id) this else copy(tabs = tabs.map { tab ->
+            if (tab.id == activeTabId) tab.copy(virtualFolderId = id) else tab
+        })
 
     private companion object {
         const val BROWSE = "Browse"
@@ -406,9 +426,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 else -> loadDirectory(preserveSelection = true, force = opened)
             }
             if (previous != available.map { it.ref } && !opened) {
-                if (_state.value.searchActive) closeSearch(toOrigin = false)
+                if (_state.value.searchActive && _state.value.view !is View.VirtualFolder) closeSearch(toOrigin = false)
                 val front = _state.value.activeTabId
-                flats.values.filter { it.parkedAt == null && it.tabId != front }.forEach { endFlat(it.tabId) }
+                flats.values.filter { it.parkedAt == null && it.tabId != front && it.view !is View.VirtualFolder }.forEach { endFlat(it.tabId) }
             }
         }
     }
@@ -437,7 +457,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             return
         }
         cancelArchiveOpening()
-        fun origin() = _state.value.let { Triple(it.activeTabId, it.location?.ref, it.screen) }
+        fun origin() = _state.value.let { listOf(it.activeTabId, it.location?.ref, it.screen, (it.view as? View.VirtualFolder)?.id) }
         val from = origin()
         val opening = ++archiveOpenings
         val started = System.nanoTime()
@@ -461,6 +481,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 if (password != null) settlePasswordPrompt(entry, error = null, dismiss = true)
                 // Ignore the result if the tab, folder or screen changed during loading.
                 if (origin() != from) return@launch
+                if (_state.value.view is View.VirtualFolder) parkFlatView()
                 navigate(
                     if (location == null) Location(listOf(Crumb(root, entry.name)))
                     else Location(location.crumbs + Crumb(root, entry.name)),
@@ -748,11 +769,15 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         fun privateLocation(location: Location) = location.crumbs.any { closed(it.ref) }
         fun retained(bookmark: Bookmark) =
             (bookmark.destination as? Destination.Place)?.location?.let(::privateLocation) != true
+        val config = state.virtualFolders.withoutVaultDefinitions(::closed)
+        val affectedVirtual = state.virtualFolders.folders.filter { it.vaultRefs.any(::closed) }.mapTo(HashSet()) { it.id }
+        val remainingVirtual = config.folders.mapTo(HashSet()) { it.id }
         operations.closeVault(id)
         accessJob?.cancel()
         accessGeneration++
         val leaving = state.location?.ref?.let(::closed) == true || state.listingRef?.let(::closed) == true ||
-            (state.view as? View.Search)?.root?.let(::closed) == true || state.entries.any { closed(it.ref) }
+            (state.view as? View.Search)?.root?.let(::closed) == true || state.entries.any { closed(it.ref) } ||
+            (state.view as? View.VirtualFolder)?.id in affectedVirtual
         if (leaving) {
             browseJob?.cancel()
             generation++
@@ -780,12 +805,15 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         synchronized(listings) { listings.keys.removeAll(::closed) }
         val roots = state.roots.filterNot { closed(it.ref) }
         val tabs = state.tabs.mapNotNull { it.withoutLocations(::privateLocation) }
+            .map { tab -> if (tab.virtualFolderId in affectedVirtual && tab.virtualFolderId !in remainingVirtual)
+                tab.copy(virtualFolderId = null) else tab }
             .ifEmpty { roots.firstOrNull { !it.hidden }?.let { listOf(BrowserTab(history = listOf(rootLocation(it)))) }.orEmpty() }
         val active = tabs.firstOrNull { it.id == state.activeTabId } ?: tabs.firstOrNull()
         for (session in flats.values.toList()) {
             val history = state.tabs.firstOrNull { it.id == session.tabId }?.history.orEmpty()
             val parked = session.parkedAt
             if (tabs.none { it.id == session.tabId } || (session.view as? View.Search)?.root?.let(::closed) == true ||
+                (session.view as? View.VirtualFolder)?.id in affectedVirtual ||
                 parked?.let { history.getOrNull(it)?.let(::privateLocation) } == true) {
                 endFlat(session.tabId)
             } else if (parked != null) {
@@ -797,18 +825,107 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 sections = emptyList(), filter = "", extensions = emptySet(), searching = false, loading = false,
                 refreshing = false, error = null, errorReason = null, message = null) else it
             current.copy(roots = roots, tabs = tabs, activeTabId = active?.id.orEmpty(),
+                virtualFolders = config,
                 recent = it.recent.filterNot(::privateLocation), bookmarks = it.bookmarks.filter(::retained),
                 homeBookmarks = it.homeBookmarks.filter(::retained), overlay = it.overlay.takeUnless { closeOverlay },
                 clipboard = it.clipboard?.takeUnless { clip -> clip.entries.any { closed(it.ref) } },
                 vaultShare = it.vaultShare?.takeUnless { entries -> entries.any { entry -> closed(entry.ref) } },
                 screen = active?.screen ?: Screen.HOME, backStack = active?.backStack.orEmpty())
         }
+        virtualTasks.configure(state.virtualFolders.sources, config.sources)
         if (leaving) showFrontTab()
         persist()
     }
     fun showMessage(message: String) { _state.update { it.copy(message = message) } }
     fun dismissMessage() { _state.update { it.copy(message = null) } }
     fun navigateRoot(root: StorageRoot) = navigate(rootLocation(root))
+
+    internal val virtualIndexRevision get() = graph.virtualIndex.revision
+
+    internal suspend fun virtualSourceStatuses() = graph.virtualIndex.statuses(_state.value.virtualFolders.sources)
+
+    internal suspend fun virtualSourceFailures(ref: NodeRef) = graph.virtualIndex.failures(ref)
+
+    internal fun isVirtualSourceNetwork(ref: NodeRef): Boolean = graph.virtualIndex.requiresExplicitRefresh(ref)
+
+    internal fun refreshVirtualSource(ref: NodeRef) = virtualTasks.refresh(setOf(ref))
+
+    internal fun openVirtualFolderSettings(id: String? = null) {
+        showOverlay(Overlay.VirtualFolderSettings)
+        _state.update { it.copy(virtualFolderEditorId = id) }
+    }
+
+    internal fun setVirtualFolderPinned(id: String, list: BookmarkList, pinned: Boolean) {
+        val config = _state.value.virtualFolders
+        setVirtualFolders(config.copy(folders = config.folders.map { folder ->
+            if (folder.id != id) folder else when (list) {
+                BookmarkList.HOME -> folder.copy(pinHome = pinned)
+                BookmarkList.SIDEBAR -> folder.copy(pinSidebar = pinned)
+            }
+        }))
+    }
+
+    private fun importVirtualFolders(config: VirtualFolderConfig) {
+        val live = _state.value.virtualFolders
+        val persistent = live.persistent().folders.associateBy { it.id }
+        val session = live.folders.filter { persistent[it.id] != it }.associateBy { it.id }
+        setVirtualFolders(config.copy(
+            sources = config.sources + live.sources.filter { it.ref.isVaultEntry },
+            folders = (config.folders.associateBy { it.id } + session).values.toList(),
+        ))
+    }
+
+    internal fun setVirtualFolders(config: VirtualFolderConfig) {
+        config.validate()
+        val old = _state.value.virtualFolders
+        val oldById = old.folders.associateBy { it.id }
+        val protected = config.copy(folders = config.folders.map { folder ->
+            folder.copy(vaultDependencies = (folder.vaultRefs + oldById[folder.id]?.vaultRefs.orEmpty()).toSet())
+        })
+        val unlocked = graph.fileVaults.unlocked.value
+        val available = protected.withoutVaultDefinitions { it.isVaultEntry && it.provider !in unlocked }
+        val safe = available.copy(sources = available.sources.map { source ->
+            if (isVirtualSourceNetwork(source.ref)) source.copy(fullText = false, ocr = false, periodic = false) else source
+        })
+        if (old == safe) return
+        val ids = safe.folders.mapTo(HashSet()) { it.id }
+        val active = _state.value.view as? View.VirtualFolder
+        flats.values.filter { (it.view as? View.VirtualFolder)?.id?.let { id -> id !in ids } == true }
+            .map { it.tabId }.forEach(::endFlat)
+        _state.update { state -> state.copy(virtualFolders = safe,
+            tabs = state.tabs.map { tab -> if (tab.virtualFolderId == null || tab.virtualFolderId in ids) tab
+                else tab.copy(virtualFolderId = null) }) }
+        virtualTasks.configure(old.sources, safe.sources)
+        if (active != null && active.id !in ids) closeSearch()
+        persist()
+    }
+
+    internal fun openVirtualFolder(id: String) {
+        if (_state.value.virtualFolders.folders.none { it.id == id }) return
+        cancelArchiveOpening()
+        if (_state.value.overlay != null) dismissOverlay()
+        startVirtualFolder(id)
+        persist()
+    }
+
+    private fun startVirtualFolder(id: String) {
+        val initial = _state.value.virtualFolders.folders.find { it.id == id } ?: return
+        _state.update { it.copy(filter = "", extensions = emptySet()) }
+        startFlat(View.VirtualFolder(id, initial.title)) { session ->
+            val configuration = state.map { it.virtualFolders to it.preferences.showHidden }.distinctUntilChanged()
+            combine(configuration, graph.virtualIndex.revision) { config, _ -> config }.collect { (config, showHidden) ->
+                val definition = config.folders.find { it.id == id } ?: return@collect
+                val result = graph.virtualIndex.query(config.sources, definition, includeHidden = showHidden)
+                if (flats[session.tabId] !== session || _state.value.virtualFolders != config ||
+                    _state.value.preferences.showHidden != showHidden || definition.vaultRefs.any { it.provider !in unlockedFileVaults.value }) return@collect
+                val summary = "${result.matches.size} found" + if (result.limited) " · limit reached" else ""
+                val current = session.view as View.VirtualFolder
+                session.view = current.copy(title = definition.title, matches = result.matches.associateBy { it.entry.ref },
+                    sources = result.sources, summary = summary)
+                deliver(session, result.matches.map { it.entry }, summary, running = false)
+            }
+        }
+    }
 
     fun navigate(location: Location) {
         if (location.ref.isVaultEntry && graph.providers.all.none { it.id == location.ref.provider }) return
@@ -817,9 +934,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         val state = _state.value
         val current = state.tab ?: BrowserTab(history = listOf(location))
         val entering = state.screen != Screen.BROWSER
-        val moved = if (location == current.location) current else current.navigate(location)
+        val moved = if (location == current.location && current.virtualFolderId == null) current else current.navigate(location)
         // Entering from another screen sets a new history floor so Back returns to that screen.
-        val updated = if (entering) moved.copy(floor = moved.index) else moved
+        val updated = if (entering) moved.copy(floor = moved.index, virtualFolderId = null) else moved.copy(virtualFolderId = null)
         // Results opened with no tab belong to none, so the first tab ends them.
         if (state.tab == null) endFlat(state.activeTabId)
         flat?.let { session ->
@@ -846,6 +963,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     fun openFolder(entry: Entry, location: Location? = (_state.value.view as? View.Folder)?.listingLocation) {
         if (!entry.directory) return
+        val match = (_state.value.view as? View.VirtualFolder)?.matches?.get(entry.ref)
+        if (match != null) { openMatchedLocation(match, containing = false); return }
         if (_state.value.location == null) return
         parkFlatView()
         // Retained rows still belong to their displayed location while another folder loads.
@@ -1072,7 +1191,20 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         when (val view = _state.value.view) {
             is View.Search -> if (fresh) searchAfresh(view) else runSearch(view.root, view.filter.withHiddenSetting())
             is View.Category -> showCategory(view.category)
+            is View.VirtualFolder -> if (fresh) refreshVirtualFolder(view.id) else startVirtualFolder(view.id)
             else -> loadDirectory(preserveSelection = true, force = true, fresh = fresh)
+        }
+    }
+
+    private fun refreshVirtualFolder(id: String) {
+        if (_state.value.refreshing) return
+        val roots = _state.value.virtualFolders.folders.find { it.id == id }?.roots ?: return
+        if (flat?.job?.isActive != true) startVirtualFolder(id)
+        _state.update { it.copy(refreshing = true) }
+        virtualTasks.refresh(roots.toSet()) {
+            _state.update { state ->
+                if ((state.view as? View.VirtualFolder)?.id == id) state.copy(refreshing = false) else state
+            }
         }
     }
 
@@ -1083,7 +1215,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             try { (graph.providers.provider(view.root) as? CachedListings)?.forget(view.root, below = true) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { DebugLog.w(BROWSE, error) { "Could not forget saved listings: ${error.message}" } }
-            if (liveIsFlat(session)) runSearch(view.root, view.filter.withHiddenSetting())
+            if (liveIsFlat(session)) runSearch(view.root, view.filter.withHiddenSetting(), preferIndex = false)
         }
     }
 
@@ -1096,6 +1228,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 listingLocation = (state.view as? View.Folder)?.listingLocation)
 
     fun pullToRefresh() {
+        if (_state.value.view is View.VirtualFolder) { refresh(); return }
         _state.update { it.copy(refreshing = true) }
         forgetCurrentListing()
         refresh()
@@ -1104,6 +1237,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private fun clearCrossingVault(next: NodeRef?) {
         val previous = when (val view = _state.value.view) {
             is View.Search -> view.root
+            is View.VirtualFolder -> view.sources.firstOrNull { it.ref.isVaultEntry }?.ref
+                ?: view.matches.keys.firstOrNull { it.isVaultEntry }
             is View.Folder -> view.listingRef ?: view.ref
             else -> null
         }
@@ -1114,11 +1249,20 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     private fun loadDirectory(preserveSelection: Boolean = false, force: Boolean = false, fresh: Boolean = false) {
+        _state.update {
+            val state = it.withVirtualTab(null)
+            if (state.view is View.VirtualFolder) state.copy(view = null, entries = emptyList(), sections = emptyList(),
+                selected = emptySet(), filter = "", extensions = emptySet(), searching = false) else state
+        }
         // A query whose results are parked for Back keeps running; any other is unreachable now.
         flat?.let { session -> if (session.parkedAt == null) endFlat(session.tabId) else session.showing = false }
         browseJob?.cancel()
         val token = ++generation
-        val location = _state.value.location ?: return
+        val location = _state.value.location ?: run {
+            _state.update { it.copy(view = null, entries = emptyList(), sections = emptyList(), selected = emptySet(),
+                searching = false, loading = false, refreshing = false) }
+            return
+        }
         val ref = location.ref
         allEntries = emptyList()
         clearCrossingVault(ref)
@@ -1289,6 +1433,18 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     fun setViewOptions(updated: Preferences, thisFolderOnly: Boolean) {
         val key = _state.value.folderKey
         val base = _state.value.preferences
+        val virtual = _state.value.view as? View.VirtualFolder
+        if (virtual != null) {
+            val config = _state.value.virtualFolders
+            setVirtualFolders(config.copy(folders = config.folders.map { folder ->
+                if (folder.id == virtual.id) folder.copy(sort = updated.sort, descending = updated.descending,
+                    sections = updated.sections) else folder
+            }))
+            setPreferences(base.copy(view = updated.view, showHidden = updated.showHidden,
+                thumbnails = updated.thumbnails, gridCell = updated.gridCell))
+            resort()
+            return
+        }
         if (thisFolderOnly && key != null) {
             val own = FolderView(updated.view, updated.sort, updated.descending)
             _state.update { state ->
@@ -1623,11 +1779,14 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     fun beginDrag(entry: Entry): List<Entry> {
-        dragOrigin = _state.value.listingRef
         if (entry.ref !in _state.value.selected) {
             _state.update { it.copy(selected = it.selected + entry.ref) }
         }
-        return _state.value.selectedEntries
+        val state = _state.value
+        val virtual = state.view as? View.VirtualFolder
+        dragOrigin = if (virtual == null) state.listingRef else state.selectedEntries
+            .map { virtual.matches[it.ref]?.parent }.distinct().singleOrNull()
+        return state.selectedEntries
     }
 
     fun dropOnto(entries: List<Entry>, destination: NodeRef, title: String) {
@@ -1648,6 +1807,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             type = if (move) OperationType.MOVE else OperationType.COPY,
             sources = entries.map { it.ref }, destination = destination,
             conflictPolicy = ConflictPolicy.ASK,
+            expectedSources = operations.guardedSources(entries),
         ), "${if (move) "Move" else "Copy"} ${entries.size} item(s)")
     }
 
@@ -1708,8 +1868,22 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private fun BrowserState.defaultSearchRoot(): StorageRoot? =
         roots.firstOrNull { it.kind == RootKind.INTERNAL } ?: roots.firstOrNull { !it.hidden }
 
-    private fun runSearch(root: NodeRef, filter: SearchFilter) {
+    private fun runSearch(root: NodeRef, filter: SearchFilter, preferIndex: Boolean = true) {
         startFlat(View.Search(root, filter)) { session ->
+            val indexed = if (preferIndex) try {
+                graph.virtualIndex.indexedSearch(_state.value.virtualFolders.sources, root, filter)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                ensureActive()
+                null
+            } else null
+            if (indexed != null) {
+                if (liveIsFlat(session)) _state.update { it.copy(refreshing = false) }
+                val summary = "${indexed.size} found" + if (indexed.size >= filter.maxResults) " · limit reached" else ""
+                deliver(session, indexed, summary, running = false)
+                return@startFlat
+            }
             val results = mutableListOf<Entry>()
             var issues = 0
             graph.search.search(root, filter).collect { event ->
@@ -1881,7 +2055,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         TerminalContext(shell?.accountId, path, paths)
     }
 
-    fun insideArchive(): Boolean = _state.value.location?.ref?.provider == graph.insideArchives.id
+    fun insideArchive(): Boolean = _state.value.let { it.view !is View.VirtualFolder && it.location?.ref?.provider == graph.insideArchives.id }
 
     /** Checks the clipboard rather than the current folder: by paste time the user has left the archive. */
     fun carryingArchiveMembers(): Boolean =
@@ -1918,7 +2092,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         // Any other overlay abandons the pending delete check. Both steps of a guarded deletion are
         // Overlay.Delete, so the second step keeps it.
         if (target !is Overlay.Delete) cancelDeleteCheck()
-        _state.update { it.copy(overlay = target) }
+        _state.update { it.copy(overlay = target,
+            virtualFolderEditorId = it.virtualFolderEditorId.takeIf { target == Overlay.VirtualFolderSettings }) }
     }
 
     fun dismissOverlay() = showOverlay(null)
@@ -1990,6 +2165,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     fun revealEntry(entry: Entry) {
+        val match = (_state.value.view as? View.VirtualFolder)?.matches?.get(entry.ref)
+        if (match != null) { openMatchedLocation(match, containing = true); return }
         val tabId = _state.value.activeTabId
         viewModelScope.launch {
             val located = withContext(Dispatchers.IO) { resolver.crumbsTo(entry.ref) }
@@ -2002,6 +2179,23 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 pendingReveal = entry.ref
                 navigate(located)
             }
+        }
+    }
+
+    private fun openMatchedLocation(match: VirtualFolderMatch, containing: Boolean) {
+        val session = flat ?: return
+        viewModelScope.launch {
+            val parent = withContext(Dispatchers.IO) {
+                try { resolver.crumbsTo(match.entry.ref)?.takeIf { it.ref == match.parent } }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { ensureActive(); null }
+            } ?: Location(listOf(Crumb(match.parent, match.location.substringAfterLast('/').ifEmpty { "Folder" })))
+            if (!liveIsFlat(session) || match.entry.ref.isVaultEntry && match.entry.ref.provider !in unlockedFileVaults.value) return@launch
+            parkFlatView()
+            if (containing) {
+                pendingReveal = match.entry.ref
+                navigate(parent)
+            } else navigate(Location(parent.crumbs + Crumb(match.entry.ref, match.entry.name)))
         }
     }
 
@@ -2139,9 +2333,11 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 graph.procedureScheduler.synchronize()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { showMessage("Background work could not be restored: ${error.message}") }
-            reload()
+            if (_state.value.screen == Screen.BROWSER && _state.value.tab?.virtualFolderId != null) showFrontTab() else reload()
             initial.preferences.startPath.takeIf { it.isNotBlank() }?.let { openStartFolder(it) }
             _state.update { it.copy(ready = true) }
+            virtualTasks.configure(emptyList(), _state.value.virtualFolders.sources, restored = true)
+            launch { for (folders in graph.virtualFolderChanges) folders.forEach(virtualTasks::invalidate) }
             graph.providers.all.forEach { provider -> launch { provider.notices.collect { showMessage(it) } } }
             launch { graph.database.trash.collect { items -> _state.update { it.copy(trashCount = items.size) } } }
             launch {

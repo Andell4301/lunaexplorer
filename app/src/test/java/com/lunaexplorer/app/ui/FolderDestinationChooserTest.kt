@@ -5,6 +5,8 @@ import android.graphics.Color
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -18,11 +20,17 @@ import com.lunaexplorer.app.storage.LocalRoot
 import com.lunaexplorer.app.storage.LocalStorageProvider
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.PathAddressable
+import com.lunaexplorer.core.RootKind
+import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -144,6 +152,61 @@ class FolderDestinationChooserTest {
         choose("Import (1)")
         assertEquals(listOf("Clips"), chosen.map { it.name })
         assertTrue(chosen.single().directory)
+    }
+
+    @Test fun `import unlocks a network folder in place and keeps prior selections`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val vault = harness.viewModel.vault
+        assertTrue(vault.setLocked(true))
+        vault.close()
+        harness.vaultKeys.personPresent = false
+        val source = MemoryStorageProvider("network-source")
+        val earlier = source.file(source.root, "Earlier.txt", "already selected")
+        val remoteFolder = source.folder(source.root, "Remote folder")
+        val later = source.file(remoteFolder, "Later.txt", "behind credentials")
+        harness.graph.providers.register(object : StorageProvider by source {
+            override val features = setOf(Feature.NETWORK)
+            override suspend fun roots() = listOf(StorageRoot(source.root, "Network source", kind = RootKind.NETWORK))
+            override fun list(parent: NodeRef, complete: Boolean) = flow {
+                if (parent == remoteFolder && !vault.isOpen) throw StorageException(StorageError.AUTH, "Credentials are locked")
+                emitAll(source.list(parent, complete))
+            }
+        })
+        harness.viewModel.refreshAccess()
+        assertTrue(harness.awaitUntil { harness.state.roots.any { it.ref == source.root } })
+        var unlock: ((Boolean) -> Unit)? = null
+        var imported = emptyList<Entry>()
+        compose.setContent {
+            CompositionLocalProvider(LocalUnlockCredentialVault provides { unlock = it }) {
+                MaterialTheme {
+                    VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {
+                        imported = it
+                    }
+                }
+            }
+        }
+
+        choose("Network source")
+        choose("Earlier.txt")
+        choose("Remote folder")
+        choose("Unlock")
+        compose.onNodeWithText("Unlock").assertIsNotEnabled()
+        compose.runOnIdle {
+            requireNotNull(unlock)(false)
+            unlock = null
+        }
+        compose.onNodeWithText("Unlock").assertIsEnabled()
+        compose.onNodeWithText("Import (1)").assertIsEnabled()
+        assertFalse(vault.isOpen)
+
+        choose("Unlock")
+        compose.runOnIdle {
+            harness.vaultKeys.personPresent = true
+            requireNotNull(unlock)(true)
+        }
+        choose("Later.txt")
+        choose("Import (2)")
+        assertEquals(setOf(earlier, later), imported.map { it.ref }.toSet())
     }
 
     @Test fun `import select all adds selectable entries in the current folder`() {

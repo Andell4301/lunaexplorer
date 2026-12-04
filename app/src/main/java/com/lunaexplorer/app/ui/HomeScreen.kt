@@ -56,28 +56,26 @@ internal fun HomeScreen(
                 TextButton(onClick = onAddBookmark, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Add") }
             }
         }
-        if (state.homeBookmarks.isEmpty()) {
-            item {
-                Text("Add the places you open most.",
-                    Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        } else {
-            itemsIndexed(state.homeBookmarks, key = { _, it -> "home:${it.id}" }) { index, bookmark ->
-                BookmarkRow(
-                    bookmark = bookmark,
-                    title = screenshots.concealedTitle((bookmark.destination as? Destination.Place)?.location, state.roots) ?: bookmark.title,
-                    index = index,
-                    count = state.homeBookmarks.size,
-                    list = BookmarkList.HOME,
-                    selected = false,
-                    viewModel = viewModel,
-                    onOpen = {},
-                    onRename = { onRenameBookmark(bookmark, BookmarkList.HOME) },
-                )
-            }
+        itemsIndexed(state.homeBookmarks, key = { _, it -> "home:${it.id}" }) { index, bookmark ->
+            BookmarkRow(
+                bookmark = bookmark,
+                title = screenshots.concealedTitle((bookmark.destination as? Destination.Place)?.location, state.roots) ?: bookmark.title,
+                index = index,
+                count = state.homeBookmarks.size,
+                list = BookmarkList.HOME,
+                selected = false,
+                viewModel = viewModel,
+                onOpen = {},
+                onRename = { onRenameBookmark(bookmark, BookmarkList.HOME) },
+            )
         }
+
+        val pinned = state.virtualFolders.folders.filter { it.pinHome }
+        item { VirtualFoldersHeading(showDescription = true) }
+        items(pinned, key = { "virtual:${it.id}" }) { folder ->
+            VirtualFolderRow(folder, viewModel)
+        }
+        item { ManageVirtualFoldersRow { viewModel.openVirtualFolderSettings() } }
 
         item { HomeHeading("STORAGE USED") }
         item { HomeStorageSnapshot(state, viewModel) }

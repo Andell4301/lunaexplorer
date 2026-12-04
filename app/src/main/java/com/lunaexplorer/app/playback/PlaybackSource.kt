@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
+import com.lunaexplorer.app.storage.isMp3
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
@@ -39,7 +40,10 @@ internal class PlaybackSource private constructor(
             val item = if (vaultId != null) "vault" else entry.name
             val uri = Uri.Builder().scheme("luna-media").authority("playback").appendPath(item).build()
             val sidecars = ConcurrentHashMap<Uri, NodeRef>()
-            val storage = DataSource.Factory { StorageDataSource(provider, entry.ref, sidecars, uri.takeIf { vaultId != null }) }
+            val recoverMp3 = Feature.NETWORK !in provider.features && entry.isMp3()
+            val storage = DataSource.Factory {
+                StorageDataSource(provider, entry.ref, sidecars, uri.takeIf { vaultId != null }, recoverMp3)
+            }
             val sources = if (vaultId != null) storage else DefaultDataSource.Factory(context.applicationContext, storage)
             val budgeted = provider as? BudgetedReads
             return PlaybackSource(uri, sources,

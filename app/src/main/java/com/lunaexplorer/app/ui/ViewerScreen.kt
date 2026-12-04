@@ -71,7 +71,7 @@ internal fun isTextual(name: String, mimeType: String): Boolean =
         name.substringAfterLast('.', "").lowercase() in TEXT_EXTENSIONS
 
 @Composable
-fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
+fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, initialPage: Int = 0, onDismiss: () -> Unit) {
     if (kind == ViewerKind.PSD) {
         PsdViewer(entry, viewModel, onDismiss)
         return
@@ -79,6 +79,10 @@ fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, on
     // Editors own their dialog so Android Back and toolbar Close share the unsaved-changes guard.
     if (kind == ViewerKind.TEXT || kind == ViewerKind.CODE) {
         TextEditor(entry, viewModel, onDismiss, code = kind == ViewerKind.CODE)
+        return
+    }
+    if (kind == ViewerKind.DATABASE) {
+        SqliteScreen(entry, viewModel, onDismiss)
         return
     }
     var pdfFullScreen by remember(entry.ref, kind) {
@@ -108,8 +112,8 @@ fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, on
                 when (kind) {
                     ViewerKind.IMAGE -> ImageGallery(entry, viewModel, onDismiss)
                     ViewerKind.MEDIA -> RichMediaViewer(entry, viewModel, onDismiss)
-                    ViewerKind.DATABASE -> SqliteScreen(entry, viewModel, onDismiss)
                     ViewerKind.PDF, ViewerKind.DOCUMENT -> DocumentViewer(entry, viewModel, onDismiss, asPdf = kind == ViewerKind.PDF,
+                        initialPage = initialPage,
                         fullScreen = pdfFullScreen, onFullScreenChange = {
                             if (it) pdfFindOpen = false
                             pdfFullScreen = it
@@ -120,7 +124,7 @@ fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, on
                             pdfEditorOpen = open
                         })
                     ViewerKind.HEX -> HexViewer(entry, viewModel, onDismiss)
-                    ViewerKind.PSD, ViewerKind.TEXT, ViewerKind.CODE, ViewerKind.NONE -> Unit
+                    ViewerKind.PSD, ViewerKind.TEXT, ViewerKind.CODE, ViewerKind.DATABASE, ViewerKind.NONE -> Unit
                 }
             }
         }

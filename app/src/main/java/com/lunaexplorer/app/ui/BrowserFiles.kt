@@ -52,7 +52,7 @@ class BrowserFiles internal constructor(
     private val scope: CoroutineScope,
     private val _state: MutableStateFlow<BrowserState>,
     private val resolver: PathResolver,
-    private val onChanged: (preserveSelection: Boolean) -> Unit,
+    private val onChanged: (ref: NodeRef?, preserveSelection: Boolean) -> Unit,
     private val showMessage: (String) -> Unit,
 ) {
     fun measure(refs: List<NodeRef>): Flow<FolderTotals> = graph.sizer.measure(refs)
@@ -633,6 +633,8 @@ class BrowserFiles internal constructor(
 
     fun overNetwork(entry: Entry): Boolean = Feature.NETWORK in graph.providers.provider(entry.ref).features
 
+    internal fun overNetwork(ref: NodeRef): Boolean = graph.providers.all.any { it.id == ref.provider && Feature.NETWORK in it.features }
+
     suspend fun readBytes(entry: Entry, limit: Long, budgetNetwork: Boolean = false): Result<ByteArray> = withContext(Dispatchers.IO) {
         try {
             val size = entry.size
@@ -704,15 +706,16 @@ class BrowserFiles internal constructor(
             // The commit can change the file's ref and version, so the caller must keep the returned entry.
             // onResult runs outside the try: a throwing callback is not a write failure.
             onResult(result)
-            if (result.isSuccess) onChanged(true)
+            if (result.isSuccess) onChanged(result.getOrThrow().ref, true)
         }
     }
 
     fun createTextFile(name: String, content: String = "") {
+        if (_state.value.view is com.lunaexplorer.app.model.View.VirtualFolder) return
         val destination = _state.value.location?.ref ?: return
         scope.launch {
             try {
-                withContext(Dispatchers.IO) {
+                val ref = withContext(Dispatchers.IO) {
                     graph.providers.protectVaultBacking(destination)
                     val provider = graph.providers.provider(destination)
                     val created = provider.create(destination, name, directory = false,
@@ -720,8 +723,9 @@ class BrowserFiles internal constructor(
                     if (content.isNotEmpty()) {
                         provider.openWrite(created.ref).use { it.write(content.toByteArray(Charsets.UTF_8)) }
                     }
+                    created.ref
                 }
-                onChanged(false)
+                onChanged(ref, false)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -754,7 +758,7 @@ class BrowserFiles internal constructor(
                 onResult(if (stored == epochMillis) "Modification time updated"
                     else "Stored as ${DateFormat.getDateTimeInstance().format(Date(stored))}; " +
                         "this filesystem rounds timestamps")
-                onChanged(true)
+                onChanged(entry.ref, true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -781,7 +785,7 @@ class BrowserFiles internal constructor(
         var opened: SqliteBrowser.Handle? = null
         try {
             withContext(Dispatchers.IO) { graph.providers.protectVaultBacking(entry.ref) }
-            return sqliteMutation(mayWrite = true) {
+            return sqliteMutation(mayWrite = true, ref = entry.ref) {
                 browser.open(path, forWriting = true).also { opened = it }
             }
         } catch (error: Throwable) {
@@ -798,7 +802,7 @@ class BrowserFiles internal constructor(
         identity: String,
         value: String?,
         type: Int,
-    ): Result<Unit> = sqliteMutation(handle.writable) {
+    ): Result<Unit> = sqliteMutation(handle.writable, resolver.refFor(handle.path)) {
         browser.updateCell(handle, table, column, identity, value, type)
     }
 
@@ -807,7 +811,7 @@ class BrowserFiles internal constructor(
         handle: SqliteBrowser.Handle,
         table: String,
         values: Map<String, SqlInput>,
-    ): Result<Unit> = sqliteMutation(handle.writable) {
+    ): Result<Unit> = sqliteMutation(handle.writable, resolver.refFor(handle.path)) {
         browser.insertRow(handle, table, values)
     }
 
@@ -816,19 +820,19 @@ class BrowserFiles internal constructor(
         handle: SqliteBrowser.Handle,
         table: String,
         identity: String,
-    ): Result<Unit> = sqliteMutation(handle.writable) {
+    ): Result<Unit> = sqliteMutation(handle.writable, resolver.refFor(handle.path)) {
         browser.deleteRow(handle, table, identity)
     }
 
     suspend fun executeSqlite(browser: SqliteBrowser, handle: SqliteBrowser.Handle, sql: String): Result<SqlPage> =
-        sqliteMutation(handle.writable) { browser.execute(handle, sql) }
+        sqliteMutation(handle.writable, resolver.refFor(handle.path)) { browser.execute(handle, sql) }
 
-    private suspend fun <T> sqliteMutation(mayWrite: Boolean, block: suspend () -> T): T {
+    private suspend fun <T> sqliteMutation(mayWrite: Boolean, ref: NodeRef?, block: suspend () -> T): T {
         try {
             return block()
         } finally {
             // SQLite may commit changes before an error or cancellation reaches the caller.
-            if (mayWrite) withContext(NonCancellable + Dispatchers.Main.immediate) { onChanged(true) }
+            if (mayWrite) withContext(NonCancellable + Dispatchers.Main.immediate) { onChanged(ref, true) }
         }
     }
 
@@ -840,7 +844,7 @@ class BrowserFiles internal constructor(
             val result = graph.inspector.writeTags(entry, values)
             when {
                 result == null -> showMessage("Tags can only be written to a real file")
-                result.isSuccess -> { showMessage("Tags saved"); onChanged(false) }
+                result.isSuccess -> { showMessage("Tags saved"); onChanged(entry.ref, false) }
                 else -> showMessage("Could not save tags: ${result.exceptionOrNull()?.message}")
             }
             onDone()

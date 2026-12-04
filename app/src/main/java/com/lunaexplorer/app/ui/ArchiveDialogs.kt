@@ -144,7 +144,8 @@ fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, onCreate: (String
 }
 
 @Composable
-fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, onExtract: (String?, String, Boolean, Boolean, Boolean) -> Unit) {
+fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, canExtractHere: Boolean = true,
+    onExtract: (String?, String, Boolean, Boolean, Boolean) -> Unit) {
     val suggested = remember(archive) {
         archive.name.removeSuffix(".gz").removeSuffix(".xz").removeSuffix(".bz2").removeSuffix(".tar")
             .substringBeforeLast('.').ifBlank { "extracted" }
@@ -201,7 +202,7 @@ fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, onExtract: (String?, St
                 TextButton(onClick = { onExtract(name(), secret(), false, deleteAfter && canDelete, keepBoth) }, enabled = ready) {
                     Text("Choose folder")
                 }
-                TextButton(onClick = { onExtract(name(), secret(), true, deleteAfter && canDelete, keepBoth) }, enabled = ready) {
+                if (canExtractHere) TextButton(onClick = { onExtract(name(), secret(), true, deleteAfter && canDelete, keepBoth) }, enabled = ready) {
                     Text("Extract here")
                 }
             }

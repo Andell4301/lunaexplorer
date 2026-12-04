@@ -22,6 +22,22 @@ data class ExpectedReplacement(val ref: NodeRef, val modified: Long?, val versio
 }
 
 @Serializable
+data class ExpectedOperationSource(
+    val ref: NodeRef,
+    val directory: Boolean,
+    val size: Long?,
+    val modified: Long?,
+    val version: String?,
+    val link: Boolean = false,
+) {
+    constructor(entry: Entry) : this(entry.ref, entry.directory, entry.size, entry.modified, entry.version, entry.link)
+
+    fun matches(entry: Entry): Boolean = entry.ref == ref && entry.directory == directory && entry.link == link &&
+        (size == null || entry.size == size) && (modified == null || entry.modified == modified) &&
+        (version == null || entry.version == version)
+}
+
+@Serializable
 data class OperationRequest(
     val id: String = UUID.randomUUID().toString(),
     val type: OperationType,
@@ -42,13 +58,16 @@ data class OperationRequest(
     val vaultConfirmed: Boolean = false,
     val retryVaults: Set<String> = emptySet(),
     val expectedReplacement: ExpectedReplacement? = null,
+    val expectedSources: List<ExpectedOperationSource> = emptyList(),
 )
 
 val OperationRequest.involvesVault: Boolean
-    get() = retryVaults.isNotEmpty() || destination?.isVaultEntry == true || sources.any { it.isVaultEntry }
+    get() = retryVaults.isNotEmpty() || destination?.isVaultEntry == true || sources.any { it.isVaultEntry } ||
+        expectedSources.any { it.ref.isVaultEntry }
 
 val OperationRequest.vaultProviders: Set<String>
-    get() = retryVaults + (sources + listOfNotNull(destination)).filter { it.isVaultEntry }.map { it.provider }
+    get() = retryVaults + (sources + listOfNotNull(destination) + expectedSources.map { it.ref })
+        .filter { it.isVaultEntry }.map { it.provider }
 
 val OperationRequest.crossesVault: Boolean
     get() = destination?.let { target ->
@@ -149,6 +168,7 @@ class OperationEngine(
         }
         require(request.expectedReplacement == null || request.type == OperationType.COPY && sources.size == 1 &&
             request.conflictPolicy == ConflictPolicy.REPLACE && request.name != null) { "A guarded replacement requires one file" }
+        val expectedSources = request.expectedSources.associateBy { it.ref }
         onEvent(OperationEvent.Started(request.id, sources.size))
         // DeferredWrites providers read this context element to group the run's writes until flush.
         val run = StorageRun(sourcesContainVaultData = request.sources.any { it.isVaultEntry })
@@ -164,7 +184,7 @@ class OperationEngine(
                     currentCoroutineContext().ensureActive()
                     val session = Session(request, source, outcomes.size, sources.size, onEvent,
                         inPlaceDestinations = inPlaceDestinations, password = password,
-                        removeAfterFlush = removeAfterFlush)
+                        removeAfterFlush = removeAfterFlush, expectedSources = expectedSources)
                     val outcome = try {
                         when (request.type) {
                             OperationType.COPY, OperationType.MOVE -> session.transfer(requireNotNull(source))
@@ -230,6 +250,7 @@ class OperationEngine(
         val inPlaceDestinations: MutableSet<Pair<NodeRef, Boolean>> = mutableSetOf(),
         val removeAfterFlush: MutableList<suspend () -> Unit> = mutableListOf(),
         val password: String = "",
+        private val expectedSources: Map<NodeRef, ExpectedOperationSource>,
     ) {
         private var staged: NodeRef? = null
         /** The archive engine's staging file. It deletes it itself; tracked only to report a leftover. */
@@ -255,9 +276,17 @@ class OperationEngine(
         private suspend fun <T> removing(block: suspend () -> T): T =
             if (request.keepVersions) withContext(KeepVersions()) { block() } else block()
 
+        private suspend fun selectedSource(provider: StorageProvider, ref: NodeRef): Entry = provider.stat(ref).also {
+            expectedSources[ref]?.requireMatch(it)
+        }
+
+        private suspend fun recheckSelectedSource(provider: StorageProvider, ref: NodeRef) {
+            expectedSources[ref]?.requireMatch(provider.stat(ref))
+        }
+
         suspend fun transfer(ref: NodeRef): ItemOutcome {
             val origin = registry.provider(ref)
-            val original = origin.stat(ref)
+            val original = selectedSource(origin, ref)
             val parent = request.destination ?: throw IllegalArgumentException("A destination folder is required")
             val target = registry.provider(parent)
             val targetFolder = target.stat(parent)
@@ -290,6 +319,7 @@ class OperationEngine(
 
             // Try a provider-side relocation first. relocate() must not replace, so only without a target.
             if (request.type == OperationType.MOVE && replace == null && parent.provider == ref.provider) {
+                recheckSelectedSource(origin, ref)
                 val relocated = try {
                     removing { origin.relocate(ref, parent, finalName) }
                 } catch (failed: StorageException) {
@@ -413,6 +443,7 @@ class OperationEngine(
             }
             journal(JournalPhase.STAGING, null, "Merging ${original.name} into the existing folder ${destination.name}")
             val children = mutableListOf<Entry>()
+            recheckSelectedSource(origin, original.ref)
             origin.list(original.ref, complete = true).collect { children.addAll(it) }
             val present = mutableListOf<Entry>()
             target.list(destination.ref, complete = true).collect { present.addAll(it) }
@@ -424,7 +455,7 @@ class OperationEngine(
                 val nested = Session(
                     request.copy(destination = destination.ref, name = null, conflictPolicy = ConflictPolicy.MERGE),
                     child.ref, completedItems, totalItems, emit, depth + 1, present, inPlaceDestinations,
-                    removeAfterFlush = removeAfterFlush,
+                    removeAfterFlush = removeAfterFlush, expectedSources = expectedSources,
                 )
                 val outcome = try {
                     nested.transfer(child.ref)
@@ -460,9 +491,13 @@ class OperationEngine(
                         "${original.name} gained items while it was being merged and was kept; " +
                             "everything moved is in ${destination.name}")
                 }
+                val emptied = if (original.ref in expectedSources && Feature.PREFIX_FOLDERS !in origin.features) {
+                    ExpectedOperationSource(origin.stat(original.ref))
+                } else null
                 journal(JournalPhase.DELETING_SOURCE, destination.ref, "Removing the emptied source folder ${original.name}")
                 checkVaultDestination(destination.ref)
                 registry.protectVaultBacking(original.ref, includesChildren = true)
+                emptied?.requireMatch(origin.stat(original.ref))
                 removing { origin.delete(original.ref) }
             }
             progress(original.name, force = true)
@@ -477,6 +512,7 @@ class OperationEngine(
             if (depth > 256 || !visited.add(item.ref)) {
                 throw StorageException(StorageError.UNSUPPORTED, "Cyclic or excessively deep folder tree")
             }
+            recheckSelectedSource(origin, item.ref)
             if (item.directory) {
                 requireCapability(item, Capability.LIST)
                 requireCapability(created, Capability.CREATE)
@@ -532,6 +568,7 @@ class OperationEngine(
                 currentCoroutineContext().ensureActive()
                 val origin = provider ?: registry.provider(snapshot.entry.ref)
                 val current = origin.stat(snapshot.entry.ref)
+                expectedSources[snapshot.entry.ref]?.requireMatch(current)
                 val timestampChanged = current.modified != snapshot.entry.modified
                 if (current.directory != snapshot.entry.directory || current.name != snapshot.entry.name ||
                     current.size != snapshot.entry.size || (current.directory && timestampChanged)) {
@@ -613,6 +650,7 @@ class OperationEngine(
                 }
                 registry.protectVaultBacking(current.ref, includesChildren = current.directory)
                 val vault = checkVaultDestination(destination ?: published)
+                if (!current.directory) recheckSelectedSource(origin, current.ref)
                 if (request.overwriteSource && !current.directory) {
                     (origin as OverwriteDeletion).overwriteAndDelete(current, snapshot.hash!!.digest) {
                         vault?.acceptsOperations != false
@@ -627,7 +665,7 @@ class OperationEngine(
 
         suspend fun delete(ref: NodeRef): ItemOutcome {
             val provider = registry.provider(ref)
-            val entry = provider.stat(ref)
+            val entry = selectedSource(provider, ref)
             // Check capabilities for the whole tree before deleting anything.
             requireDeletableTree(provider, entry, mutableSetOf(), overwrite = request.overwriteSource)
             journal(JournalPhase.DELETING_SOURCE, ref, "Explicit recursive deletion requested")
@@ -639,7 +677,7 @@ class OperationEngine(
         private suspend fun deleteTree(provider: StorageProvider, ref: NodeRef, depth: Int, reportChildren: Boolean) {
             currentCoroutineContext().ensureActive()
             if (depth > 256) throw StorageException(StorageError.UNSUPPORTED, "Folder tree is too deep")
-            val entry = provider.stat(ref)
+            val entry = if (reportChildren) selectedSource(provider, ref) else provider.stat(ref)
             requireCapability(entry, Capability.DELETE)
             // Do not recursively delete a link's target.
             if (entry.directory && !entry.link) {
@@ -672,8 +710,16 @@ class OperationEngine(
                 }
             }
             if (reportChildren) registry.protectVaultBacking(ref, includesChildren = entry.directory)
+            val expectedAtRemoval = if (reportChildren) expectedSources[ref]?.let {
+                when {
+                    !entry.directory || entry.link -> it
+                    Feature.PREFIX_FOLDERS in provider.features -> null
+                    else -> ExpectedOperationSource(provider.stat(ref))
+                }
+            } else null
             if (reportChildren) emit(OperationEvent.Journal(request.id, JournalPhase.DELETING_SOURCE,
                 ref, destination = request.destination, message = "Deleting ${entry.name}"))
+            expectedAtRemoval?.requireMatch(provider.stat(ref))
             if (reportChildren && request.overwriteSource && !entry.directory) {
                 val eraser = provider as? OverwriteDeletion ?: throw StorageException(StorageError.UNSUPPORTED,
                     "This storage cannot overwrite files before deleting them")
@@ -683,7 +729,7 @@ class OperationEngine(
 
         suspend fun rename(ref: NodeRef): ItemOutcome {
             val provider = registry.provider(ref)
-            val item = provider.stat(ref)
+            val item = selectedSource(provider, ref)
             requireCapability(item, Capability.RENAME)
             val name = request.name ?: throw IllegalArgumentException("A new name is required")
             validateName(name)
@@ -698,7 +744,7 @@ class OperationEngine(
                 if (existing != null && resolved == name) {
                     // Replace through the verified move path; never delete the existing target first.
                     return Session(request.copy(type = OperationType.MOVE), source, completedItems, totalItems, emit,
-                        removeAfterFlush = removeAfterFlush)
+                        removeAfterFlush = removeAfterFlush, expectedSources = expectedSources)
                         .let { replacement ->
                             try { replacement.transfer(ref).copy(message = "Renamed ${item.name} to $name") }
                             finally {
@@ -710,12 +756,14 @@ class OperationEngine(
                         }
                 }
                 journal(JournalPhase.COMMITTING, ref, "Renaming ${item.name} to $resolved")
+                recheckSelectedSource(provider, ref)
                 val renamed = removing { provider.rename(ref, resolved) }
                 published = renamed.ref
                 journal(JournalPhase.PUBLISHED, renamed.ref, "Renamed to $resolved")
                 return ItemOutcome(ref, renamed.ref, ItemStatus.SUCCESS, "Renamed ${item.name} to $resolved")
             }
             journal(JournalPhase.COMMITTING, ref, "Renaming ${item.name} to $name")
+            recheckSelectedSource(provider, ref)
             val renamed = removing { provider.rename(ref, name) }
             published = renamed.ref
             journal(JournalPhase.PUBLISHED, renamed.ref, "Renamed to $name")
@@ -765,27 +813,32 @@ class OperationEngine(
             if (request.deleteAfterArchive) {
                 for (ref in request.sources.distinct()) {
                     val origin = registry.provider(ref)
-                    val item = origin.stat(ref)
+                    val item = selectedSource(origin, ref)
                     if (item.directory && parent.provider == ref.provider && origin.isDescendant(parent, ref)) {
                         throw StorageException(StorageError.UNSUPPORTED, "An archive cannot be created inside a source folder being deleted")
                     }
                     snapshotArchiveSource(item)
                 }
             }
-            val expectedSources = manifest.associateBy { it.entry.ref }
+            val archivedSnapshots = manifest.associateBy { it.entry.ref }
             val archivedSources = mutableSetOf<NodeRef>()
-            val onSource: (suspend (Entry, ByteArray?) -> Unit)? = if (!request.deleteAfterArchive) null else { entry, digest ->
-                val expected = expectedSources[entry.ref]
-                if (expected == null || expected.entry.name != entry.name || expected.entry.directory != entry.directory ||
-                    (expected.hash != null && (digest == null || !expected.hash.digest.contentEquals(digest)))) {
-                    throw StorageException(StorageError.IO, "${entry.name} changed while archiving; source retained")
+            val onSource: (suspend (Entry, ByteArray?) -> Unit)? = if (!request.deleteAfterArchive && expectedSources.isEmpty()) null else { entry, digest ->
+                checkArchiveSource(entry)
+                if (request.deleteAfterArchive) {
+                    val expected = archivedSnapshots[entry.ref]
+                    if (expected == null || expected.entry.name != entry.name || expected.entry.directory != entry.directory ||
+                        (expected.hash != null && (digest == null || !expected.hash.digest.contentEquals(digest)))) {
+                        throw StorageException(StorageError.IO, "${entry.name} changed while archiving; source retained")
+                    }
+                    archivedSources += entry.ref
                 }
-                archivedSources += entry.ref
             }
+            for (ref in request.sources) if (ref in expectedSources) recheckSelectedSource(registry.provider(ref), ref)
             archives.create(request.sources, parent, name, spec.options(password), verify = request.deleteAfterArchive || request.involvesVault,
-                onSource = onSource, onVerification = { verifyArchiveOutput = it }, onStage = ::archiveStage)
+                onSource = onSource, onVerification = { verifyArchiveOutput = it }, onStage = ::archiveStage,
+                checkSource = if (expectedSources.isEmpty()) null else ::checkArchiveSource)
                 .collect { step -> archive(step) }
-            if (request.deleteAfterArchive && archivedSources != expectedSources.keys) {
+            if (request.deleteAfterArchive && archivedSources != archivedSnapshots.keys) {
                 throw StorageException(StorageError.IO, "Some sources were not archived; source retained")
             }
             removeArchiveSources()
@@ -802,14 +855,20 @@ class OperationEngine(
             val folder = target.stat(parent)
             requireDirectory(folder)
             requireCapability(folder, Capability.CREATE)
-            val item = registry.provider(ref).stat(ref)
+            val item = selectedSource(registry.provider(ref), ref)
             if (request.deleteAfterArchive) snapshotArchiveSource(item)
             archives.extract(ref, parent, request.name, password, verify = request.deleteAfterArchive || request.involvesVault,
                 onVerification = { verifyArchiveOutput = it }, sourceDigest = manifest.singleOrNull()?.hash?.digest,
-                keepBoth = request.archiveKeepBoth, onStage = ::archiveStage)
+                keepBoth = request.archiveKeepBoth, onStage = ::archiveStage,
+                checkSource = if (expectedSources.isEmpty()) null else ::checkArchiveSource)
                 .collect { step -> archive(step) }
             removeArchiveSources()
             return ItemOutcome(ref, published, ItemStatus.SUCCESS, "Extracted ${item.name}")
+        }
+
+        private suspend fun checkArchiveSource(entry: Entry) {
+            expectedSources[entry.ref]?.requireMatch(entry)
+            if (entry.ref in expectedSources) recheckSelectedSource(registry.provider(entry.ref), entry.ref)
         }
 
         private suspend fun snapshotArchiveSource(entry: Entry, depth: Int = 0) {
@@ -941,6 +1000,10 @@ class OperationEngine(
     private data class Snapshot(val entry: Entry, val hash: Hash?, val children: MutableList<NodeRef>?, val sourceParent: NodeRef? = null)
     /** A name collision, which a retry with another [ConflictPolicy] can resolve; other CONFLICT errors cannot. */
     private class NameConflictException(message: String, val directory: Boolean, val name: String) : Exception(message)
+
+    private fun ExpectedOperationSource.requireMatch(entry: Entry) {
+        if (!matches(entry)) throw StorageException(StorageError.CONFLICT, "The selected item changed. Refresh and select it again.")
+    }
 
     private fun requireExpectedReplacement(entry: Entry?, expected: ExpectedReplacement): Entry {
         if (entry == null || !expected.matches(entry)) failChangedReplacement()

@@ -88,9 +88,11 @@ class BrowserOperations internal constructor(
             // The same mode adds to the clipboard; switching between copy and move replaces it.
             val combined = if (existing != null && existing.move == move) {
                 val known = existing.entries.mapTo(HashSet()) { it.ref }
-                Clipboard(existing.entries + entries.filter { it.ref !in known }, move)
+                val added = entries.filter { it.ref !in known }
+                Clipboard(existing.entries + added, move,
+                    expectedSources = existing.expectedSources + guardedSources(added, state.view))
             } else {
-                Clipboard(entries, move)
+                Clipboard(entries, move, expectedSources = guardedSources(entries, state.view))
             }
             state.copy(clipboard = combined, selected = emptySet())
         }
@@ -98,7 +100,8 @@ class BrowserOperations internal constructor(
 
     fun carryExtract(archive: Entry, plan: ExtractPlan) {
         _state.update {
-            it.copy(clipboard = Clipboard(listOf(archive), move = false, extract = plan), selected = emptySet())
+            it.copy(clipboard = Clipboard(listOf(archive), move = false, extract = plan,
+                expectedSources = guardedSources(listOf(archive), it.view)), selected = emptySet())
         }
     }
 
@@ -109,7 +112,7 @@ class BrowserOperations internal constructor(
         val clipboard = _state.value.clipboard ?: return
         // Never write into a folder that is not on screen. Only the screen is checked: a paste deferred
         // behind an archive-password prompt can land while the folder is still reloading.
-        if (_state.value.screen != Screen.BROWSER) return
+        if (_state.value.screen != Screen.BROWSER || _state.value.view is View.VirtualFolder) return
         val destination = _state.value.location?.ref ?: return
         val unpacking = clipboard.extract
         if (unpacking != null) {
@@ -118,17 +121,25 @@ class BrowserOperations internal constructor(
                 OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive.ref),
                     destination = destination, name = unpacking.intoFolder,
                     archive = ArchiveSpec(needsPassword = unpacking.password.isNotEmpty()),
-                    deleteAfterArchive = unpacking.deleteAfter, archiveKeepBoth = unpacking.keepBoth),
+                    deleteAfterArchive = unpacking.deleteAfter, archiveKeepBoth = unpacking.keepBoth,
+                    expectedSources = clipboard.expectedSources),
                 "Extract ${archive.name} to ${_state.value.location?.title}", unpacking.password,
                 onQueued = { if (_state.value.clipboard === clipboard) clearClipboard() },
             )
             return
         }
         scope.launch {
+            val expected = clipboard.expectedSources.associateBy { it.ref }
             // Luna's own databases are live and use a write-ahead log; copy a consistent snapshot instead.
             val sources = try {
                 clipboard.entries.map { entry ->
-                    if (!clipboard.move) snapshotOfLiveDatabase(entry.ref, entry.name) ?: entry.ref else entry.ref
+                    if (clipboard.move) entry.ref else {
+                        val guard = expected[entry.ref]
+                        if (guard != null && isLiveDatabase(entry.ref) && !guard.matches(graph.providers.provider(entry.ref).stat(entry.ref))) {
+                            throw StorageException(StorageError.CONFLICT, "The source changed. Refresh the virtual folder and select it again.")
+                        }
+                        snapshotOfLiveDatabase(entry.ref, entry.name) ?: entry.ref
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -138,7 +149,7 @@ class BrowserOperations internal constructor(
                 return@launch
             }
             submit(OperationRequest(type = if (clipboard.move) OperationType.MOVE else OperationType.COPY,
-                sources = sources, destination = destination),
+                sources = sources, destination = destination, expectedSources = clipboard.expectedSources.filter { it.ref in sources }),
                 "${if (clipboard.move) "Move" else "Copy"} ${clipboard.entries.size} item(s) to ${_state.value.location?.title}",
                 allowImportOptions = sources == clipboard.entries.map { it.ref },
                 onQueued = { queued -> if (_state.value.clipboard === clipboard && (queued.type == OperationType.MOVE || !keep)) clearClipboard() })
@@ -178,9 +189,19 @@ class BrowserOperations internal constructor(
     }
 
     fun renameEntry(entry: Entry, name: String) {
-        submit(OperationRequest(type = OperationType.RENAME, sources = listOf(entry.ref),
-            destination = _state.value.location?.ref, name = name),
-            "Rename ${entry.name} to $name")
+        val state = _state.value
+        val virtual = state.view as? View.VirtualFolder
+        fun queue(parent: NodeRef?) {
+            submit(OperationRequest(type = OperationType.RENAME, sources = listOf(entry.ref),
+                destination = parent, name = name, expectedSources = guardedSources(listOf(entry), virtual)),
+                "Rename ${entry.name} to $name")
+        }
+        if (virtual == null) queue(state.location?.ref)
+        else virtual.matches[entry.ref]?.parent?.let(::queue) ?: scope.launch {
+            try { queue(graph.providers.provider(entry.ref).parentOf(entry.ref)) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { ensureActive(); showMessage("Could not find the containing folder") }
+        }
     }
 
     /** From a viewer, which asks only whether. Nothing but a standing choice to delete every version destroys one. */
@@ -188,22 +209,26 @@ class BrowserOperations internal constructor(
         keepVersions = _state.value.versionedDelete != VersionedDelete.PURGE)
 
     fun createFolder(name: String) {
+        if (_state.value.view is View.VirtualFolder) return
         val destination = _state.value.location?.ref ?: return
         submit(OperationRequest(type = OperationType.CREATE_FOLDER, destination = destination, name = name), "Create folder $name")
     }
 
     /** The password goes to the queue separately from the request and is never persisted or logged. */
-    fun createArchive(sources: List<Entry>, name: String, options: ArchiveOptions, deleteAfter: Boolean = false) {
+    fun createArchive(sources: List<Entry>, name: String, options: ArchiveOptions, deleteAfter: Boolean = false,
+        destination: NodeRef? = null) {
         if (sources.isEmpty()) return
-        val destination = _state.value.location?.ref ?: return
+        val target = destination ?: _state.value.takeUnless { it.view is View.VirtualFolder }?.location?.ref ?: return
         submit(OperationRequest(type = OperationType.CREATE_ARCHIVE, sources = sources.map { it.ref },
-            destination = destination, name = name, archive = options.spec(), deleteAfterArchive = deleteAfter),
+            destination = target, name = name, archive = options.spec(), deleteAfterArchive = deleteAfter,
+            expectedSources = guardedSources(sources)),
             "Create archive $name", options.password)
     }
 
     /** [into] names a new folder; null extracts in place. */
     fun extractArchive(archive: Entry, into: String?, password: String = "", deleteAfter: Boolean = false,
         keepBoth: Boolean = false) {
+        if (_state.value.view is View.VirtualFolder) return
         val destination = _state.value.location?.ref ?: return
         submit(OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive.ref),
             destination = destination, name = into,
@@ -214,7 +239,9 @@ class BrowserOperations internal constructor(
 
     fun renameSelection(name: String) {
         val entry = _state.value.selectedEntries.singleOrNull() ?: return
-        if (_state.value.searchActive) { showMessage("Open the containing folder before renaming a search result"); return }
+        if (_state.value.searchActive && _state.value.view !is View.VirtualFolder) {
+            showMessage("Open the containing folder before renaming a search result"); return
+        }
         renameEntry(entry, name)
     }
 
@@ -224,12 +251,14 @@ class BrowserOperations internal constructor(
 
     /** With [toBin], entries move to a bin on their own storage, so recycling is a rename rather than a copy. */
     internal fun deleteEntries(entries: List<Entry>, toBin: Boolean, keepVersions: Boolean = false,
-        overwrite: Boolean = false, vaultConfirmed: Boolean = false) {
+        overwrite: Boolean = false, vaultConfirmed: Boolean = false,
+        virtual: View.VirtualFolder? = _state.value.view as? View.VirtualFolder) {
         if (entries.isEmpty()) return
         if (entries.any { it.ref.isVaultEntry }) {
             val (vault, others) = entries.partition { it.ref.isVaultEntry }
-            submit(OperationRequest(type = OperationType.DELETE, sources = vault.map { it.ref }, vaultConfirmed = vaultConfirmed),
-                "Delete ${vault.size} vault item(s)", onQueued = { deleteEntries(others, toBin, keepVersions, overwrite) })
+            submit(OperationRequest(type = OperationType.DELETE, sources = vault.map { it.ref }, vaultConfirmed = vaultConfirmed,
+                expectedSources = guardedSources(vault, virtual)), "Delete ${vault.size} vault item(s)",
+                onQueued = { deleteEntries(others, toBin, keepVersions, overwrite, virtual = virtual) })
             return
         }
         // Archives have no recycle bin: deleting members is always permanent.
@@ -238,11 +267,12 @@ class BrowserOperations internal constructor(
         val versioned = keepsVersions(entries)
         if (overwrite || !toBin || insideArchive || versioned) {
             val hide = versioned && keepVersions
-            submit(OperationRequest(type = OperationType.DELETE, sources = entries.map { it.ref }, keepVersions = hide, overwriteSource = overwrite),
+            submit(OperationRequest(type = OperationType.DELETE, sources = entries.map { it.ref }, keepVersions = hide,
+                overwriteSource = overwrite, expectedSources = guardedSources(entries, virtual)),
                 "${if (hide) "Hide" else "Delete"} ${entries.size} item(s)")
             return
         }
-        val shown = _state.value.location?.ref
+        val shown = _state.value.location?.ref.takeIf { virtual == null }
         _state.update { it.copy(selected = emptySet()) }
         scope.launch {
             val byBin = LinkedHashMap<NodeRef, MutableList<Entry>>()
@@ -260,12 +290,12 @@ class BrowserOperations internal constructor(
             }
             for ((bin, items) in byBin) {
                 val request = OperationRequest(type = OperationType.MOVE, sources = items.map { it.ref },
-                    destination = bin, conflictPolicy = ConflictPolicy.KEEP_BOTH)
+                    destination = bin, conflictPolicy = ConflictPolicy.KEEP_BOTH, expectedSources = guardedSources(items, virtual))
                 val now = System.currentTimeMillis()
                 graph.database.stageTrash(request.id, items.map { entry ->
                     // Search results, categories and the storage tools list entries from many folders,
                     // so the folder on screen is only a fallback.
-                    val parent = try {
+                    val parent = virtual?.matches?.get(entry.ref)?.parent ?: try {
                         graph.providers.provider(entry.ref).parentOf(entry.ref)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -289,6 +319,9 @@ class BrowserOperations internal constructor(
             }
         }
     }
+
+    internal fun guardedSources(entries: List<Entry>, view: View? = _state.value.view): List<ExpectedOperationSource> =
+        if (view is View.VirtualFolder) entries.map(::ExpectedOperationSource) else emptyList()
 
     fun restoreFromBin(items: List<TrashedItem>) {
         if (items.isEmpty()) return
