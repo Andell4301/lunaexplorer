@@ -101,11 +101,13 @@ Run `./gradlew :app:assembleRelease` without the debug-signing flag. The signed 
 
 Use a consistent signing identity for updates. Keep the matching `app/build/outputs/mapping/release/mapping.txt` with each distributed APK so obfuscated crash reports can be decoded. Include the dependency notices packaged in the app when redistributing it.
 
-The CI workflow builds unsigned release APKs and requires no signing secrets. It verifies changes; it does not publish releases.
+The **Verify** job runs tests and lint, builds the debug and instrumentation APKs, and builds the unsigned release APK with its reflection checks. It runs without signing secrets.
 
 ## GitHub releases
 
-The [release workflow](.github/workflows/release.yml) runs when a `v*` tag is pushed. It runs `:check`, builds with the [release signing configuration](#release-signing), and checks the optimized APK's reflective entry points. It requires the tag to equal `v<versionName>` from the built APK's `output-metadata.json` and verifies that the APK's signing certificate SHA-256 matches the configured keystore alias.
+The [CI workflow](.github/workflows/ci.yml) queues verification by commit SHA. A branch push and a tag push for the same commit share the verified unsigned APK and R8 mapping. A tag can build the commit if its verified artifact is missing or expired. If verification already failed for that commit, rerun the workflow after investigating the failure.
+
+A `v*` tag calls the [release workflow](.github/workflows/release.yml) to sign the verified APK. The signing job checks the source commit, APK alignment, package and version against the tag, and signing certificate against the configured keystore alias.
 
 ### Set up the signing key
 
@@ -136,7 +138,7 @@ gh secret set LUNA_KEY_ALIAS
 gh secret set LUNA_KEY_PASSWORD
 ```
 
-All four secrets are required; the release workflow never falls back to debug signing. It decodes the keystore into the runner's temporary directory, supplies the signing environment only to the build step, and removes the keystore afterward. No GitHub environment is required. See GitHub's [Actions secrets guide](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets) for access and management.
+All four secrets are required. The release workflow decodes the keystore into the runner's temporary directory, supplies the signing environment only to the signing step, and removes the keystore afterward. See GitHub's [Actions secrets guide](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets) for access and management.
 
 ### Prepare a release
 
@@ -158,7 +160,7 @@ The workflow creates a **draft** GitHub Release with these assets, using the APK
 
 Review the draft's notes and assets, test the APK on a device, and provide the [corresponding source instructions](#licensing) before publishing it in GitHub. Ordinary runs do not overwrite an existing draft or published release. Deliberately force-updating a release tag rebuilds and replaces its assets while preserving its notes and publication status.
 
-If a run fails before creating the draft, rerun it after fixing the failure. If asset upload fails after draft creation, download the `signed-release-v<versionName>` workflow artifact and finish uploading its files to the draft manually. Alternatively, delete only the unfinished draft, keep its tag, and rerun the workflow. Prefer a new version for changes to a published release; replace its assets only when deliberately rebuilding the same release.
+If a run fails before creating the draft, rerun its failed jobs after fixing the problem. If asset upload fails after draft creation, download the `signed-release-v<versionName>` workflow artifact and finish uploading its files to the draft manually. Alternatively, delete only the unfinished draft, keep its tag, and rerun the workflow. Use a new version for changes to a published release. Replace its assets only when deliberately rebuilding the same release.
 
 ## Licensing
 
