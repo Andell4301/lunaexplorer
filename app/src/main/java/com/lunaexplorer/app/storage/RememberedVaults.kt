@@ -12,7 +12,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 
 @Serializable
-enum class VaultKind { GOCRYPTFS, CRYPTOMATOR, WEBDAV, S3 }
+enum class VaultKind { GOCRYPTFS, CRYPTOMATOR, WEBDAV, S3, LUNACRYPT }
 
 @Serializable
 data class RememberedVault(
@@ -28,24 +28,33 @@ data class RememberedVault(
     val account: String = "",
 ) {
     val id: String get() = when (kind) {
-        VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR -> localId(kind, path)
+        VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT -> localId(kind, path)
         VaultKind.WEBDAV, VaultKind.S3 -> remoteId
     }
 
     fun matchesConfig(contents: ByteArray) = configDigest == digest(contents)
 
-    internal val local get() = kind == VaultKind.GOCRYPTFS || kind == VaultKind.CRYPTOMATOR
+    internal val containerFile get() = kind == VaultKind.LUNACRYPT
+    internal val local get() = containerFile || kind == VaultKind.GOCRYPTFS || kind == VaultKind.CRYPTOMATOR
+    internal val hasLocalPasswordIdentity get() = local && configDigest.isNotEmpty()
+    internal val localPasswordId get() = if (local) vaultPasswordId(path, containerFile) else null
+    internal val localPasswordFormat get() = when (kind) {
+        VaultKind.GOCRYPTFS -> GOCRYPTFS_PASSWORD_FORMAT
+        VaultKind.CRYPTOMATOR -> CRYPTOMATOR_PASSWORD_FORMAT
+        VaultKind.LUNACRYPT -> LUNACRYPT_PASSWORD_FORMAT
+        else -> null
+    }
     internal val remoteBookmark get() = Destination.RemoteVault(remoteId, kind, endpoint, region, bucket, prefix)
-    internal val defaultTitle get() = if (local) Destination.Vault(path).defaultTitle else remoteBookmark.defaultTitle
+    internal val defaultTitle get() = if (local) Destination.Vault(path, containerFile).defaultTitle else remoteBookmark.defaultTitle
     internal fun sameCredentialTarget(other: RememberedVault) = copy(title = other.title) == other
-    internal fun matches(password: VaultPasswordTransfer) = local && vaultPasswordFolderId(path) == password.folderId &&
-        (if (kind == VaultKind.GOCRYPTFS) "gocryptfs" else "cryptomator") == password.format && configDigest == password.configDigest
+    internal fun matches(password: VaultPasswordTransfer) = hasLocalPasswordIdentity && localPasswordId == password.folderId &&
+        localPasswordFormat == password.format && configDigest == password.configDigest
 
     internal fun valid(): Boolean {
-        if (!DIGEST.matches(configDigest)) return false
+        if (!DIGEST.matches(configDigest) && !(containerFile && configDigest.isEmpty())) return false
         return try {
             when (kind) {
-                VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR -> File(path).isAbsolute && '\u0000' !in path &&
+                VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT -> File(path).isAbsolute && '\u0000' !in path &&
                     listOf(endpoint, region, bucket, prefix, remoteId, account).all(String::isEmpty)
                 VaultKind.WEBDAV -> {
                     val connection = RemoteVaultConnection.WebDav(endpoint, account, "")
@@ -65,7 +74,7 @@ data class RememberedVault(
         private val DIGEST = Regex("[a-f0-9]{64}")
         fun digest(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
         fun localId(kind: VaultKind, path: String): String {
-            require(kind == VaultKind.GOCRYPTFS || kind == VaultKind.CRYPTOMATOR)
+            require(kind == VaultKind.GOCRYPTFS || kind == VaultKind.CRYPTOMATOR || kind == VaultKind.LUNACRYPT)
             return digest(("${kind.name}\u0000" + path).encodeToByteArray())
         }
     }
@@ -130,7 +139,9 @@ internal class RememberedVaults(file: File, keys: VaultKeys,
         require(record.valid()) { "Invalid vault location" }
         val records = read()
         val original = records.firstOrNull { it.id == record.id }
-        val location = record.copy(title = original?.title ?: record.title)
+        val configDigest = if (record.containerFile && record.configDigest.isEmpty() && saveCredential == null)
+            original?.configDigest.orEmpty() else record.configDigest
+        val location = record.copy(title = original?.title ?: record.title, configDigest = configDigest)
         updates.tryEmit(replace(records, original, location, saveCredential))
     }
 
@@ -144,6 +155,7 @@ internal class RememberedVaults(file: File, keys: VaultKeys,
 
     private fun replace(records: List<RememberedVault>, original: RememberedVault?, location: RememberedVault,
         saveCredential: ((RememberedVault) -> Unit)?): List<RememberedVault> {
+        require(!location.containerFile || location.hasLocalPasswordIdentity || saveCredential == null) { "Saved credentials unavailable" }
         if (original == location) {
             saveCredential?.invoke(location)
             return records
@@ -151,10 +163,10 @@ internal class RememberedVaults(file: File, keys: VaultKeys,
         val next = if (original == null) records + location else records.map { if (it == original) location else it }
         val moving = original != null && original.id != location.id
         val changed = original == null || !original.sameCredentialTarget(location)
-        val priorCatalog = catalog.read()
         if (!changed && saveCredential == null) { write(next); return next }
+        val priorCatalog = catalog.read()
         val restore = listOfNotNull(original, location).distinctBy { it.id }.map { record ->
-            if (record.local) localPasswords.snapshot(record.path) else remoteCredentials.snapshot(record.id)
+            if (record.local) localPasswords.snapshot(record.path, record.containerFile) else remoteCredentials.snapshot(record.id)
         }
         // Both IDs stay registered until the new login is saved and the old login is removed.
         write(if (moving) records + location else next)
@@ -179,8 +191,10 @@ internal class RememberedVaults(file: File, keys: VaultKeys,
         updates.tryEmit(kept)
     }
 
-    @Synchronized fun hasCredential(record: RememberedVault): Boolean = if (record.local)
-        localPasswords.hasSavedAt(record.path) else remoteCredentials.hasSaved(record.id)
+    @Synchronized fun hasCredential(record: RememberedVault): Boolean = when {
+        record.local -> record.hasLocalPasswordIdentity && localPasswords.hasSavedAt(record.path, record.containerFile)
+        else -> remoteCredentials.hasSaved(record.id)
+    }
 
     @Synchronized fun forgetCredential(id: String) {
         val records = read()
@@ -196,13 +210,15 @@ internal class RememberedVaults(file: File, keys: VaultKeys,
     }
 
     private fun clearCredential(record: RememberedVault) {
-        if (record.local) localPasswords.forgetAt(record.path) else remoteCredentials.forget(record.id)
+        if (record.local) localPasswords.forgetAt(record.path, record.containerFile)
+        else remoteCredentials.forget(record.id)
     }
 
     @Synchronized fun readLocalPassword(id: String): SavedFileVaultPassword {
         val location = checkNotNull(read().find { it.id == id && it.local }) { "Vault is not remembered" }
-        val saved = localPasswords.read(File(location.path))
-        if (saved.format != (if (location.kind == VaultKind.GOCRYPTFS) "gocryptfs" else "cryptomator") ||
+        check(location.hasLocalPasswordIdentity) { "Saved credentials unavailable" }
+        val saved = if (location.containerFile) localPasswords.readLunaCrypt(location.path) else localPasswords.read(File(location.path))
+        if (saved.format != location.localPasswordFormat ||
             saved.configDigest.toHexString() != location.configDigest) {
             saved.password.fill(0)
             throw VaultUnreadable("Vault configuration changed. Enter the vault password.")
@@ -235,7 +251,7 @@ internal class RememberedVaults(file: File, keys: VaultKeys,
 
     @Synchronized fun importRemoteCredentials(records: List<SavedRemoteVaultCredentials>) {
         val locations = read()
-        val byId = locations.associateBy { it.id }
+        val byId = locations.filterNot { it.local }.associateBy { it.id }
         require(records.all { login -> byId[login.id]?.sameCredentialTarget(login.location) == true }) { "Remember the matching vault location first" }
         remoteCredentials.importCredentials(records)
         updates.tryEmit(locations)

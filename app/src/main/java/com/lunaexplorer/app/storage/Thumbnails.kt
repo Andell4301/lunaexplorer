@@ -61,7 +61,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) {
+class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, private val isVaultUnlocked: ((String) -> Boolean)? = null) {
     private val context = context.applicationContext
     private val resolver = this.context.contentResolver
     private val decoding = Dispatchers.IO.limitedParallelism(4)
@@ -72,6 +72,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         // At least 1: an entry of size 0 is never evicted.
         override fun sizeOf(key: String, value: Bitmap) = (value.byteCount / 1024).coerceAtLeast(1)
     }
+    private val vaultCache = VaultThumbnailCache(isVaultUnlocked)
 
     // Preview cost is enforced while reading and cannot be inferred from file size.
     fun supports(entry: Entry, networkLimit: Long = Long.MAX_VALUE, vaultLimit: Long = 0): Boolean {
@@ -106,46 +107,66 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         return networkOf(source)
     }
 
-    fun cached(entry: Entry, sizePx: Int): Bitmap? = cache.get(key(entry, sizePx))
+    fun cached(entry: Entry, sizePx: Int, networkBudget: Long = Long.MAX_VALUE, vaultLimit: Long = 0): Bitmap? =
+        if (entry.ref.isVaultEntry) vaultCache.get(VaultThumbnailKey(entry, sizePx, networkBudget, vaultLimit))
+        else cache.get(key(entry, sizePx))
+
+    internal fun setVaultThumbnailBudget(bytes: Int) = vaultCache.setBudget(bytes)
+    internal fun setVaultThumbnailsForeground(foreground: Boolean) = vaultCache.setForeground(foreground)
+    internal fun clearVaultThumbnails(vaultIds: Set<String>? = null) = vaultCache.clear(vaultIds)
 
     /** For when what can be read has changed: a preview refused before may be possible now. */
     fun forgetFailures() = failed.clear()
 
     suspend fun load(entry: Entry, sizePx: Int, networkBudget: Long = Long.MAX_VALUE, vaultLimit: Long = 0): Bitmap? {
         if (!supports(entry, networkBudget, vaultLimit)) return null
+        val isVault = entry.ref.isVaultEntry
+        val vaultKey = if (isVault) VaultThumbnailKey(entry, sizePx, networkBudget, vaultLimit) else null
+        val vaultId = entry.ref.provider
+        if (isVault && isVaultUnlocked?.invoke(vaultId) == false) return null
         val key = key(entry, sizePx)
-        cache.get(key)?.let { return it }
+        (if (vaultKey == null) cache.get(key) else vaultCache.get(vaultKey))?.let { return it }
         if (entry.directory) return folderPreview(entry, key, sizePx, networkBudget)
         // Keyed by budget so a refused preview is retried when the allowance grows.
         val failureKey = "$key|$networkBudget"
-        if (failureKey in failed) return null
+        if (!isVault && failureKey in failed) return null
         val caller = currentCoroutineContext().job
-        return withContext(decoding) {
-            // decode() blocks this thread; cancellation reaches it through the signal.
-            val signal = CancellationSignal()
-            val maxBytes = if (entry.ref.isVaultEntry) minOf(networkBudget, vaultLimit) else networkBudget
-            val budget = if (remote(entry.ref)) ReadBudget(maxBytes) {
-                // Native media callbacks expect IOException for a cancelled read.
-                if (!caller.isActive) throw InterruptedIOException("The thumbnail is no longer wanted")
-            } else null
-            val bitmap = suspendCancellableCoroutine<Bitmap?> { continuation ->
-                continuation.invokeOnCancellation { signal.cancel() }
-                try {
-                    caller.ensureActive()
-                    continuation.resume(if (entry.ref.isVaultEntry) vaultPreview(entry, sizePx, signal, vaultLimit, budget)
-                        else decode(entry, sizePx, signal, budget))
-                } catch (cancelled: CancellationException) {
-                    continuation.cancel(cancelled)
-                } catch (_: Throwable) {
-                    continuation.resume(null)
+        val pending = vaultKey?.let(vaultCache::begin)
+        return try {
+            withContext(decoding) {
+                if (isVault && isVaultUnlocked?.invoke(vaultId) == false) return@withContext null
+                // decode() blocks this thread; cancellation reaches it through the signal.
+                val signal = CancellationSignal()
+                val maxBytes = if (isVault) minOf(networkBudget, vaultLimit) else networkBudget
+                val budget = if (remote(entry.ref)) ReadBudget(maxBytes) {
+                    // Native media callbacks expect IOException for a cancelled read.
+                    if (!caller.isActive) throw InterruptedIOException("The thumbnail is no longer wanted")
+                } else null
+                val bitmap = suspendCancellableCoroutine<Bitmap?> { continuation ->
+                    continuation.invokeOnCancellation { signal.cancel() }
+                    try {
+                        caller.ensureActive()
+                        continuation.resume(if (isVault) vaultPreview(entry, sizePx, signal, vaultLimit, budget)
+                            else decode(entry, sizePx, signal, budget))
+                    } catch (cancelled: CancellationException) {
+                        continuation.cancel(cancelled)
+                    } catch (_: Throwable) {
+                        continuation.resume(null)
+                    }
                 }
+                // A null caused by cancellation must not be cached as a failure.
+                caller.ensureActive()
+                if (vaultKey != null) {
+                    if (isVaultUnlocked?.invoke(vaultId) == false) return@withContext null
+                    if (pending != null && bitmap != null) vaultCache.put(vaultKey, pending, bitmap)
+                    return@withContext bitmap
+                }
+                if (bitmap == null) return@withContext null.also { rememberFailure(failureKey) }
+                cache.put(key, bitmap)
+                bitmap
             }
-            // A null caused by cancellation must not be cached as a failure.
-            caller.ensureActive()
-            if (entry.ref.isVaultEntry) return@withContext bitmap
-            if (bitmap == null) return@withContext null.also { rememberFailure(failureKey) }
-            cache.put(key, bitmap)
-            bitmap
+        } finally {
+            if (pending != null) vaultCache.finish(pending)
         }
     }
 
@@ -241,6 +262,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         if (Feature.NETWORK in provider.features && (budget == null || provider !is BudgetedReads)) return null
         val current = if (budget == null) runBlocking { provider.stat(entry.ref) } else entry
         if (current.mimeType != entry.mimeType || !supports(current, vaultLimit = limit)) return null
+        if (entry.version != null && current.version != null && entry.version != current.version) return null
         if (entry.mimeType == "application/pdf") {
             val descriptor = runBlocking {
                 ViewerFiles.vaultPdf(provider, current, minOf(limit, ReadingDocument.MAX_FILE_BYTES), budget, signal::throwIfCanceled)
@@ -629,6 +651,69 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry) 
         /** Roughly 8 MB as ARGB_8888, times the four decode slots. */
         const val MAX_UNSCALED_PIXELS = 2_000_000L
     }
+}
+
+private data class VaultThumbnailKey(
+    val ref: NodeRef,
+    val modified: Long?,
+    val version: String?,
+    val size: Long?,
+    val mimeType: String,
+    val sizePx: Int,
+    val networkBudget: Long,
+    val vaultLimit: Long,
+) {
+    constructor(entry: Entry, sizePx: Int, networkBudget: Long, vaultLimit: Long) :
+        this(entry.ref, entry.modified, entry.version, entry.size, entry.mimeType, sizePx, networkBudget, vaultLimit)
+}
+
+private class VaultThumbnailCache(private val isUnlocked: ((String) -> Boolean)?) {
+    private var foreground = false
+    private var budget = 0
+    private val bitmaps = object : LruCache<VaultThumbnailKey, Bitmap>(1) {
+        override fun sizeOf(key: VaultThumbnailKey, value: Bitmap) = value.allocationByteCount.coerceAtLeast(1)
+    }
+    private val pending = mutableMapOf<Any, String>()
+
+    @Synchronized fun setBudget(bytes: Int) {
+        val limit = bytes.coerceIn(0, 64 * 1024 * 1024)
+        if (budget == limit) return
+        budget = limit
+        pending.clear()
+        if (limit == 0) bitmaps.evictAll() else bitmaps.resize(limit)
+    }
+
+    @Synchronized fun setForeground(value: Boolean) {
+        foreground = value
+        if (!value) clear(null)
+    }
+
+    @Synchronized fun clear(vaultIds: Set<String>?) {
+        if (vaultIds == null) {
+            pending.clear()
+            bitmaps.evictAll()
+        } else {
+            pending.values.removeAll(vaultIds)
+            bitmaps.snapshot().keys.filter { it.ref.provider in vaultIds }.forEach(bitmaps::remove)
+        }
+    }
+
+    @Synchronized fun get(key: VaultThumbnailKey): Bitmap? = if (canRetain(key)) bitmaps.get(key) else null
+
+    // Only a decode started with retention enabled may fill the current cache.
+    @Synchronized fun begin(key: VaultThumbnailKey): Any? =
+        if (canRetain(key)) Any().also { pending[it] = key.ref.provider } else null
+
+    @Synchronized fun put(key: VaultThumbnailKey, load: Any, bitmap: Bitmap) {
+        if (pending.remove(load) != null && canRetain(key) && bitmap.allocationByteCount <= budget) bitmaps.put(key, bitmap)
+    }
+
+    @Synchronized fun finish(load: Any) {
+        pending.remove(load)
+    }
+
+    private fun canRetain(key: VaultThumbnailKey): Boolean =
+        foreground && budget > 0 && (key.version != null || key.modified != null) && isUnlocked?.invoke(key.ref.provider) == true
 }
 
 private const val TILE_COUNT = 4

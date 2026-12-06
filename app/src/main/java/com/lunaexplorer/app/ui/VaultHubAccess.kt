@@ -44,6 +44,7 @@ internal suspend fun BrowserViewModel.showVaultLogin(record: RememberedVault) {
             Overlay.OpenBookmarkedVault(localVaultFolder(record.path), remembered = true, cryptomator = record.kind == VaultKind.CRYPTOMATOR, title = record.title)
         VaultKind.WEBDAV, VaultKind.S3 ->
             Overlay.RemoteVaultLogin(record.remoteBookmark, remembered = true, account = record.account, title = record.title)
+        VaultKind.LUNACRYPT -> Overlay.OpenLunaCryptVault(localLunaCryptFile(record.path), rememberedTitle = record.title)
     }
     if (state.value.overlay === source) showOverlay(login)
 }
@@ -58,11 +59,12 @@ internal suspend fun BrowserViewModel.withMountedVaultConfig(mount: String, save
     } finally { config.fill(0) }
 }
 
-internal suspend fun BrowserViewModel.rememberAfterUnlock(authenticate: suspend () -> Boolean, save: suspend () -> Unit) {
+internal suspend fun BrowserViewModel.rememberAfterUnlock(authenticate: suspend () -> Boolean,
+    cancelledMessage: String = "Vault opened. Credentials were not saved.", save: suspend () -> Unit) {
     try {
         try { save() } catch (_: VaultLocked) {
             currentCoroutineContext().ensureActive()
-            if (!authenticate()) { showMessage("Vault opened. Credentials were not saved."); return }
+            if (!authenticate()) { showMessage(cancelledMessage); return }
             save()
         }
     } catch (error: Exception) {

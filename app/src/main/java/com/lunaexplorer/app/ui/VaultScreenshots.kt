@@ -70,7 +70,9 @@ internal data class VaultScreenshots(
             is Overlay.Drop -> blocks(overlay.destination) || overlay.entries.any { blocks(it.ref) }
             is Overlay.EditBookmark -> (overlay.bookmark.destination as? Destination.Place)?.location?.crumbs?.any { blocks(it.ref) } == true
             is Overlay.AddBookmark -> (overlay.proposal.destination as? Destination.Place)?.location?.crumbs?.any { blocks(it.ref) } == true
-            Overlay.VaultHub, is Overlay.ManageVaults, Overlay.CredentialSettings, is Overlay.OpenBookmarkedVault, is Overlay.OpenLocalVault, is Overlay.RemoteVaultLogin, is Overlay.ArchivePassword -> true
+            Overlay.VaultHub, is Overlay.ManageVaults, Overlay.CredentialSettings, is Overlay.OpenBookmarkedVault,
+            is Overlay.OpenLocalVault, is Overlay.OpenLunaCryptVault, is Overlay.CreateLunaCryptVault,
+            is Overlay.RemoteVaultLogin, is Overlay.ArchivePassword -> true
             is Overlay.Package -> blocks(overlay.entry.ref)
             is Overlay.Install -> blocks(overlay.entry.ref)
             is Overlay.Manifest -> blocks(overlay.entry.ref)

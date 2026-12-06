@@ -17,7 +17,13 @@ import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.ThumbnailLoader
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import com.lunaexplorer.app.storage.MountedFileVault
+import com.lunaexplorer.app.storage.FileVaults
+import com.lunaexplorer.app.storage.lunacrypt.LunaCryptCreation
+import com.lunaexplorer.app.storage.lunacrypt.LunaCryptCreationOutcome
+import com.lunaexplorer.app.storage.lunacrypt.LunaCryptSizeConfirmation
+import com.lunaexplorer.app.storage.lunacrypt.lunaCryptSettingsId
 import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.VaultLocked
 import com.lunaexplorer.app.storage.VaultUnreadable
 import com.lunaexplorer.app.storage.VirtualFolderMatch
@@ -314,6 +320,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     val thumbnails: ThumbnailLoader get() = graph.thumbnails
     val unlockedFileVaults get() = graph.fileVaults.unlocked
+    internal fun canPlayVault(provider: String): Boolean =
+        provider in unlockedFileVaults.value && graph.fileVaults.withinAccessDeadline()
     val vaultScreenshotExceptions get() = graph.fileVaults.screenshotExceptions
     fun allowVaultScreenshots(id: String, allow: Boolean) = graph.fileVaults.allowScreenshots(id, allow)
 
@@ -599,6 +607,13 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         graph.providers.provider(ref).stat(ref).also { require(it.directory) { "Vault folder unavailable" } }
     }
 
+    internal suspend fun localLunaCryptFile(path: String): Entry = withContext(Dispatchers.IO) {
+        require(File(path).isAbsolute) { "Invalid vault file" }
+        val ref = requireNotNull(graph.local.refFor(path)) { "Vault file unavailable" }
+        require(canUseLunaCryptBacking(ref)) { "Vault file unavailable" }
+        graph.providers.provider(ref).stat(ref)
+    }
+
     internal suspend fun localVaultLocation(path: String): Location {
         val folder = localVaultFolder(path)
         return resolver.locate(path)?.location?.takeIf { it.ref == folder.ref }
@@ -628,14 +643,19 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     internal fun mountedVaultSettings(): Map<String, VaultThumbnailTarget> = graph.providers.all.mapNotNull { provider ->
         val vault = provider as? LocalVaultBacking ?: return@mapNotNull null
-        val title = (vault as? MountedFileVault)?.vaultTitle ?: vault.backingDirectory?.name ?: return@mapNotNull null
+        val title = (vault as? MountedFileVault)?.vaultTitle ?: vault.backingPath?.name ?: return@mapNotNull null
         val id = vault.vaultSettingsId ?: return@mapNotNull null
         provider.id to VaultThumbnailTarget(id, title)
     }.toMap()
 
-    internal suspend fun thumbnailVaultAt(path: String): VaultThumbnailTarget = withContext(Dispatchers.IO) {
+    internal suspend fun thumbnailVaultAt(path: String, containerFile: Boolean = false): VaultThumbnailTarget = withContext(Dispatchers.IO) {
         require(File(path).isAbsolute)
         val ref = requireNotNull(graph.local.refFor(path))
+        if (containerFile) {
+            require(canUseLunaCryptBacking(ref)) { "Vault file is unavailable" }
+            val backing = File(requireNotNull(resolver.pathOf(ref)))
+            return@withContext VaultThumbnailTarget(lunaCryptSettingsId(backing), backing.name)
+        }
         val backing = fileVaultBacking(ref)
         val id = if (fileVaultAction(ref) == FileVaultAction.CRYPTOMATOR_UNLOCK) cryptomatorSettingsId(backing)
             else gocryptfsSettingsId(gocryptfsConfigDigest(backing))
@@ -703,6 +723,88 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     internal suspend fun testLocalVault(directory: File, password: ByteArray, cryptomator: Boolean): ByteArray =
         graph.fileVaults.testLocal(directory, password, cryptomator)
 
+    internal suspend fun canUseLunaCryptBacking(ref: NodeRef): Boolean = withContext(Dispatchers.IO) {
+        findLunaCryptBacking(ref) != null
+    }
+
+    private fun findLunaCryptBacking(ref: NodeRef): File? {
+        if (!isLocalFolder(ref)) return null
+        return resolver.pathOf(ref)?.let(::File)?.takeIf { Files.isRegularFile(it.toPath(), NOFOLLOW_LINKS) }
+    }
+
+    internal suspend fun lunaCryptVaultBacking(ref: NodeRef): File = withContext(Dispatchers.IO) {
+        requireNotNull(findLunaCryptBacking(ref)) { "Choose a directly accessible vault file" }.canonicalFile
+    }
+
+    internal suspend fun enterOpenLunaCryptVault(backing: File): Boolean {
+        val root = graph.fileVaults.openedRoot(backing) ?: return false
+        enterVault(root, null)
+        return true
+    }
+
+    internal suspend fun rememberLunaCryptVault(file: File, title: String) = withContext(Dispatchers.IO) {
+        rememberedVaults.enroll(RememberedVault(VaultKind.LUNACRYPT, title.ifEmpty { file.name }, "", path = file.path))
+    }
+
+    internal suspend fun saveLunaCryptPassword(file: File, title: String, mount: String, password: ByteArray) {
+        withMountedVaultConfig(mount) { config ->
+            val digest = RememberedVault.digest(config)
+            val location = RememberedVault(VaultKind.LUNACRYPT, title.ifEmpty { file.name }, digest, path = file.path)
+            rememberedVaults.enroll(location) { fileVaultPasswords.saveLunaCrypt(file, digest.hexToByteArray(), password) }
+        }
+    }
+
+    internal suspend fun testLunaCryptVault(file: File, password: ByteArray, expectedConfigDigest: ByteArray?): ByteArray =
+        graph.fileVaults.testLunaCrypt(file, lunaCryptCache, password, expectedConfigDigest)
+
+    internal suspend fun openLunaCryptVault(file: NodeRef, password: ByteArray, readOnly: Boolean,
+        rememberedTitle: String? = null, expectedConfigDigest: ByteArray? = null,
+        afterOpened: suspend (File, String) -> Unit = { _, _ -> }) {
+        try {
+            val backing = lunaCryptVaultBacking(file)
+            val opened = graph.fileVaults.openLunaCrypt(backing, lunaCryptCache, password, readOnly, expectedConfigDigest)
+            enterLunaCryptVault(opened, rememberedTitle, afterOpened)
+        } finally { password.fill(0) }
+    }
+
+    internal suspend fun createLunaCryptVault(folder: NodeRef, name: String, password: ByteArray, creation: LunaCryptCreation,
+        confirmedLarge: Boolean = false, afterOpened: suspend (File, String) -> Unit = { _, _ -> }): LunaCryptCreationOutcome {
+        try {
+            validateName(name)
+            val backing = withContext(Dispatchers.IO) {
+                val directory = fileVaultBacking(folder)
+                require(Files.isDirectory(directory.toPath())) { "Choose a local folder" }
+                graph.providers.protectVaultBacking(folder)
+                val file = File(directory, name)
+                require(!Files.exists(file.toPath(), NOFOLLOW_LINKS)) { "A file with that name already exists" }
+                file
+            }
+            val opened = graph.fileVaults.createLunaCrypt(backing, lunaCryptCache, password, creation, confirmedLarge) {
+                graph.providers.provider(folder).availableBytes(folder)
+            }
+            enterLunaCryptVault(opened, null, afterOpened)
+            return LunaCryptCreationOutcome.CREATED
+        } catch (_: LunaCryptSizeConfirmation) {
+            currentCoroutineContext().ensureActive()
+            return LunaCryptCreationOutcome.CONFIRM_SIZE
+        } finally { password.fill(0) }
+    }
+
+    private val lunaCryptCache get() = File(getApplication<Application>().cacheDir, "lunacrypt")
+
+    private suspend fun enterLunaCryptVault(opened: FileVaults.Opened, rememberedTitle: String?, afterOpened: suspend (File, String) -> Unit) {
+        val backing = try {
+            val mounted = graph.providers.provider(opened.root.ref) as MountedFileVault
+            val file = requireNotNull(mounted.backingFile)
+            enterVault(opened.root, rememberedTitle)
+            file
+        } catch (failure: Throwable) {
+            if (opened.newlyOpened) graph.fileVaults.lock(opened.root.ref.provider)
+            throw failure
+        }
+        afterOpened(backing, opened.root.ref.provider)
+    }
+
     private val remoteVaultCache get() = File(getApplication<Application>().cacheDir, "cryptomator")
 
     private suspend fun approvedVaultConnection(connection: RemoteVaultConnection) =
@@ -733,7 +835,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private suspend fun enterVault(root: StorageRoot, rememberedTitle: String?) {
         val mount = graph.providers.provider(root.ref) as MountedFileVault
         val generation = vaultNameGeneration
-        val destination = mount.remoteBookmark ?: mount.backingDirectory?.let { Destination.Vault(it.path) }
+        val destination = mount.remoteBookmark ?: mount.backingPath?.let { Destination.Vault(it.path, mount.backingFile != null) }
         val fallback = rememberedTitle ?: mount.rememberedTitle ?: destination?.let(bookmarks::knownVaultTitle)
         val name = withContext(Dispatchers.IO) {
             try { mount.rememberedVaultId?.let(rememberedVaults::titleOf) }
@@ -1068,22 +1170,31 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             it.activeTabId == from.activeTabId && it.location == from.location && it.screen == from.screen && it.overlay == from.overlay
         }
         try {
-            val directory = File(destination.backingPath)
-            require(directory.isAbsolute)
+            val backing = File(destination.backingPath)
+            require(backing.isAbsolute)
             if (showDirectory) {
-                val location = localVaultLocation(destination.backingPath)
-                if (stillHere()) navigate(location)
+                if (destination.containerFile) {
+                    val location = resolver.locate(requireNotNull(backing.parent))?.location ?: error("Vault folder is unavailable")
+                    val ref = resolver.refFor(backing.path) ?: error("Vault is unavailable")
+                    if (stillHere()) {
+                        pendingReveal = ref
+                        navigate(location)
+                    }
+                } else {
+                    val location = localVaultLocation(destination.backingPath)
+                    if (stillHere()) navigate(location)
+                }
                 return
             }
-            val opened = graph.fileVaults.openedRoot(directory)
+            val opened = graph.fileVaults.openedRoot(backing)
             if (!stillHere()) return
             if (opened != null) { navigateRoot(opened); return }
-            val entry = withContext(Dispatchers.IO) {
+            val entry = if (destination.containerFile) localLunaCryptFile(destination.backingPath) else withContext(Dispatchers.IO) {
                 val ref = requireNotNull(graph.local.refFor(destination.backingPath))
                 require(fileVaultAction(ref) in setOf(FileVaultAction.UNLOCK, FileVaultAction.CRYPTOMATOR_UNLOCK))
                 graph.providers.provider(ref).stat(ref)
             }
-            if (stillHere()) showOverlay(Overlay.OpenBookmarkedVault(entry))
+            if (stillHere()) showOverlay(if (destination.containerFile) Overlay.OpenLunaCryptVault(entry) else Overlay.OpenBookmarkedVault(entry))
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             if (stillHere()) showMessage("Bookmarked vault is unavailable")
@@ -1486,6 +1597,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     private fun applyToGraph(preferences: Preferences) {
         graph.appScreenLockEnabled.value = preferences.appScreenLock
+        graph.thumbnails.setVaultThumbnailBudget(if (preferences.thumbnails) preferences.vaultThumbnailCacheBytes else 0)
         graph.media.ignoreDotFiles = preferences.ignoreDotFiles
         graph.media.includeNomedia = preferences.includeNomedia
         graph.media.categoryExtras = preferences.categoryExtras
@@ -1581,6 +1693,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     fun setPreferences(preferences: Preferences) {
         val previous = _state.value.preferences
+        if (previous.vaultThumbnailsMaxMb != preferences.vaultThumbnailsMaxMb ||
+            previous.vaultThumbnailOverrides != preferences.vaultThumbnailOverrides ||
+            previous.networkThumbnails != preferences.networkThumbnails) graph.thumbnails.clearVaultThumbnails()
         _state.update { it.copy(preferences = preferences) }; persist()
         // Turning it on is the moment to ask Shizuku; afterwards the Storage access page has the button.
         if (!previous.shizuku && preferences.shizuku && Build.VERSION.SDK_INT >= 30) graph.shizuku.setEnabled(true, ask = true)

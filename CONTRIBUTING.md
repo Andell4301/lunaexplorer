@@ -8,6 +8,8 @@ Follow the [build instructions](README.md#build) and use the checked-in Gradle w
 
 Install NDK 30.0.16248370 and CMake 3.22.1 through the SDK manager for the terminal and vault libraries. Install Go 1.26.0 or later and put `go` on PATH for gocryptfs.
 
+Install Rust 1.87 or later and put `cargo` on PATH for LunaCrypt. Install the Android targets with `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android`.
+
 The app targets Java 17 bytecode. The `app` module uses Android Gradle Plugin's built-in Kotlin support; the `core` module uses the Kotlin JVM plugin.
 
 ## Code changes

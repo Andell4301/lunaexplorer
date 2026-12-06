@@ -1,8 +1,12 @@
 package com.lunaexplorer.app.ui
 
+import androidx.activity.ComponentDialog
 import androidx.compose.ui.test.*
+import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.data.TransferCodec
+import com.lunaexplorer.app.model.BookmarkList
+import com.lunaexplorer.app.model.Destination
 import java.io.File
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -10,10 +14,32 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class)
 class SettingsFolderExportUiTest : RobolectricBrowserUiTest() {
+    @Test fun warnsAboutCleartextVaultBookmarksWhenAllSettingsAreSelected() {
+        awaitListing()
+        compose.runOnUiThread {
+            val viewModel = ViewModelProvider(compose.activity)[BrowserViewModel::class.java]
+            viewModel.bookmarks.addVault("Private vault", Destination.Vault(fixture.directory.resolve("vault.luna").path,
+                containerFile = true), BookmarkList.SIDEBAR)
+        }
+        openSettingsPage("Export and import")
+        compose.onNodeWithText("Export").performScrollTo().performClick()
+        val warning = compose.onNodeWithText("Vault bookmark names and locations are written in cleartext.")
+        warning.assertDoesNotExist()
+
+        compose.onNode(hasText("Vaults") and hasClickAction()).performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Sidebar vault bookmarks").performScrollTo().assertIsOff()
+        warning.assertExists()
+        compose.runOnUiThread { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+
+        compose.onNodeWithText("All").performScrollTo().performClick()
+        warning.performScrollTo().assertIsDisplayed()
+    }
+
     @Test fun exportsSelectedSettingsToTheChosenNestedFolder() {
         awaitListing()
         openSettingsPage("Export and import")

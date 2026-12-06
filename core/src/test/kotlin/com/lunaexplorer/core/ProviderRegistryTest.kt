@@ -52,6 +52,26 @@ class ProviderRegistryTest {
         }
     }
 
+    @Test fun `an open vault file protects its hard links and containing folders`() {
+        val folder = temp.newFolder("vaults")
+        val vaultFile = folder.resolve("private.luna").apply { writeText("encrypted") }
+        val alias = Files.createLink(temp.root.resolve("copy.luna").toPath(), vaultFile.toPath()).toFile()
+        val paths = mapOf("alias" to alias, "folder" to folder, "unrelated" to folder.resolve("photo.jpg"))
+        val local = object : StorageProvider by MemoryStorageProvider("local"), LocalPathComparison {
+            override fun localPathForComparison(ref: NodeRef): File? = paths[ref.key]
+        }
+        val mounted = object : StorageProvider by MemoryStorageProvider("vault-file"), LocalVaultBacking {
+            override val backingDirectory: File? = null
+            override val backingFile = vaultFile
+        }
+        val registry = ProviderRegistry(listOf(local, mounted))
+        assertThrows(StorageException::class.java) { registry.protectVaultBacking(NodeRef(local.id, "alias")) }
+        assertThrows(StorageException::class.java) { registry.protectVaultBacking(NodeRef(local.id, "folder"), includesChildren = true) }
+        registry.protectVaultBacking(NodeRef(local.id, "unrelated"))
+        registry.unregister(mounted)
+        registry.protectVaultBacking(NodeRef(local.id, "alias"))
+    }
+
     @Test fun `unavailable providers do not hide other roots`() = runBlocking {
         val first = MemoryStorageProvider("first")
         val unavailable = object : StorageProvider by MemoryStorageProvider("offline") {

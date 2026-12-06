@@ -5,7 +5,7 @@ import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
-import com.lunaexplorer.app.storage.vaultPasswordFolderId
+import com.lunaexplorer.app.storage.vaultPasswordId
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
@@ -115,8 +115,8 @@ internal fun vaultPasswords() = TransferUnit(
     } },
     items = { json, source ->
         val labels = (source.bookmarks + source.homeBookmarks).mapNotNull { bookmark ->
-            val path = (bookmark.destination as? Destination.Vault)?.backingPath ?: return@mapNotNull null
-            vaultPasswordFolderId(path)?.let { it to bookmark.title }
+            val destination = bookmark.destination as? Destination.Vault ?: return@mapNotNull null
+            vaultPasswordId(destination.backingPath, destination.containerFile)?.let { it to bookmark.title }
         }.toMap()
         readVaultPasswords(json).orEmpty().map { record ->
             val identity = "${record.format} · ${record.folderId.take(12)}"
@@ -179,45 +179,52 @@ internal fun storedProcedures() = TransferUnit(
     },
 )
 
-internal fun bookmarks(id: String, label: String, list: BookmarkList) = TransferUnit(
-    id = id, page = "Bookmarks", label = label,
-    claims = setOf(if (list == BookmarkList.SIDEBAR) "bookmarks" else "homeBookmarks"),
-    read = { source ->
-        val saved = if (list == BookmarkList.SIDEBAR) source.bookmarks else source.homeBookmarks
-        // Null rather than an empty array, so a preview reports incoming bookmarks as NEW, not REPLACES.
-        saved.takeIf { it.isNotEmpty() }
-            ?.let { list -> JsonArray(list.map { codec.encodeToJsonElement(Bookmark.serializer(), it) }) }
-    },
-    items = { json, _ ->
-        decode(json, Bookmark.serializer()).map { bookmark ->
-            val path = when (val destination = bookmark.destination) {
-                is Destination.Place -> destination.path
-                is Destination.Vault -> destination.backingPath
-                else -> null
+private val Bookmark.isVaultRoot get() = destination is Destination.Vault || destination is Destination.RemoteVault
+
+internal fun bookmarks(id: String, label: String, list: BookmarkList, vaultRoots: Boolean = false): TransferUnit {
+    fun saved(source: TransferSource) = if (list == BookmarkList.SIDEBAR) source.bookmarks else source.homeBookmarks
+    fun encoded(bookmarks: List<Bookmark>): JsonArray? = bookmarks.takeIf { it.isNotEmpty() }?.let { rows ->
+        JsonArray(rows.map { codec.encodeToJsonElement(Bookmark.serializer(), it) })
+    }
+    fun forImport(json: JsonElement) = decode(json, Bookmark.serializer()).filter { bookmark ->
+        !bookmark.inFileVault && (!vaultRoots || bookmark.isVaultRoot)
+    }
+    return TransferUnit(
+        id = id, page = if (vaultRoots) "Vaults" else "Bookmarks", label = label,
+        claims = setOf(if (list == BookmarkList.SIDEBAR) "bookmarks" else "homeBookmarks"),
+        exportWarning = if (vaultRoots) "Vault bookmark names and locations are written in cleartext." else "",
+        read = { source -> encoded(saved(source).filter { !it.inFileVault && it.isVaultRoot == vaultRoots }) },
+        // An older export can carry vault roots in the ordinary bookmark units.
+        readForImport = { source -> encoded(saved(source).filter { !it.inFileVault && (!vaultRoots || it.isVaultRoot) }) },
+        items = { json, _ ->
+            forImport(json).map { bookmark ->
+                val path = when (val destination = bookmark.destination) {
+                    is Destination.Place -> destination.path
+                    is Destination.Vault -> destination.backingPath
+                    else -> null
+                }
+                TransferItem(
+                    key = bookmark.id,
+                    label = bookmark.title,
+                    detail = when (val destination = bookmark.destination) {
+                        is Destination.Place, is Destination.Vault -> path.orEmpty()
+                        is Destination.Tool -> destination.screen.title
+                        is Destination.RemoteVault -> "Remote vault"
+                        is Destination.Procedure -> "Stored procedure"
+                    },
+                    missing = path != null && !transferPathCheck.exists(path),
+                )
             }
-            TransferItem(
-                key = bookmark.id,
-                label = bookmark.title,
-                detail = when (val destination = bookmark.destination) {
-                    is Destination.Place, is Destination.Vault -> path.orEmpty()
-                    is Destination.Tool -> destination.screen.title
-                    is Destination.RemoteVault -> "Remote vault"
-                    is Destination.Procedure -> "Stored procedure"
-                },
-                missing = path != null && !transferPathCheck.exists(path),
+        },
+        write = { value, source ->
+            val merged = saved(source).mergeImported(forImport(value.json).filter { value.keeps(it.id) }) { it.id }
+            TransferWrite.Applied(
+                if (list == BookmarkList.SIDEBAR) source.copy(bookmarks = merged)
+                else source.copy(homeBookmarks = merged),
             )
-        }
-    },
-    write = { value, source ->
-        val incoming = decode(value.json, Bookmark.serializer()).filter { value.keeps(it.id) }
-        val existing = if (list == BookmarkList.SIDEBAR) source.bookmarks else source.homeBookmarks
-        val merged = existing.mergeImported(incoming) { it.id }
-        TransferWrite.Applied(
-            if (list == BookmarkList.SIDEBAR) source.copy(bookmarks = merged)
-            else source.copy(homeBookmarks = merged),
-        )
-    },
-)
+        },
+    )
+}
 
 internal fun folderViews() = TransferUnit(
     id = "files.folderViews", page = "Files and folders", label = "Per-folder display settings",

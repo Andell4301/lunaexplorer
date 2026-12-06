@@ -81,6 +81,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -126,11 +127,14 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.media3.ui.PlayerView
+import com.lunaexplorer.app.AppScreenLock
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 import kotlin.math.abs
 import java.io.File
 import java.util.UUID
+
+internal val LocalAppScreenLock = staticCompositionLocalOf<AppScreenLock?> { null }
 
 @Composable
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -144,6 +148,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
     val activity = LocalActivity.current
     val pip = LocalPictureInPicture.current
     val privateMedia = entry.ref.isVaultEntry
+    val screenLock = LocalAppScreenLock.current
     val pipOn = !privateMedia && video && pip?.supported == true
     val inPip = pip?.active == true
     var manualBackground by rememberSaveable(entry.ref) { mutableStateOf(false) }
@@ -173,15 +178,20 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
             }
     }
 
-    LaunchedEffect(entry.ref) {
+    LaunchedEffect(entry.ref, screenLock) {
         var session: MediaPlayback? = null
+        var accessObserver: AutoCloseable? = null
         val directory = File(context.cacheDir, "subtitles/${UUID.randomUUID()}")
         try {
             val source = withContext(Dispatchers.IO) {
                 viewModel.files.playbackSource(entry)
             }
-            val opened = MediaPlayback(context, source, directory, entry.name, showAlbumArt = !video)
+            val opened = MediaPlayback(context, source, directory, entry.name, showAlbumArt = !video) { backgroundRequested ->
+                (!privateMedia || viewModel.canPlayVault(entry.ref.provider)) && (screenLock?.canAccess != false ||
+                    backgroundRequested && viewModel.state.value.preferences.playbackWhileAppLocked)
+            }
             session = opened
+            accessObserver = screenLock?.observeAccess(opened::updatePlaybackAccess)
             viewModel.takePlayback(entry.ref)?.let { opened.startAt(it) }
             playback = opened
             viewModel.awaitViewerClose(entry.ref)
@@ -192,6 +202,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
         } catch (error: LinkageError) {
             failure = "The media player is unavailable on this device"
         } finally {
+            accessObserver?.close()
             playback = null
             val open = session
             if (open != null) {

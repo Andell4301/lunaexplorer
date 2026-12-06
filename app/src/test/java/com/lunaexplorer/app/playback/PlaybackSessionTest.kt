@@ -121,6 +121,52 @@ class PlaybackSessionTest {
         assertTrue(paused)
     }
 
+    @Test fun `vault transport commands require live playback access`() {
+        var allowed = true
+        val underlying = StubPlayer().also { players.add(it) }
+        val playback = PlaybackSession(context, underlying, "vault-lock", privateSession = true,
+            playbackAllowed = { allowed }) {}.also { sessions.add(it) }
+        playback.open()
+        val controls = requireNotNull(playback.session).player
+        allowed = false
+        controls.play()
+        assertFalse(underlying.playWhenReady)
+
+        playback.close()
+        allowed = true
+        controls.play()
+        assertFalse(underlying.playWhenReady)
+
+        playback.open()
+        assertFalse(underlying.playWhenReady)
+        requireNotNull(playback.session).player.play()
+        assertTrue(underlying.playWhenReady)
+    }
+
+    @Test fun `ordinary media transport cannot restart playback from a locked or withdrawn session`() {
+        var allowed = true
+        val item = androidx.media3.common.MediaItem.Builder().setMediaMetadata(
+            androidx.media3.common.MediaMetadata.Builder().setTitle("Song").build()).build()
+        val underlying = StubPlayer(item).also { players.add(it) }
+        val playback = PlaybackSession(context, underlying, "app-lock", playbackAllowed = { allowed }) {}.also { sessions.add(it) }
+        playback.open()
+        val controls = requireNotNull(playback.session).player
+        assertEquals("Song", controls.mediaMetadata.title)
+
+        allowed = false
+        controls.play()
+        assertFalse(underlying.playWhenReady)
+
+        playback.close()
+        allowed = true
+        controls.playWhenReady = true
+        assertFalse(underlying.playWhenReady)
+
+        playback.open()
+        requireNotNull(playback.session).player.play()
+        assertTrue(underlying.playWhenReady)
+    }
+
     @Test
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun `a remote controller may not change what Luna's own controls own`() {

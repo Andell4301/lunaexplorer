@@ -21,7 +21,7 @@ I'm primarily a Python and Rust developer. I'm very new to Kotlin. I'm learning,
 - **Navigation:** tabs, bookmarks, breadcrumbs, search by name, size, date and the text inside files, list and grid layouts, and folder-specific sorting.
 - **Virtual folders:** saved views across selected folders, with nested rules, a shared on-device index, optional full-text search and OCR, and Home and sidebar pins.
 - **File operations:** queued copy and move, batch rename, drag and drop, conflict resolution, a recycle bin, and operation reports.
-- **File vaults:** create and open local gocryptfs vaults and Cryptomator vaults on local storage, WebDAV or S3. Browse them in tabs and transfer files between a vault and other writable storage.
+- **File vaults:** create and open local LunaCrypt containers and gocryptfs vaults, plus Cryptomator vaults on local storage, WebDAV or S3. Browse them in tabs and transfer files between a vault and other writable storage.
 - **Settings:** search for a control by name, or choose which settings to export and import. In **Explorer actions**, choose and reorder actions for the folder and page menu, selection menu, selection bar, and **More**. Actions appear where they apply.
 - **Stored procedures:** saved sequences of file operations, Home and Sidebar bookmarks for quick runs, multiple sources, filename patterns, conditional steps, schedules, run history, and optional result notifications.
 - **Archives:** browse and extract archives; create ZIP, TAR, GZIP and XZ archives, including encrypted ZIP files.
@@ -51,6 +51,7 @@ Requirements:
 - JDK 21 or 25.
 - Android SDK Platform 37.0 and Build Tools 36.0.0.
 - Android NDK 30.0.16248370, CMake 3.22.1, and Go 1.26.0 or newer for the local terminal PTY and the gocryptfs backend.
+- Rust 1.87 or newer with the `aarch64-linux-android`, `armv7-linux-androideabi`, `i686-linux-android`, and `x86_64-linux-android` targets for the LunaCrypt backend.
 - Android Studio compatible with Android Gradle Plugin 9.4.0, or the Android command-line tools.
 
 The Gradle wrapper is included. Set the SDK location through Android Studio, `ANDROID_HOME`, or an untracked `local.properties` file:
@@ -115,6 +116,14 @@ Enable **Index file contents** per local source for supported text files, PDFs, 
 
 ### File vaults
 
+Open **Settings → Vaults → LunaCrypt** to create or open a local container with any valid filename. Luna suggests `Vault.luna` and opens local `.luna` files directly when tapped. Choose the capacity and cipher at creation. **Read-only** opens an existing vault for browsing, viewing, and copying files out. A writable vault supports edits, renames, moves, and imports using Luna's normal file operations. **Remember vault** saves the file location and an optional name in the Vault hub. **Save password** stores the credential in Luna's device-protected Credential vault. Device authentication is required to use it, and Luna asks for the vault password if the container header changes. Use **Bookmark vault** to add a Home or sidebar shortcut from the Vault hub or an open vault.
+
+**Advanced options** sets the chunk size and the capacity of each catalog copy. The default chunk size is 64 KiB, and LunaCrypt chooses a catalog capacity when the field is empty. **Fill with random data** writes the entire space after the vault headers at creation, using more time and disk space. LunaCrypt containers have fixed data and catalog capacities. Adding or replacing a file requires enough contiguous free space for the new contents. The container file and the desktop [LunaCrypt CLI](https://github.com/Andell4301/lunacrypt) use the same format, including both single-cipher and cascade vaults. The container must be directly accessible in local storage.
+
+**Advanced options** also sets Argon2id memory, passes, and lanes for the new vault. The defaults are 64 MiB, three passes, and four lanes. Lower memory or pass counts make each offline password guess cheaper.
+
+Luna checks the full container size, including the catalog and encryption overhead, against available disk space. Creation requires confirmation above 25% and is blocked at 90% or more.
+
 In the local folder containing `gocryptfs.conf`, choose **Folder actions → gocryptfs vault…**. For a Cryptomator folder containing `vault.cryptomator` and `masterkey.cryptomator`, choose **Folder actions → Cryptomator vault…**. An empty, writable local folder offers both formats for creation. Hidden files count when checking whether the folder is empty. Under **Settings → Vaults**, choose **gocryptfs** or **Cryptomator → Local** to browse for a folder. The picker identifies existing vaults and shows which folders can be selected. Use **New folder** to create and enter a directory. The encrypted folder must be directly accessible to Luna. An unlocked vault appears in Locations. Its tab, path bar and built-in viewers show a lock or a **Vault** label.
 
 For a remote Cryptomator vault, open **Settings → Vaults → Cryptomator → WebDAV** or **S3**. For WebDAV, enter the folder’s HTTPS URL and its Basic authentication credentials, if required. Folder names can contain literal spaces or `%20`. For S3, enter the region, bucket, folder prefix and access keys. Leave the endpoint blank to use AWS, or enter the HTTPS endpoint for a service supporting path-style S3 requests. Temporary credentials also require their session token. Choose **Existing vault** to unlock, or **New vault** to create one in an existing empty WebDAV folder or an empty prefix in an existing bucket.
@@ -137,6 +146,8 @@ After selecting **Remember vault**, choose **Save password** for a local vault o
 
 **Settings → Export and import → Export → Vaults** offers **Remembered vault locations**, **Saved vault passwords** and **Saved remote vault credentials** separately. Locations include the WebDAV username or S3 access key ID. These options require device authentication and write the selected data in cleartext. To restore credentials, import the matching vault locations first or select them in the same import.
 
+Choose **Sidebar vault bookmarks** or **Home vault bookmarks** on that page to include vault shortcuts. These options start unchecked and write vault names and locations in cleartext.
+
 Luna opens password-protected gocryptfs forward volumes using AES-GCM, AES-SIV or XChaCha20-Poly1305. New gocryptfs volumes use AES-GCM and encrypted filenames. On storage that cannot publish a new name atomically, imports write to an exclusively created destination and verify its contents before removing a source.
 
 From a vault folder, choose **Folder actions → Import files and folders…**. Tap a folder name to browse it or its checkbox to import its whole tree. You can select items across folders and storage providers. If a network folder needs credentials, choose **Unlock** in the picker to open it and continue with your selections. The image button toggles thumbnails for this picker opening only. It starts with the browser’s setting and respects the source vault’s size limit. Choose **Copy** to keep the originals or **Move** to remove them after verification. For eligible local originals, **Overwrite then delete** starts selected on a move. Overwriting makes recovery harder. Thumbnails, backups, and other copies may remain.
@@ -145,7 +156,9 @@ To move files or folders directly between vaults, unlock both, select the items 
 
 Images, audio and video are read directly from the vault. **Settings → Vaults → Vault thumbnails** sets the default maximum source file size for in-memory previews. For remote vaults the same limit also caps the total ciphertext downloaded for each thumbnail, including repeated decoder reads. Under **Per-vault thumbnail limits**, choose a vault to use the global setting, turn previews off, or enter a custom limit in MB. The same controls are available inside the vault under **Folder actions → Vault thumbnails**. The override follows the vault when its folder moves. Changing its configuration makes it use the global setting again. The general **Thumbnails** switch is in **Settings → Files and folders**. Viewers that require a plaintext file on disk and direct **Open with** handoffs are unavailable for vault entries.
 
-Select one or more files and choose **Share** to send them together. You can also share a single file from its viewer. If the selection includes a vault file, Luna asks once before opening the Android share menu. The menu can read filenames and file contents for previews before you choose a recipient. Each vault file streams through a read-only URI that expires after two minutes without an open reader. Locking the vault revokes the stream. A recipient can keep any data it has already read. You can skip the share warning for the current session.
+**Thumbnail memory budget** is off by default. With **Off**, thumbnails use RAM while their rows or tiles are loaded and are released as you scroll away. Choose 8, 16, or 32 MiB to retain recently viewed thumbnails for scrolling back. The budget is shared across unlocked vaults. Luna drops the least recently used previews when it fills and clears retained previews on vault lock, when Luna leaves the foreground, or when Android requests memory. The setting exports with other preferences, and the previews live only in memory.
+
+Select one or more files and choose **Share** to send them together. You can also share a single file from its viewer. If the selection includes a vault file, Luna asks once before opening the Android share menu. The menu can read filenames and file contents for previews before you choose a recipient. Each vault file streams through a read-only URI that expires after two minutes without an open reader. Locking the vault ends access to these streams, including files prepared with **Share without metadata**. A recipient can keep any data it has already read. You can skip the share warning for the current session.
 
 Vault exports to Backblaze B2 encrypt their upload cache with a key held in memory. To export vault files to a ZIP, create an archive. Editing an already-open ZIP requires a plaintext working copy. An export that has already published a file outside the vault stays there after the vault locks.
 
@@ -154,6 +167,8 @@ Vault exports to Backblaze B2 encrypt their upload cache with a key held in memo
 The backing directory reveals its layout and file sizes. An existing volume created with `PlaintextNames` also exposes filenames. Someone with write access to the backing directory can delete or roll back ciphertext. [gocryptfs threat model](https://nuetzlich.net/gocryptfs/threat_model/)
 
 Choose **Lock vault** in Folder actions to close it immediately. The background lock timeout defaults to five minutes and can be changed in **Settings → Vaults**. Zero locks as soon as Luna goes into the background. Returning before expiry keeps the vault open. Expiry interrupts vault operations. Allow notifications to receive the lock notice while using another app. Android can delay delivery while the device sleeps. Unlock again to inspect any completed files or staging objects before starting another operation.
+
+Luna's app screen lock pauses playback by default. In **Settings → Advanced**, **Allow background playback while Luna is locked** lets audio continue when the player's background playback option is on. Vault audio stops when the vault locks.
 
 **Overwrite then delete** is also available when deleting eligible local files outside a vault. It overwrites the accessible file contents before removing the name. Flash wear leveling, filesystem snapshots and backups can retain older copies.
 

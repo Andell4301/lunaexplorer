@@ -44,7 +44,7 @@ object SettingsPreviewer {
     fun of(document: TransferDocument, source: TransferSource): TransferPreview {
         val rows = document.values.mapNotNull { (id, incoming) ->
             val unit = SettingsRegistry.unit(id) ?: return@mapNotNull null
-            val current = unit.read(source)
+            val current = unit.readForImport(source)
             val entries = unit.items?.invoke(incoming, source).orEmpty()
             val available = if (entries.any { it.refusal.isNotEmpty() }) {
                 entries.filter { it.refusal.isEmpty() }.mapTo(mutableSetOf()) { it.key }.takeIf { it.isNotEmpty() }
@@ -58,7 +58,7 @@ object SettingsPreviewer {
                 is TransferWrite.Applied -> {
                     // Compare the value as it reads back after the write, not the raw JSON, since
                     // writers normalise what they accept.
-                    val after = unit.read(attempt.source)
+                    val after = unit.readForImport(attempt.source)
                     val verdict = when {
                         current == null -> TransferVerdict.NEW
                         after == current -> TransferVerdict.IDENTICAL

@@ -128,8 +128,10 @@ interface OverwriteDeletion {
 
 interface LocalVaultBacking {
     val backingDirectory: java.io.File?
+    val backingFile: java.io.File? get() = null
+    val backingPath: java.io.File? get() = backingFile ?: backingDirectory
     val vaultSettingsId: String? get() = null
-    val acceptsOperations: Boolean get() = backingDirectory != null
+    val acceptsOperations: Boolean get() = backingPath != null
 }
 
 interface LocalPathComparison {
@@ -137,7 +139,7 @@ interface LocalPathComparison {
 }
 
 fun ProviderRegistry.protectVaultBacking(ref: NodeRef, includesChildren: Boolean = false) {
-    val volumes = vaultBackingDirectories()
+    val volumes = vaultBackingPaths()
     if (volumes.isEmpty()) return
     val storage = provider(ref)
     val local = when (storage) {
@@ -327,17 +329,17 @@ class ProviderRegistry(providers: List<StorageProvider>) {
 
     fun unregister(provider: StorageProvider) { registered.remove(provider) }
 
-    internal fun vaultBackingDirectories(): Set<File> = synchronized(reservedBackings) {
-        registered.filterIsInstance<LocalVaultBacking>().mapNotNullTo(reservedBackings.toMutableSet()) { it.backingDirectory }
+    internal fun vaultBackingPaths(): Set<File> = synchronized(reservedBackings) {
+        registered.filterIsInstance<LocalVaultBacking>().mapNotNullTo(reservedBackings.toMutableSet()) { it.backingPath }
     }
 
-    fun reserveVaultBacking(directory: File) = synchronized(reservedBackings) {
-        val path = directory.canonicalFile.toPath()
-        check(vaultBackingDirectories().none {
+    fun reserveVaultBacking(backing: File) = synchronized(reservedBackings) {
+        val path = backing.canonicalFile.toPath()
+        check(vaultBackingPaths().none {
             val other = it.canonicalFile.toPath()
             path.containsVaultPath(other) || other.containsVaultPath(path)
         }) { "This folder overlaps an open vault" }
-        reservedBackings.add(directory)
+        reservedBackings.add(backing)
         Unit
     }
 

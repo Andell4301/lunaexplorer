@@ -59,6 +59,7 @@ data class LunaActions(
 internal val LocalPinching = compositionLocalOf { false }
 
 internal val LocalThumbnails = staticCompositionLocalOf<ThumbnailLoader?> { null }
+internal val LocalVaultThumbnailsVisible = compositionLocalOf { true }
 internal val LocalVaultThumbnailLimits = compositionLocalOf<Map<String, Long>> { emptyMap() }
 internal val LocalUnlockedVaults = staticCompositionLocalOf<StateFlow<Set<String>>?> { null }
 internal val LocalAuthenticateFileVault = staticCompositionLocalOf<suspend () -> Boolean> { { false } }
@@ -159,6 +160,10 @@ private fun LunaScaffold(
     // Launched in the screen scope: a LaunchedEffect keyed on the tapped file would be cancelled
     // mid-lookup when the key is consumed.
     fun beginOpen(entry: Entry) {
+        if (entry.isLunaCryptFile && viewModel.isLocalFolder(entry.ref)) {
+            show(Overlay.OpenLunaCryptVault(entry))
+            return
+        }
         scope.launch {
             val remembered = runCatching { viewModel.openWith.defaultFor(entry) }.getOrNull()
             if (remembered == null) { show(Overlay.Opening(entry)); return@launch }
@@ -371,6 +376,9 @@ private fun LunaScaffold(
         Overlay.VaultHub -> VaultHubDialog(viewModel, authenticate = actions.authenticateVaultHub)
         is Overlay.ManageVaults -> VaultHubDialog(viewModel, overlay, actions.authenticateVaultHub)
         is Overlay.OpenLocalVault -> FileVaultDialog(overlay.folder, viewModel, cryptomator = overlay.cryptomator, dismiss = dismiss)
+        is Overlay.OpenLunaCryptVault -> LunaCryptVaultDialog(overlay.file, viewModel, creating = false,
+            rememberedTitle = overlay.rememberedTitle, dismiss = dismiss)
+        is Overlay.CreateLunaCryptVault -> LunaCryptVaultDialog(overlay.folder, viewModel, creating = true, dismiss = dismiss)
         is Overlay.OpenBookmarkedVault -> FileVaultDialog(overlay.folder, viewModel, existingOnly = true,
             remembered = overlay.remembered, cryptomator = overlay.cryptomator, rememberedTitle = overlay.title, dismiss = dismiss)
         is Overlay.RemoteVaultLogin -> RemoteVaultLoginDialog(overlay, viewModel, dismiss)

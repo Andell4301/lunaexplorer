@@ -24,7 +24,7 @@ sealed interface Destination {
 
     @Serializable
     @SerialName("vault")
-    data class Vault(val backingPath: String) : Destination {
+    data class Vault(val backingPath: String, val containerFile: Boolean = false) : Destination {
         internal val defaultTitle get() = File(backingPath).name.ifEmpty { backingPath }
         override fun sameAs(other: Destination): Boolean = this == other
     }

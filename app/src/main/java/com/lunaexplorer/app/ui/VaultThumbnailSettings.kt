@@ -32,8 +32,8 @@ internal fun VaultThumbnailSettings(preferences: Preferences, viewModel: Browser
     }
     val bookmarked by produceState(emptyList<VaultThumbnailTarget>(), bookmarks) {
         value = bookmarks.mapNotNull { bookmark ->
-            val path = (bookmark.destination as Destination.Vault).backingPath
-            try { viewModel.thumbnailVaultAt(path).copy(title = bookmark.title) }
+            val vault = bookmark.destination as Destination.Vault
+            try { viewModel.thumbnailVaultAt(vault.backingPath, vault.containerFile).copy(title = bookmark.title) }
             catch (_: Exception) { currentCoroutineContext().ensureActive(); null }
         }
     }

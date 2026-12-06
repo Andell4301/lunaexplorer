@@ -119,6 +119,70 @@ class StreamProviderTest {
         } finally { shares.revoke(uri) }
     }
 
+    @Test
+    @Config(shadows = [CapturedStreamProxy::class])
+    fun `a prepared vault share stops publishing as soon as its mount is removed`(): Unit = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-test")
+        val registry = ProviderRegistry(listOf(provider))
+        val entry = provider.stat(requireNotNull(provider.referenceTo(temporary.newFile().path)))
+        val memory = MetadataMemoryChannel(bytes.copyOf())
+        var lockDuringRead = false
+        val channel = object : SeekableByteChannel by memory {
+            override fun read(dst: ByteBuffer): Int {
+                val count = memory.read(dst)
+                if (lockDuringRead) registry.unregister(provider)
+                return count
+            }
+        }
+        val shares = VaultShares(context, registry)
+        val uri = shares.createPrepared(entry, channel)
+        val handler = Handler(Looper.getMainLooper())
+        val storage = Shadow.extract<CapturedStreamProxy>(context.getSystemService(StorageManager::class.java))
+        try {
+            shares.open(uri, handler).use {
+                val callback = requireNotNull(storage.callback)
+                try {
+                    val actual = ByteArray(bytes.size)
+                    assertEquals(bytes.size, callback.onRead(0, actual.size, actual))
+                    assertArrayEquals(bytes, actual)
+
+                    lockDuringRead = true
+                    assertThrows(ErrnoException::class.java) { callback.onRead(0, actual.size, actual) }
+                    assertArrayEquals(ByteArray(bytes.size), actual)
+                    assertTrue(memory.isOpen)
+                    assertThrows(ErrnoException::class.java) { callback.onRead(0, actual.size, actual) }
+                    assertThrows(ErrnoException::class.java) { callback.onGetSize() }
+                    assertThrows(FileNotFoundException::class.java) { shares.entry(uri) }
+                    assertThrows(FileNotFoundException::class.java) { shares.open(uri, handler).close() }
+                } finally { callback.onRelease() }
+            }
+        } finally { shares.revoke(uri) }
+    }
+
+    @Test fun `the background vault deadline ends a prepared share before cleanup runs`(): Unit = runBlocking {
+        val provider = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-test")
+        val registry = ProviderRegistry(listOf(provider))
+        val entry = provider.stat(requireNotNull(provider.referenceTo(temporary.newFile().path)))
+        var elapsed = 0L
+        val vaults = FileVaults(registry, { false }, {}, elapsedMillis = { elapsed })
+        val shares = VaultShares(RuntimeEnvironment.getApplication(), registry, vaults::withinAccessDeadline) { elapsed }
+        val channel = MetadataMemoryChannel(bytes.copyOf())
+        val uri = shares.createPrepared(entry, channel)
+        try {
+            vaults.background(1)
+            elapsed = 59_999L
+            assertEquals(entry.name, shares.entry(uri).name)
+            elapsed = 60_000L
+            assertThrows(FileNotFoundException::class.java) { shares.entry(uri) }
+            assertSame(provider, registry.provider(entry.ref))
+            assertTrue(channel.isOpen)
+        } finally {
+            vaults.foreground()
+            shares.revoke(uri)
+        }
+    }
+
     @Test fun `preparing a slow vault file preserves the handoff window for every selected file`(): Unit = runBlocking {
         val local = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-test")
         val files = listOf("first", "second").map { local.stat(requireNotNull(local.referenceTo(temporary.newFile(it).path))) }

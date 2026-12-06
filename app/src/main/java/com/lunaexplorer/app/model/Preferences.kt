@@ -58,6 +58,8 @@ enum class PdfPageLayout(val label: String) {
 /** Capped below 100 so a hidden item can never vanish entirely. */
 val HIDDEN_FADE_PERCENT = 0..90
 
+internal val VAULT_THUMBNAIL_CACHE_BUDGETS_MIB = listOf(0, 8, 16, 32)
+
 internal fun vaultSettingsLabel(id: String): String =
     "${id.substringBefore(':')} · ${id.substringAfter(':').take(12)}"
 
@@ -98,10 +100,12 @@ data class Preferences(
     val theme: ThemeMode = ThemeMode.SYSTEM,
     val thumbnails: Boolean = true,
     val vaultThumbnailsMaxMb: Int = 0,
+    val vaultThumbnailCacheMiB: Int = 0,
     val vaultThumbnailOverrides: Map<String, Int> = emptyMap(),
     val vaultLockTimeoutMinutes: Int = 5,
     val blockVaultScreenshots: Boolean = true,
     val appScreenLock: Boolean = false,
+    val playbackWhileAppLocked: Boolean = false,
     val networkThumbnails: Map<String, NetworkThumbnails> = emptyMap(),
     val showDeviceRoot: Boolean = false,
     val shizuku: Boolean = false,
@@ -166,6 +170,9 @@ data class Preferences(
 
     fun vaultThumbnailBytes(vaultId: String): Long =
         (vaultThumbnailOverrides[vaultId] ?: vaultThumbnailsMaxMb).coerceAtLeast(0).toLong() shl 20
+
+    val vaultThumbnailCacheBytes: Int
+        get() = if (vaultThumbnailCacheMiB in VAULT_THUMBNAIL_CACHE_BUDGETS_MIB) vaultThumbnailCacheMiB shl 20 else 0
 
     fun inFolder(own: FolderView?): Preferences =
         if (own == null) this else copy(view = own.view, sort = own.sort, descending = own.descending)

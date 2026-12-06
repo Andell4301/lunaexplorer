@@ -90,7 +90,7 @@ private fun ExportTree(
     val proved by viewModel.transfer.unlocked.collectAsState()
 
     var chosen by rememberSaveable {
-        mutableStateOf(available.filterNot { it.sensitive }.map { it.id }.toSet())
+        mutableStateOf(available.filter { it.selectedByDefaultForExport }.map { it.id }.toSet())
     }
     var page by rememberSaveable(initialCategory) { mutableStateOf(initialCategory) }
     val selectedSecrets = chosen.intersect(secretIds)
@@ -152,6 +152,11 @@ private fun ExportTree(
                 Text("Includes $included, in a file anything can read.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
+            available.asSequence().filter { it.id in chosen }.map { it.exportWarning }.filter { it.isNotEmpty() }
+                .distinct().forEach { warning ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(warning, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
             if (proved) {
                 Spacer(Modifier.height(6.dp))
                 Text("Unlocked", style = MaterialTheme.typography.bodySmall,
@@ -174,7 +179,7 @@ private fun ExportTree(
                         else -> describe(value)
                     },
                     checked = unit.id in chosen,
-                    warning = if (unit.sensitive) "Written in cleartext" else "",
+                    warning = if (unit.sensitive) "Written in cleartext" else unit.exportWarning,
                 ) { on -> chosen = if (on) chosen + unit.id else chosen - unit.id }
             }
             Spacer(Modifier.height(24.dp))

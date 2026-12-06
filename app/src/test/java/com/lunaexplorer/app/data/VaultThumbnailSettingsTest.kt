@@ -35,4 +35,19 @@ class VaultThumbnailSettingsTest {
             assertTrue(SettingsPreviewer.apply(preview, here, setOf(unit)).source.preferences.vaultThumbnailOverrides.isEmpty())
         }
     }
+
+    @Test fun `the thumbnail memory budget transfers without changing file size limits`() {
+        val budget = "vaults.vaultThumbnailCacheMiB"
+        val from = TransferSource(preferences = Preferences(vaultThumbnailCacheMiB = 16))
+        val here = TransferSource(preferences = Preferences(vaultThumbnailsMaxMb = 25))
+        val document = TransferCodec.export(from, setOf(budget), "test", 0)
+        val preview = SettingsPreviewer.of(requireNotNull(TransferCodec.decode(TransferCodec.encode(document))), here)
+        val result = SettingsPreviewer.apply(preview, here, preview.suggested)
+        assertTrue(result.refused.isEmpty())
+        assertEquals(16 shl 20, result.source.preferences.vaultThumbnailCacheBytes)
+        assertEquals(25L shl 20, result.source.preferences.vaultThumbnailBytes(privateVault))
+
+        val unsupported = TransferDocument(luna = 1, values = mapOf(budget to JsonPrimitive(1024)))
+        assertFalse(SettingsPreviewer.of(unsupported, here).rows.single().usable)
+    }
 }

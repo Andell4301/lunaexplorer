@@ -274,6 +274,10 @@ internal fun AdvancedSettings(preferences: Preferences, onChange: (Preferences) 
         if (enabled && !hasDeviceScreenLock(context)) onMessage("Set a device screen lock first")
         else onChange(preferences.copy(appScreenLock = enabled))
     }
+    SwitchRow("Allow background playback while Luna is locked", preferences.playbackWhileAppLocked,
+        "Regardless of this setting, vault audio still stops when the vault locks.") {
+        onChange(preferences.copy(playbackWhileAppLocked = it))
+    }
     SwitchRow("Request updated emoji font on startup", preferences.requestEmojiFontOnStartup,
         "Sends the font name “emojicompat-emoji-font” to the device’s font provider.") {
         onChange(preferences.copy(requestEmojiFontOnStartup = it))

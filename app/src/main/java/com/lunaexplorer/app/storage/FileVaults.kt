@@ -6,6 +6,8 @@ import com.lunaexplorer.app.storage.cryptomator.CryptomatorStorageProvider
 import com.lunaexplorer.app.storage.cryptomator.LocalCryptomatorStore
 import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
 import com.lunaexplorer.app.storage.gocryptfs.GocryptfsStorageProvider
+import com.lunaexplorer.app.storage.lunacrypt.LunaCryptCreation
+import com.lunaexplorer.app.storage.lunacrypt.LunaCryptStorageProvider
 import com.lunaexplorer.app.work.VaultTimeoutAlarm
 import com.lunaexplorer.app.work.VaultTimeoutAlarm.Registration
 import com.lunaexplorer.core.LocalVaultBacking
@@ -36,13 +38,13 @@ import kotlinx.coroutines.withContext
 
 interface MountedFileVault : StorageProvider, LocalVaultBacking {
     var accessAllowed: () -> Boolean
-    val configName: String
+    val configName: String?
     val vaultKind: VaultKind
     val defaultVaultTitle: String
     var rememberedTitle: String?
     val vaultTitle: String get() = rememberedTitle ?: defaultVaultTitle
     val remoteBookmark: Destination.RemoteVault? get() = null
-    val rememberedVaultId: String? get() = remoteBookmark?.vaultId ?: backingDirectory?.let { RememberedVault.localId(vaultKind, it.path) }
+    val rememberedVaultId: String? get() = remoteBookmark?.vaultId ?: backingPath?.let { RememberedVault.localId(vaultKind, it.path) }
     suspend fun configContents(): ByteArray
     suspend fun passwordConfig(): ByteArray = configContents()
     suspend fun lockAll()
@@ -54,6 +56,7 @@ class FileVaults internal constructor(
     private val notifyTimeout: (String) -> Unit,
     private val elapsedMillis: () -> Long = SystemClock::elapsedRealtime,
     private val alarm: VaultTimeoutAlarm? = null,
+    private val clearThumbnails: (Set<String>) -> Unit = {},
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val mutex = Mutex()
@@ -106,20 +109,22 @@ class FileVaults internal constructor(
         reportTimeout(registration)
     }
 
+    internal fun withinAccessDeadline(): Boolean = elapsedMillis() < deadline
+
     private fun beforeDeadline(): Boolean {
-        if (elapsedMillis() < deadline) return true
+        if (withinAccessDeadline()) return true
         // A background reader can wake from device sleep before the main-thread timer.
         synchronized(volumes) {
-            if (elapsedMillis() < deadline) return true
+            if (withinAccessDeadline()) return true
             expire()
             return false
         }
     }
 
-    internal suspend fun openedRoot(directory: File): StorageRoot? = withContext(Dispatchers.IO) {
+    internal suspend fun openedRoot(path: File): StorageRoot? = withContext(Dispatchers.IO) {
         providers.all.firstNotNullOfOrNull { provider ->
-            val backing = (provider as? LocalVaultBacking)?.backingDirectory ?: return@firstNotNullOfOrNull null
-            val matches = backing == directory || try { Files.isSameFile(backing.toPath(), directory.toPath()) }
+            val backing = (provider as? LocalVaultBacking)?.backingPath ?: return@firstNotNullOfOrNull null
+            val matches = backing == path || try { Files.isSameFile(backing.toPath(), path.toPath()) }
                 catch (_: IOException) { false }
             if (matches) provider.roots().singleOrNull() else null
         }
@@ -131,6 +136,20 @@ class FileVaults internal constructor(
         cryptomator: Boolean = false, verifyExisting: Boolean = false, acceptConfig: ((ByteArray) -> Boolean)? = null): Opened =
         mount(password, directory, null, acceptConfig, create, verifyExisting) { backing ->
             openLocalProvider(requireNotNull(backing), password, create, cryptomator)
+        }
+
+    internal suspend fun openLunaCrypt(file: File, cache: File, password: ByteArray, readOnly: Boolean,
+        expectedConfigDigest: ByteArray? = null): Opened =
+        mount(password, file, null, null, create = false, verifyExisting = false, allowAlreadyOpen = false) { backing ->
+            LunaCryptStorageProvider.open(requireNotNull(backing), password, creation = null, readOnly = readOnly,
+                cache = cache, expectedConfigDigest = expectedConfigDigest)
+        }
+
+    internal suspend fun createLunaCrypt(file: File, cache: File, password: ByteArray, creation: LunaCryptCreation,
+        confirmedLarge: Boolean, availableBytes: suspend () -> Long?): Opened =
+        mount(password, file, null, null, create = true, verifyExisting = false) { backing ->
+            creation.checkSpace(availableBytes(), confirmedLarge)
+            LunaCryptStorageProvider.open(requireNotNull(backing), password, creation, readOnly = false, cache = cache)
         }
 
     private suspend fun openLocalProvider(directory: File, password: ByteArray, create: Boolean, cryptomator: Boolean): MountedFileVault {
@@ -168,6 +187,17 @@ class FileVaults internal constructor(
         withContext(Dispatchers.IO) { readTestConfig(openRemoteProvider(connection, cache, password, create = false)) }
     } finally { password.fill(0) }
 
+    internal suspend fun testLunaCrypt(file: File, cache: File, password: ByteArray, expectedConfigDigest: ByteArray?): ByteArray = try {
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val backing = file.canonicalFile
+                check(openedRoot(backing) == null) { "Lock the vault before testing its password" }
+                readTestConfig(LunaCryptStorageProvider.open(backing, password, creation = null, readOnly = true,
+                    cache = cache, expectedConfigDigest = expectedConfigDigest))
+            }
+        }
+    } finally { password.fill(0) }
+
     private suspend fun readTestConfig(provider: MountedFileVault): ByteArray = try { provider.passwordConfig() }
         finally { withContext(NonCancellable) { provider.lockAll() } }
 
@@ -178,6 +208,7 @@ class FileVaults internal constructor(
 
     private suspend fun mount(password: ByteArray, directory: File?, connection: RemoteVaultConnection?,
         acceptConfig: ((ByteArray) -> Boolean)?, create: Boolean, verifyExisting: Boolean,
+        allowAlreadyOpen: Boolean = true,
         unlock: suspend (File?) -> MountedFileVault): Opened {
         val requested = synchronized(volumes) { generation }
         var opening: MountedFileVault? = null
@@ -190,9 +221,10 @@ class FileVaults internal constructor(
                     val key = backing?.path ?: requireNotNull(connection).locationId
                     val previous = synchronized(volumes) { volumes[key] }
                     val existing = if (backing != null) openedRoot(backing) else previous?.roots()?.singleOrNull()
-                    if (existing != null && !verifyExisting) return@withLock Opened(existing, newlyOpened = false)
                     if (existing != null) {
                         check(!create) { "Vault already open" }
+                        check(allowAlreadyOpen) { "Lock the vault before reopening it" }
+                        if (!verifyExisting) return@withLock Opened(existing, newlyOpened = false)
                         val active = mounted(existing.ref.provider)
                         if (active is GocryptfsStorageProvider) {
                             active.verifyPassword(password)
@@ -283,6 +315,7 @@ class FileVaults internal constructor(
                 val ids = selected.values.map { it.id }.toSet()
                 _screenshotExceptions.value -= ids
                 _unlocked.value -= ids
+                if (ids.isNotEmpty()) clearThumbnails(ids)
                 if (!timedOut && ids.isNotEmpty() && deadline != Long.MAX_VALUE) {
                     if (_unlocked.value.isEmpty()) alarm?.cancel() else alarm?.schedule(deadline, _unlocked.value)
                 }
@@ -291,7 +324,7 @@ class FileVaults internal constructor(
         if (closing.isEmpty()) return null
         for ((key, provider) in closing) {
             scope.launch {
-                val backing = provider.backingDirectory
+                val backing = provider.backingPath
                 try { provider.lockAll() }
                 catch (_: IOException) { timeoutMessage.value = "Vault locked. Check the operation queue." }
                 finally {

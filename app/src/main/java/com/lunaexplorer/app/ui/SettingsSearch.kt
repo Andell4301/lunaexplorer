@@ -69,7 +69,7 @@ private val settingsIndex by lazy {
         }
 
         for (page in SettingsPage.entries) addHit(page, page.title, keywords = when (page) {
-            SettingsPage.VAULTS -> "encrypted gocryptfs Cryptomator"
+            SettingsPage.VAULTS -> "encrypted gocryptfs Cryptomator LunaCrypt"
             SettingsPage.SIDEBAR -> "drawer navigation"
             SettingsPage.EXPLORER -> "customize action menus rearrange reorder hide show"
             SettingsPage.VIRTUAL_FOLDERS -> "saved searches indexed sources filters OCR full text"
@@ -95,7 +95,13 @@ private val settingsIndex by lazy {
         addHit(SettingsPage.NETWORK, "Clear cached lists", "Cached lists", "cache", NetworkKind.B2)
         addHit(SettingsPage.VAULTS, "Remembered vaults", keywords = "vault hub credentials gocryptfs Cryptomator")
         addHit(SettingsPage.VAULTS, "Cryptomator", anchor = "Storage", vaultFormat = VaultFormat.CRYPTOMATOR)
+        addHit(SettingsPage.VAULTS, "LunaCrypt", anchor = "Open LunaCrypt vault", vaultFormat = VaultFormat.LUNACRYPT)
+        addHit(SettingsPage.VAULTS, "Open LunaCrypt vault", vaultFormat = VaultFormat.LUNACRYPT,
+            keywords = "local encrypted file unlock read-only password")
+        addHit(SettingsPage.VAULTS, "Create LunaCrypt vault", vaultFormat = VaultFormat.LUNACRYPT,
+            keywords = "local encrypted file password capacity cipher")
         for (kind in VaultKind.entries) {
+            if (kind == VaultKind.LUNACRYPT) continue
             val remote = kind == VaultKind.WEBDAV || kind == VaultKind.S3
             val title = if (kind == VaultKind.GOCRYPTFS) kind.formatName else kind.storageName
             addHit(SettingsPage.VAULTS, title, anchor = if (remote) "Cryptomator vault" else title,
@@ -121,7 +127,7 @@ private val settingsIndex by lazy {
         for (kind in ViewerAdvertising.kinds) addHit(SettingsPage.OPEN_WITH, kind.label)
 
         for (unit in SettingsRegistry.units) {
-            if (unit.sensitive || unit.page == "Bookmarks") {
+            if (!unit.selectedByDefaultForExport || unit.page == "Bookmarks") {
                 addHit(SettingsPage.TRANSFER, unit.label, exportCategory = unit.page, keywords = when (unit.page) {
                     "Vaults" -> "gocryptfs Cryptomator encrypted vault credentials"
                     "Network" -> "network account credentials"
@@ -162,9 +168,11 @@ private val settingsIndex by lazy {
             }
             val keywords = when (unit.id) {
                 "network.vaultLocked" -> "biometrics fingerprint PIN network credentials"
+                "advanced.playbackWhileAppLocked" -> "app screen lock audio music media vault"
                 "openWith.offerSoundPicker" -> "alarm ringtone notification"
                 "files.vaultLockTimeoutMinutes" -> "gocryptfs Cryptomator automatic background autolock"
                 "files.vaultThumbnailsMaxMb" -> "gocryptfs Cryptomator thumbnails preview limit"
+                "vaults.vaultThumbnailCacheMiB" -> "LunaCrypt gocryptfs Cryptomator previews cache RAM scrolling"
                 "vaults.thumbnailOverrides" -> "gocryptfs Cryptomator thumbnail previews override per vault"
                 "appearance.theme" -> "dark light follow system"
                 "appearance.accentSeed" -> "custom hex hue saturation lightness"

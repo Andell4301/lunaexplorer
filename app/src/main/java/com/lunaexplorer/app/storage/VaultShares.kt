@@ -13,6 +13,8 @@ import android.system.OsConstants
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.isVaultEntry
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -30,28 +32,40 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal class VaultShares(private val context: Context, private val providers: ProviderRegistry,
+    private val withinVaultDeadline: () -> Boolean = { true },
     private val now: () -> Long = SystemClock::elapsedRealtime) {
-    private class Grant(val entry: Entry, val channel: SeekableByteChannel, val size: Long) {
+    private class Grant(val entry: Entry, val channel: SeekableByteChannel, val size: Long, private val mounted: () -> Boolean) {
         @Volatile var valid = true
         var readers = 0
         var expires = Long.MAX_VALUE
         var timer: Job? = null
 
+        fun checkAuthorized() {
+            if (!valid || !mounted()) throw FileNotFoundException("Vault share expired")
+        }
+
         fun checkOpen() {
-            if (!valid || !channel.isOpen) throw FileNotFoundException("Vault share expired")
+            checkAuthorized()
+            if (!channel.isOpen) throw FileNotFoundException("Vault share expired")
+            checkAuthorized()
         }
 
         @Synchronized fun read(offset: Long, count: Int, bytes: ByteArray): Int {
             checkOpen()
             if (offset >= size) return 0
-            channel.position(offset)
             val target = ByteBuffer.wrap(bytes, 0, minOf(count.toLong(), size - offset).toInt())
-            while (target.hasRemaining()) {
+            try {
+                channel.position(offset)
+                while (target.hasRemaining()) {
+                    checkOpen()
+                    if (channel.read(target) <= 0) throw FileNotFoundException("Vault file changed")
+                }
                 checkOpen()
-                if (channel.read(target) <= 0) throw FileNotFoundException("Vault file changed")
+                return target.position()
+            } catch (error: IOException) {
+                bytes.fill(0, 0, target.limit())
+                throw error
             }
-            checkOpen()
-            return target.position()
         }
     }
 
@@ -65,11 +79,12 @@ internal class VaultShares(private val context: Context, private val providers: 
             .appendPath(UUID.randomUUID().toString()).build()
         try {
             require(entry.ref.isVaultEntry && !entry.directory && Capability.READ in entry.capabilities)
+            if (!withinVaultDeadline()) throw FileNotFoundException("Vault locked")
             val provider = providers.provider(entry.ref)
             val size = channel.size()
+            val grant = Grant(entry.copy(size = size), channel, size) { stillMounted(entry, provider) }
             synchronized(grants) {
-                if (providers.provider(entry.ref) !== provider) throw FileNotFoundException("Vault locked")
-                val grant = Grant(entry.copy(size = size), channel, size)
+                grant.checkAuthorized()
                 grants[uri] = grant
                 expireWhenIdle(uri, grant)
             }
@@ -93,6 +108,7 @@ internal class VaultShares(private val context: Context, private val providers: 
                     uris.add(uri)
                     pin(uri, entry)
                 }
+                uris.map(::lookup).forEach(Grant::checkOpen)
                 synchronized(grants) {
                     for (uri in uris) expireWhenIdle(uri, lookup(uri))
                 }
@@ -104,7 +120,12 @@ internal class VaultShares(private val context: Context, private val providers: 
         }
     }
 
+    // The grant map must not call into a mounted provider or take the vault lock.
+    private fun stillMounted(entry: Entry, provider: StorageProvider): Boolean =
+        withinVaultDeadline() && try { providers.provider(entry.ref) === provider } catch (_: StorageException) { false }
+
     private suspend fun pin(uri: Uri, entry: Entry) {
+        if (!withinVaultDeadline()) throw FileNotFoundException("Vault locked")
         val provider = providers.provider(entry.ref)
         suspend fun checkVersion() {
             if (entry.version == null || provider.stat(entry.ref).version != entry.version) {
@@ -116,9 +137,9 @@ internal class VaultShares(private val context: Context, private val providers: 
         val channel = provider.openChannel(entry.ref) ?: throw FileNotFoundException("Cannot share this vault file")
         try {
             checkVersion()
-            val grant = Grant(entry, channel, channel.size())
+            val grant = Grant(entry, channel, channel.size()) { stillMounted(entry, provider) }
             synchronized(grants) {
-                if (providers.provider(entry.ref) !== provider) throw FileNotFoundException("Vault locked")
+                grant.checkAuthorized()
                 grants[uri] = grant
             }
         } catch (error: Throwable) {
@@ -144,11 +165,11 @@ internal class VaultShares(private val context: Context, private val providers: 
             revoke(uri)
             throw FileNotFoundException("Vault share expired")
         }
-        grant.checkOpen()
+        grant.checkAuthorized()
         grant
     }
 
-    fun entry(uri: Uri): Entry = lookup(uri).entry
+    fun entry(uri: Uri): Entry = lookup(uri).also(Grant::checkOpen).entry
 
     fun revoke(uri: Uri) {
         val grant = synchronized(grants) {
@@ -181,6 +202,7 @@ internal class VaultShares(private val context: Context, private val providers: 
             }
         }
         try {
+            grant.checkOpen()
             val callback = object : ProxyFileDescriptorCallback() {
                 override fun onGetSize(): Long {
                     if (released.get()) throw ErrnoException("size", OsConstants.EBADF)
@@ -197,7 +219,13 @@ internal class VaultShares(private val context: Context, private val providers: 
                 override fun onRelease() = finished()
             }
             val storage = context.getSystemService(StorageManager::class.java)
-            return storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, callback, handler)
+            val descriptor = storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, callback, handler)
+            try { grant.checkOpen() }
+            catch (error: Throwable) {
+                try { descriptor.close() } catch (closing: IOException) { error.addSuppressed(closing) }
+                throw error
+            }
+            return descriptor
         } catch (error: Throwable) {
             finished()
             throw error

@@ -44,6 +44,9 @@ for readability; release shrinking may remove unused code.
 | Java annotations: JSR-305, Error Prone, J2ObjC, JetBrains and JSpecify | 3.0.2; 2.28.0; 3.0.0; 23.0.0; 1.0.0 | Apache-2.0 | [JSR-305](https://code.google.com/archive/p/jsr-305/), [Error Prone](https://github.com/google/error-prone), [J2ObjC](https://github.com/google/j2objc), [JetBrains](https://github.com/JetBrains/java-annotations), [JSpecify](https://github.com/jspecify/jspecify) |
 | Checker Framework qualifiers | 3.43.0 | MIT | [Checker Framework](https://github.com/typetools/checker-framework) |
 | gocryptfs native backend and desktop test fixtures | libgocryptfs 6c9b64d5; fixtures from gocryptfs v2.6.1 | MIT | [libgocryptfs](https://github.com/hardcore-sushi/libgocryptfs/tree/6c9b64d5e36919ffcad05c9287a19e4911257e4c), [gocryptfs](https://github.com/rfjakob/gocryptfs/tree/v2.6.1/tests/example_filesystems) |
+| LunaCrypt library | 0.4.0 (`c65958ac`) without CLI | GPL-3.0-only | [LunaCrypt](https://github.com/Andell4301/lunacrypt/tree/c65958aca3d1e59891fa5162550c5bb345d61d5e) |
+| LunaCrypt Android file locking and build support | nix 0.31.4 (64-bit Android), cfg_aliases 0.2.2 (build-time) | MIT | [nix](https://crates.io/crates/nix/0.31.4), [cfg_aliases](https://crates.io/crates/cfg_aliases/0.2.2) |
+| Rust runtime and LunaCrypt Android dependencies, including RustCrypto, Bytecode Alliance and Unicode crates | Rust toolchain and versions in the [native Cargo.lock](app/src/main/cpp/lunacrypt/Cargo.lock) | MIT, Apache-2.0, Apache-2.0 with LLVM exception, Unicode-3.0 and Zlib | [Rust](https://www.rust-lang.org/), [RustCrypto](https://github.com/RustCrypto), [Bytecode Alliance](https://github.com/bytecodealliance) |
 | Cryptomator cryptolib and siv-mode | 2.2.0 and 1.5.2 | AGPL-3.0 and MIT, with bundled Bouncy Castle code | [cryptolib](https://github.com/cryptomator/cryptolib/tree/2.2.0), [siv-mode](https://github.com/cryptomator/siv-mode/tree/1.5.2) |
 | Gson | 2.10.1 | Apache-2.0 | [Gson](https://github.com/google/gson/tree/gson-parent-2.10.1) |
 | Go runtime, golang.org/x/crypto and golang.org/x/sys | toolchain, v0.59.0, v0.50.0 | BSD-3-Clause | [Go](https://go.dev/), [Go cryptography](https://pkg.go.dev/golang.org/x/crypto), [Go syscalls](https://pkg.go.dev/golang.org/x/sys) |
@@ -53,6 +56,12 @@ The native vault backend uses libgocryptfs's Go filesystem and cryptography
 packages. Luna supplies the volume lifetime, JNI bindings, exclusive
 publication, and storage-provider adapter. The Go toolchain builds the native
 libraries from source for each Android ABI.
+
+LunaCrypt is built from the pinned source revision with Cargo for each Android
+ABI. Its CLI is disabled. The packaged notices record Android runtime crate
+versions and preserve the license and copyright texts for runtime and build support.
+For saved-password unlock, Luna's native bridge also uses the listed rustix
+and nix crates for file locking and SHA-2 for the encrypted header fingerprint.
 
 Commons Net supplies FTP and FTPS. SSHJ supplies SFTP and SSH authentication,
 with Bouncy Castle's PKIX and utility modules for private-key parsing.

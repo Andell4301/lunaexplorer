@@ -739,7 +739,7 @@ class OperationEngine(
             if (parent != null) {
                 if (parent.provider != ref.provider) throw StorageException(StorageError.UNSUPPORTED, "Rename must stay in the same storage provider")
                 if (provider.child(parent, item.name)?.ref != ref) throw StorageException(StorageError.UNSUPPORTED, "Rename requires the item's current parent")
-                val existing = provider.child(parent, name)
+                val existing = provider.child(parent, name)?.takeUnless { it.ref == ref }
                 val resolved = resolveName(provider, parent, name, existing, item.directory) ?: return skipped(ref)
                 if (existing != null && resolved == name) {
                     // Replace through the verified move path; never delete the existing target first.

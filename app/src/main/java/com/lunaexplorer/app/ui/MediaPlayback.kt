@@ -59,6 +59,7 @@ internal class MediaPlayback(
     val subtitleDirectory: File,
     name: String,
     private val showAlbumArt: Boolean,
+    private val playbackAllowed: (backgroundRequested: Boolean) -> Boolean,
 ) {
     private val privateSession = source.vaultId != null
     private val title = if (privateSession) "Vault" else name
@@ -173,6 +174,7 @@ internal class MediaPlayback(
 
     private var session: PlaybackSession? = null
     private var onScreen = true
+    private var wantsBackground = false
 
     /** A media session is published, which is what decides whether a stop may carry on playing. */
     val background: Boolean get() = session?.published == true
@@ -187,6 +189,10 @@ internal class MediaPlayback(
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             if (closed || !playWhenReady) return
+            if (!canPlay()) {
+                pause()
+                return
+            }
             frameGeneration++
             steppedFrameUs = null
             expectedFrameSeekMs = null
@@ -359,7 +365,7 @@ internal class MediaPlayback(
     }
 
     fun play() {
-        if (closed || failure != null) return
+        if (closed || failure != null || !canPlay()) return
         clearRange()
         frameGeneration++
         steppedFrameUs = null
@@ -400,9 +406,22 @@ internal class MediaPlayback(
     }
 
     fun setBackground(on: Boolean) {
-        if (closed || on == background) return
+        wantsBackground = on
+        updatePlaybackAccess()
+    }
+
+    fun updatePlaybackAccess() {
+        if (closed) return
+        val allowed = canPlay()
+        if (!allowed && (!started || player.playWhenReady)) {
+            started = true
+            pause()
+        }
+        val on = wantsBackground && allowed
+        if (on == background) return
         if (on) {
-            session = PlaybackSession(appContext, player, subtitleDirectory.name, privateSession) { pause() }.also { it.open() }
+            session = PlaybackSession(appContext, player, subtitleDirectory.name, privateSession, ::canPlay) { pause() }
+                .also { it.open() }
             player.setWakeMode(C.WAKE_MODE_NETWORK)
         } else {
             session?.close()
@@ -412,6 +431,8 @@ internal class MediaPlayback(
         applyPicture()
         applyService()
     }
+
+    private fun canPlay() = playbackAllowed(wantsBackground)
 
     fun onScreen(visible: Boolean) {
         if (closed || onScreen == visible) return
@@ -449,7 +470,7 @@ internal class MediaPlayback(
     }
 
     fun seek(target: Long) {
-        if (!closed && seekable) {
+        if (!closed && seekable && canPlay()) {
             clearRange()
             resetFramePosition()
             player.setSeekParameters(SeekParameters.EXACT)
@@ -459,7 +480,7 @@ internal class MediaPlayback(
     }
 
     suspend fun stepFrame(forward: Boolean): Long? {
-        if (closed || !seekable) return null
+        if (closed || !seekable || !canPlay()) return null
         pause()
         val generation = ++frameGeneration
         val currentUs = steppedFrameUs ?: renderedFrameUs.takeIf { it != C.TIME_UNSET }
@@ -469,7 +490,7 @@ internal class MediaPlayback(
         val index = frameIndex?.takeIf { indexedVideo == identity && it.covers(currentUs, forward) }
             ?: readVideoFrameIndex(source, identity, currentUs)
         currentCoroutineContext().ensureActive()
-        if (closed || generation != frameGeneration) return null
+        if (closed || generation != frameGeneration || !canPlay()) return null
         frameIndex = index
         indexedVideo = identity
         val targetUs = index.adjacent(currentUs, forward) ?: return null

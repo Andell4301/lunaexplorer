@@ -12,7 +12,8 @@ import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.playback.PLAYBACK_NOTIFICATION_ID
 
 class LunaApplication : Application() {
-    val graph: AppGraph by lazy { AppGraph(this) }
+    private val appGraph = lazy { AppGraph(this) }
+    val graph: AppGraph by appGraph
     private var emojiStartupChecked = false
 
     @MainThread
@@ -26,6 +27,17 @@ class LunaApplication : Application() {
         super.attachBaseContext(base)
         // Block provider startup before any dependency's content providers are installed.
         if (Build.VERSION.SDK_INT >= 28) WebView.disableWebView()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (appGraph.isInitialized()) graph.thumbnails.clearVaultThumbnails()
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (appGraph.isInitialized()) graph.thumbnails.clearVaultThumbnails()
     }
 
     // Media3 requests a session ID even when platform diagnostics are disabled.

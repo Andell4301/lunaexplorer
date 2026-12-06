@@ -11,6 +11,9 @@ import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.StorageProvider
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.apache.commons.compress.utils.SeekableInMemoryByteChannel
 import org.junit.Assert.*
@@ -96,5 +99,85 @@ class VaultThumbnailTest {
         assertNull(loader.cached(picture, 32))
         reportedSize = 1
         assertNull(loader.load(picture.copy(size = 1), 32, vaultLimit = size - 1))
+    }
+
+    @Test fun `vault thumbnail retention evicts the least recently used bitmap across mounts`() = runBlocking {
+        val first = MemoryStorageProvider("vault-first")
+        val second = MemoryStorageProvider("vault-second")
+        val picture = image(first)
+        val another = image(first, "another.png")
+        val elsewhere = image(second)
+        val loader = ThumbnailLoader(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider(first), provider(second)))) { true }
+        val limit = picture.size!!
+        val one = requireNotNull(loader.load(picture, 32, vaultLimit = limit)).allocationByteCount
+        loader.setVaultThumbnailBudget(one * 2)
+        loader.setVaultThumbnailsForeground(true)
+
+        val pic = requireNotNull(loader.load(picture, 32, vaultLimit = limit))
+        assertNotNull(loader.load(another, 32, vaultLimit = limit))
+        assertSame(pic, loader.cached(picture, 32, vaultLimit = limit))
+        val otherPic = loader.load(elsewhere, 32, vaultLimit = limit)
+        assertNotNull(otherPic)
+        assertSame(pic, loader.cached(picture, 32, vaultLimit = limit))
+        assertNull(loader.cached(another, 32, vaultLimit = limit))
+        assertNull(loader.cached(picture.copy(version = "next"), 32, vaultLimit = limit))
+        assertNull(loader.load(picture.copy(version = "previous"), 32, vaultLimit = limit))
+        assertNull(loader.cached(picture, 32, vaultLimit = limit + 1))
+
+        loader.clearVaultThumbnails(setOf(first.id))
+        assertNull(loader.cached(picture, 32, vaultLimit = limit))
+        assertSame(otherPic, loader.cached(elsewhere, 32, vaultLimit = limit))
+        loader.setVaultThumbnailBudget(0)
+        assertNull(loader.cached(elsewhere, 32, vaultLimit = limit))
+    }
+
+    @Test fun `a vault thumbnail in progress cannot refill a cache cleared by pausing or locking`() = runBlocking {
+        for (locking in listOf(false, true)) {
+            val memory = MemoryStorageProvider("vault-paused")
+            val picture = image(memory)
+            val limit = picture.size!!
+            val started = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            val unlocked = AtomicBoolean(true)
+            val provider = object : StorageProvider by memory {
+                override suspend fun stat(ref: NodeRef) = picture
+                override suspend fun openChannel(ref: NodeRef): SeekableInMemoryByteChannel {
+                    started.complete(Unit)
+                    resume.await()
+                    return SeekableInMemoryByteChannel(memory.openRead(ref).use { it.readBytes() })
+                }
+            }
+            val loader = ThumbnailLoader(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider))) { unlocked.get() }
+            loader.setVaultThumbnailBudget(1 shl 20)
+            loader.setVaultThumbnailsForeground(true)
+            val rendering = async { loader.load(picture, 32, vaultLimit = limit) }
+            started.await()
+            if (locking) {
+                unlocked.set(false)
+                loader.clearVaultThumbnails(setOf(provider.id))
+            } else {
+                loader.setVaultThumbnailsForeground(false)
+                loader.setVaultThumbnailsForeground(true)
+            }
+            resume.complete(Unit)
+            if (locking) assertNull(rendering.await()) else assertNotNull(rendering.await())
+            assertNull(loader.cached(picture, 32, vaultLimit = limit))
+            if (!locking) {
+                assertNotNull(loader.load(picture, 32, vaultLimit = limit))
+                assertNotNull(loader.cached(picture, 32, vaultLimit = limit))
+            }
+        }
+    }
+
+    private suspend fun image(memory: MemoryStorageProvider, name: String = "private.png"): Entry {
+        val ref = memory.file(memory.root, name, "")
+        val bitmap = Bitmap.createBitmap(6, 5, Bitmap.Config.ARGB_8888)
+        memory.openWrite(ref).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        return memory.stat(ref).copy(mimeType = "image/png")
+    }
+
+    private fun provider(memory: MemoryStorageProvider) = object : StorageProvider by memory {
+        override suspend fun stat(ref: NodeRef) = memory.stat(ref).copy(mimeType = "image/png")
+        override suspend fun openChannel(ref: NodeRef) = SeekableInMemoryByteChannel(memory.openRead(ref).use { it.readBytes() })
     }
 }

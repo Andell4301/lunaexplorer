@@ -40,6 +40,7 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
     var canAccess by mutableStateOf(false)
         private set
 
+    private val accessObservers = mutableSetOf<() -> Unit>()
     private var enabled: Boolean? = null
     private var unlocked = false
     private var topResumed = true
@@ -67,6 +68,11 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
         update()
     }
 
+    fun observeAccess(observer: () -> Unit): AutoCloseable {
+        accessObservers.add(observer)
+        return AutoCloseable { accessObservers.remove(observer) }
+    }
+
     override fun onResume(owner: LifecycleOwner) = update()
 
     override fun onStop(owner: LifecycleOwner) = leaving()
@@ -85,7 +91,11 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
         val enabled = enabled ?: return
         val locked = enabled && !unlocked
         overview.appLock(enabled, locked && hasOpened)
-        canAccess = !locked
+        val access = !locked
+        if (canAccess != access) {
+            canAccess = access
+            accessObservers.toList().forEach { it() }
+        }
         if (!locked) hasOpened = true
         if (locked && launchUnlock && topResumed && !requested && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
             !activity.isFinishing && !activity.isInPictureInPictureMode) {

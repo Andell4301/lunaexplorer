@@ -33,7 +33,6 @@ import android.graphics.Canvas
 import com.lunaexplorer.app.model.on
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
@@ -45,31 +44,35 @@ internal fun rememberThumbnail(entry: Entry, sizePx: Int, folders: Boolean = fal
     val loader = LocalThumbnails.current
     val limits = LocalNetworkThumbnails.current
     val network = remember(loader, entry.ref) { loader?.networkOf(entry.ref) }
+    val vault = entry.ref.isVaultEntry
     val vaultLimit = LocalVaultThumbnailLimits.current[entry.ref.provider] ?: 0L
     val limit = when {
         network == null -> Long.MAX_VALUE
-        entry.ref.isVaultEntry -> minOf(vaultLimit, limits[network]?.bytes ?: Long.MAX_VALUE)
+        vault -> minOf(vaultLimit, limits[network]?.bytes ?: Long.MAX_VALUE)
         else -> limits.on(network).bytes
     }
-    val unlocked = LocalUnlockedVaults.current.takeIf { entry.ref.isVaultEntry }
+    val unlocked = LocalUnlockedVaults.current.takeIf { vault }
+    val accessible = !vault || LocalVaultThumbnailsVisible.current &&
+        (unlocked == null || entry.ref.provider in unlocked.collectAsState().value)
+    val version = entry.version.takeIf { vault }
     // Folder previews are only loaded when the caller asks; they need a tile-sized slot to be legible.
-    val supported = loader != null && (folders || !entry.directory) && loader.supports(entry, limit, vaultLimit)
+    val supported = accessible && loader != null && (folders || !entry.directory) && loader.supports(entry, limit, vaultLimit)
     // Not keyed by sizePx: a UI zoom step changes it, and the old bitmap stays up until the new one is ready.
-    var bitmap by remember(entry.ref, entry.modified, entry.size, supported, vaultLimit, limit) {
-        mutableStateOf(if (supported) loader?.cached(entry, sizePx)?.asImageBitmap() else null)
+    var bitmap by remember(entry.ref, entry.modified, entry.size, version, supported, vaultLimit, limit) {
+        mutableStateOf(if (supported) loader?.cached(entry, sizePx, limit, vaultLimit)?.asImageBitmap() else null)
     }
-    var shownPx by remember(entry.ref, entry.modified, entry.size, supported) { mutableIntStateOf(sizePx) }
-    LaunchedEffect(entry.ref, entry.modified, entry.size, sizePx, supported, limit, vaultLimit, unlocked, networkReads) {
+    var shownPx by remember(entry.ref, entry.modified, entry.size, version, supported) { mutableIntStateOf(sizePx) }
+    LaunchedEffect(entry.ref, entry.modified, entry.size, version, sizePx, supported, limit, vaultLimit, unlocked, networkReads) {
         if (!supported) return@LaunchedEffect
         if (!networkReads && network != null) {
-            bitmap = loader?.cached(entry, sizePx)?.asImageBitmap()
+            bitmap = loader?.cached(entry, sizePx, limit, vaultLimit)?.asImageBitmap()
             shownPx = sizePx
         } else if ((bitmap == null || shownPx != sizePx) && (unlocked == null || entry.ref.provider in unlocked.value)) {
-            loader?.load(entry, sizePx, limit, vaultLimit)?.let { bitmap = it.asImageBitmap(); shownPx = sizePx }
-        }
-        if (unlocked != null) {
-            unlocked.first { entry.ref.provider !in it }
-            bitmap = null
+            val loaded = loader?.load(entry, sizePx, limit, vaultLimit)
+            if (loaded != null && (unlocked == null || entry.ref.provider in unlocked.value)) {
+                bitmap = loaded.asImageBitmap()
+                shownPx = sizePx
+            }
         }
     }
     return bitmap

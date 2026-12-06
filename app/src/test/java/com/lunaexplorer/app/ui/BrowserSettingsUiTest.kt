@@ -294,6 +294,20 @@ class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
     }
 
     @Test
+    fun vaultSettingsCanSetAndDisableTheThumbnailMemoryBudget() {
+        awaitListing()
+        val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        openSettingsPage("Vaults")
+        val budget = compose.onNodeWithContentDescription("Thumbnail memory budget")
+        budget.performScrollTo().performClick()
+        compose.onNodeWithText("16 MiB").performClick()
+        compose.runOnIdle { assertEquals(16 shl 20, vm.state.value.preferences.vaultThumbnailCacheBytes) }
+        budget.performClick()
+        compose.onNodeWithText("Off").performClick()
+        compose.runOnIdle { assertEquals(0, vm.state.value.preferences.vaultThumbnailCacheBytes) }
+    }
+
+    @Test
     @Config(qualifiers = "w393dp-h852dp-xhdpi")
     fun settingsListsTheFoldersThatKeepAViewOfTheirOwnAndCanForgetOne() {
         awaitListing()

@@ -11,6 +11,38 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsInputTest {
+    @Test fun `an old vault-only playback opt-in does not allow all background playback under app lock`() {
+        val previous = SessionCodec.decode("""{"preferences":{"appScreenLock":true,"vaultPlaybackWhileLocked":true}}""")
+        assertTrue(previous.preferences.appScreenLock)
+        assertFalse(previous.preferences.playbackWhileAppLocked)
+
+        val legacyId = "vaults.vaultPlaybackWhileLocked"
+        val olderExport = TransferDocument(luna = TRANSFER_FORMAT, values = mapOf(
+            legacyId to JsonPrimitive(true),
+            "files.showHidden" to JsonPrimitive(true),
+        ))
+        val current = TransferSource(preferences = previous.preferences)
+        val preview = SettingsPreviewer.of(olderExport, current)
+        val imported = SettingsPreviewer.apply(preview, current, olderExport.values.keys).source.preferences
+
+        assertEquals(listOf(legacyId), preview.unknown)
+        assertTrue(imported.showHidden)
+        assertFalse(imported.playbackWhileAppLocked)
+    }
+
+    @Test fun `the app lock playback opt-in survives export and restart`() {
+        val ids = setOf("advanced.playbackWhileAppLocked")
+        val enabled = TransferSource(preferences = Preferences(playbackWhileAppLocked = true))
+        val document = TransferCodec.export(enabled, ids, "test", 0)
+        val current = TransferSource(preferences = Preferences(appScreenLock = true))
+        val preview = SettingsPreviewer.of(document, current)
+        val imported = SettingsPreviewer.apply(preview, current, ids).source.preferences
+        val reopened = SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported)))
+
+        assertTrue(reopened.preferences.appScreenLock)
+        assertTrue(reopened.preferences.playbackWhileAppLocked)
+    }
+
     @Test fun `the emoji font opt-in survives a selective settings import and a restart`() {
         val ids = setOf("advanced.requestEmojiFontOnStartup")
         val enabled = TransferSource(preferences = Preferences(requestEmojiFontOnStartup = true))

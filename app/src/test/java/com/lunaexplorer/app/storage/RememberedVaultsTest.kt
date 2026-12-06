@@ -47,6 +47,84 @@ class RememberedVaultsTest {
         assertEquals(listOf(s3), store.exportLocations())
     }
 
+    @Test fun `remembered LunaCrypt files transfer as locations without touching a folder password at the same path`() {
+        val file = File(temp.root, "catalog")
+        val hub = catalog(file)
+        val path = File(temp.root, "private container").canonicalPath
+        val location = RememberedVault(VaultKind.LUNACRYPT, "Private container", configDigest = "", path = path)
+        val formerFolderPassword = VaultPasswordTransfer("gocryptfs", requireNotNull(vaultPasswordFolderId(path)),
+            RememberedVault.digest(config), "other vault password")
+        local.importCredentials(listOf(formerFolderPassword))
+        hub.enroll(location)
+        assertTrue(local.hasSavedAt(path))
+        assertFalse(hub.hasCredential(location))
+        assertThrows(IllegalStateException::class.java) { hub.readLocalPassword(location.id) }
+        assertThrows(IllegalArgumentException::class.java) { hub.importLocalPasswords(listOf(formerFolderPassword)) }
+        assertThrows(IllegalArgumentException::class.java) { hub.enroll(location) { error("Unexpected credential write") } }
+
+        val contents = file.readBytes().decodeToString()
+        assertFalse(location.path in contents)
+        assertFalse(location.title in contents)
+        keys.personPresent = false
+        assertThrows(VaultLocked::class.java) { hub.exportLocations() }
+        keys.personPresent = true
+        val imported = catalog(File(temp.root, "imported"))
+        imported.importLocations(hub.exportLocations())
+        assertEquals(listOf(location), imported.list())
+        assertTrue(imported.exportLocalPasswords().isEmpty())
+        assertTrue(imported.exportRemoteCredentials().isEmpty())
+
+        val changed = location.copy(title = "Named container", path = File(temp.root, "moved").canonicalPath)
+        hub.update(location, changed)
+        assertEquals(listOf(changed), hub.list())
+        hub.forget(changed.id)
+        assertTrue(hub.list().isEmpty())
+        assertTrue(local.hasSavedAt(path))
+    }
+
+    @Test fun `saved LunaCrypt passwords require authentication and transfer only with their matching location`() {
+        val hub = catalog(File(temp.root, "catalog"))
+        val backing = File(temp.root, "private container").canonicalFile
+        val locationOnly = RememberedVault(VaultKind.LUNACRYPT, "Private container", configDigest = "", path = backing.path)
+        val location = locationOnly.copy(configDigest = RememberedVault.digest(config))
+        val password = "private container password"
+        val otherPassword = VaultPasswordTransfer("gocryptfs", requireNotNull(vaultPasswordFolderId(backing.path)),
+            RememberedVault.digest(config), "former folder password")
+        local.importCredentials(listOf(otherPassword))
+        hub.enroll(locationOnly)
+        hub.enroll(location) { local.saveLunaCrypt(backing, it.configDigest.hexToByteArray(), password.encodeToByteArray()) }
+        hub.enroll(locationOnly)
+
+        assertEquals(listOf(location), hub.list())
+        assertTrue(hub.hasCredential(location))
+        assertTrue(local.hasSaved(backing, containerFile = true))
+        val encrypted = File(temp.root, "passwords").resolve(requireNotNull(location.localPasswordId)).readBytes()
+        assertFalse(password in encrypted.decodeToString())
+        keys.personPresent = false
+        assertThrows(VaultLocked::class.java) { hub.readLocalPassword(location.id) }
+        assertThrows(VaultLocked::class.java) { hub.exportLocalPasswords() }
+        keys.personPresent = true
+        val records = hub.exportLocalPasswords()
+        assertEquals(password, records.single().password)
+
+        val targetKeys = MemoryVaultKeys()
+        val imported = RememberedVaults(File(temp.root, "imported"), targetKeys,
+            FileVaultPasswords(File(temp.root, "imported-passwords"), targetKeys), credentials)
+        imported.importLocations(listOf(locationOnly))
+        assertThrows(IllegalArgumentException::class.java) { imported.importLocalPasswords(records) }
+        imported.importLocations(hub.exportLocations())
+        imported.importLocalPasswords(records)
+        val saved = imported.readLocalPassword(location.id)
+        assertEquals(password, saved.password.decodeToString())
+        assertEquals(location.configDigest, saved.configDigest.toHexString())
+        imported.forgetCredential(location.id)
+        assertEquals(listOf(location), imported.list())
+        assertFalse(imported.hasCredential(location))
+        hub.forget(location.id)
+        assertFalse(local.hasSaved(backing, containerFile = true))
+        assertTrue(local.hasSaved(backing))
+    }
+
     @Test fun `name lookups require the catalog key and changes publish only committed locations to current observers`() = runBlocking {
         val hub = catalog(File(temp.root, "catalog"))
         val renamed = dav.copy(title = "  Home  ")

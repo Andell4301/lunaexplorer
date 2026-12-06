@@ -251,7 +251,9 @@ internal fun PathBar(
                                 val allowed = vault.provider in exceptions
                                 buildList {
                                     add(PathMenuAction(ExplorerAction.VAULT_THUMBNAILS) { thumbnailVault = vault.provider })
-                                    add(PathMenuAction(ExplorerAction.VAULT_CONFIG) { configId = vault.provider })
+                                    if (viewModel.fileVaultConfigName(vault.provider) != null) {
+                                        add(PathMenuAction(ExplorerAction.VAULT_CONFIG) { configId = vault.provider })
+                                    }
                                     if (state.preferences.blockVaultScreenshots) add(PathMenuAction(ExplorerAction.VAULT_SCREENSHOTS,
                                         label = if (allowed) "Block screenshots again" else "Allow screenshots temporarily") {
                                         viewModel.allowVaultScreenshots(vault.provider, !allowed)

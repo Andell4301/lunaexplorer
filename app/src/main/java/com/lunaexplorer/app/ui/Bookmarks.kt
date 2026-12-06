@@ -42,12 +42,16 @@ class Bookmarks(
     internal fun vaultProposal(ref: NodeRef): Bookmark? {
         val provider = providers.all.firstOrNull { it.id == ref.provider }
         val mounted = provider as? MountedFileVault
-        val destination = mounted?.remoteBookmark ?: (provider as? LocalVaultBacking)?.backingDirectory?.let {
-            Destination.Vault(it.path)
+        val backing = provider as? LocalVaultBacking
+        val destination = mounted?.remoteBookmark ?: backing?.backingPath?.let {
+            Destination.Vault(it.path, containerFile = backing.backingFile != null)
         } ?: return null
         return Bookmark(mounted?.vaultTitle ?: knownVaultTitle(destination) ?: defaultVaultTitle(destination),
             destination, followVaultName = true)
     }
+
+    internal fun vaultProposal(vault: RememberedVault): Bookmark = Bookmark(vault.title,
+        if (vault.local) Destination.Vault(vault.path, vault.containerFile) else vault.remoteBookmark, followVaultName = true)
 
     private fun defaultVaultTitle(destination: Destination): String = when (destination) {
         is Destination.Vault -> destination.defaultTitle
@@ -82,7 +86,8 @@ class Bookmarks(
 
     private fun mountedVaultTitle(destination: Destination): String? = providers.all.filterIsInstance<MountedFileVault>().firstOrNull {
         when (destination) {
-            is Destination.Vault -> it.backingDirectory?.path == destination.backingPath
+            is Destination.Vault -> it.backingPath?.path == destination.backingPath &&
+                (it.backingFile != null) == destination.containerFile
             is Destination.RemoteVault -> it.remoteBookmark?.sameAs(destination) == true
             else -> false
         }
@@ -94,7 +99,7 @@ class Bookmarks(
     fun addVault(title: String, destination: Destination.Vault, list: BookmarkList, suggestedTitle: String? = null) =
         addVaultBookmark(title, destination, list, suggestedTitle)
 
-    private fun addVaultBookmark(title: String, destination: Destination, list: BookmarkList, suggestedTitle: String?) {
+    internal fun addVaultBookmark(title: String, destination: Destination, list: BookmarkList, suggestedTitle: String?) {
         val name = mountedVaultTitle(destination) ?: knownVaultTitle(destination) ?: suggestedTitle ?: defaultVaultTitle(destination)
         val follow = title.isEmpty() || title == (suggestedTitle ?: name)
         val bookmark = Bookmark(if (follow) name else title, destination, followVaultName = follow)
@@ -104,11 +109,11 @@ class Bookmarks(
 
     internal fun applyVaultNames(locations: List<RememberedVault>) {
         val (local, remote) = locations.partition { it.local }
-        val byPath = local.associate { it.path to it.title }
+        val byDestination = local.associate { Destination.Vault(it.path, it.containerFile) to it.title }
         val byId = remote.associate { it.id to it.title }
         fun updateName(bookmark: Bookmark): Bookmark {
             val title = when (val target = bookmark.destination) {
-                is Destination.Vault -> byPath[target.backingPath]
+                is Destination.Vault -> byDestination[target]
                 is Destination.RemoteVault -> byId[target.vaultId]
                 else -> return bookmark
             }
@@ -170,7 +175,7 @@ class Bookmarks(
         val place = when (val destination = bookmark.destination) {
             is Destination.Tool, is Destination.Procedure, is Destination.RemoteVault -> { rename(bookmark, title, list); return }
             is Destination.Vault -> {
-                editVaultBookmark(bookmark, title, Destination.Vault(path), list)
+                editVaultBookmark(bookmark, title, destination.copy(backingPath = path), list)
                 return
             }
             is Destination.Place -> destination

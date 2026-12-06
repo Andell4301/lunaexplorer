@@ -167,7 +167,11 @@ private fun BookmarkFields(
                     label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
                 when {
                     usePath -> OutlinedTextField(value = path, onValueChange = { path = it }, singleLine = true,
-                        label = { Text(if (vault != null) "Vault folder" else "Path") },
+                        label = { Text(when (vault?.containerFile) {
+                            true -> "Vault file"
+                            false -> "Vault folder"
+                            null -> "Path"
+                        }) },
                         placeholder = if (vault == null) ({ Text("/storage/emulated/0/Music") }) else null,
                         modifier = Modifier.fillMaxWidth())
                     destination is Destination.Place && destination.path == null && destination.location != null ->
@@ -180,7 +184,7 @@ private fun BookmarkFields(
                     destination is Destination.RemoteVault -> Text(listOf(destination.endpoint, destination.bucket,
                         destination.prefix).filter { it.isNotEmpty() }.joinToString("/"))
                 }
-                if (viewModel != null && destination !is Destination.RemoteVault) {
+                if (viewModel != null && destination !is Destination.RemoteVault && vault?.containerFile != true) {
                     AssistChip(onClick = { choosing = true }, label = { Text("Browse") },
                         leadingIcon = { Icon(Icons.Outlined.FolderOpen, null, Modifier.size(18.dp)) })
                 }
@@ -200,7 +204,7 @@ private fun BookmarkFields(
             // Name and path are passed on untrimmed: trailing spaces can be part of a filename.
             TextButton(onClick = {
                 val target = when {
-                    vault != null -> Destination.Vault(path)
+                    vault != null -> vault.copy(backingPath = path)
                     usePath -> Destination.Place(path = path)
                     else -> destination
                 }

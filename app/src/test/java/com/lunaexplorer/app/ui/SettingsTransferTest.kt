@@ -313,13 +313,15 @@ class SettingsTransferTest {
         transfer.openForImport(Uri.fromFile(written)) { opened = it }
         assertTrue(harness.awaitUntil { opened && transfer.preview.value != null })
 
-        val row = requireNotNull(transfer.preview.value).rows.first { it.id == "bookmarks.sidebar" }
+        val rows = requireNotNull(transfer.preview.value).rows
+        val row = rows.first { it.id == "bookmarks.sidebar" }
+        val vaultRow = rows.first { it.id == "vaults.sidebarBookmarks" }
         assertTrue("The warning the file cannot give itself",
             row.missing.any { it.label == "Gone" })
-        assertTrue(row.missing.any { it.label == "Portable" })
-        assertTrue("But it is still offered, not refused", row.usable)
+        assertTrue(vaultRow.missing.any { it.label == "Portable" })
+        assertTrue("But it is still offered, not refused", row.usable && vaultRow.usable)
         var done = false
-        transfer.import(setOf("bookmarks.sidebar"), emptyMap()) { done = true }
+        transfer.import(setOf(row.id, vaultRow.id), emptyMap()) { done = true }
         assertTrue(harness.awaitUntil { done })
         assertEquals(vault, state.bookmarks.single { it.title == "Portable" }.destination)
     }

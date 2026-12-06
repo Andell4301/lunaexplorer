@@ -10,6 +10,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.SavedFileVaultPassword
 import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.VaultLocked
@@ -61,14 +62,18 @@ private suspend fun BrowserViewModel.verifyVaultEdit(
     if ((save || useLocalPassword || useRemote) && !authenticate()) return null
     val saved = if (useRemote) withContext(Dispatchers.IO) { rememberedVaults.readRemoteCredential(original.id) } else null
     check(saved == null || original.sameCredentialTarget(saved.location)) { "Remembered vault changed" }
-    val pass = if (useLocalPassword) withContext(Dispatchers.IO) { rememberedVaults.readLocalPassword(original.id).password }
-        else changes.password.ifEmpty { saved?.password.orEmpty() }.encodeToByteArray()
+    var localPassword: SavedFileVaultPassword? = null
+    val pass = if (useLocalPassword) {
+        try { withContext(Dispatchers.IO) { rememberedVaults.readLocalPassword(original.id).also { localPassword = it }.password } }
+        catch (failure: Throwable) { localPassword?.password?.fill(0); throw failure }
+    } else changes.password.ifEmpty { saved?.password.orEmpty() }.encodeToByteArray()
     try {
         require(pass.isNotEmpty()) { "Enter the vault password" }
         val username = saved?.username ?: target.account
         val server = changes.server ?: saved?.serverPassword.orEmpty()
         val token = changes.token ?: saved?.sessionToken.orEmpty()
-        val config = if (target.local) testLocalVault(File(target.path), pass.copyOf(), target.kind == VaultKind.CRYPTOMATOR)
+        val config = if (target.containerFile) testLunaCryptVault(File(target.path), pass.copyOf(), localPassword?.configDigest)
+            else if (target.local) testLocalVault(File(target.path), pass.copyOf(), target.kind == VaultKind.CRYPTOMATOR)
             else if (target.kind == VaultKind.S3) testRemoteVault(RemoteVaultConnection.S3(target.endpoint, target.region,
                 target.bucket, target.prefix, username, server, token), pass.copyOf())
             else {
@@ -86,8 +91,11 @@ private suspend fun BrowserViewModel.verifyVaultEdit(
             val checked = target.copy(configDigest = RememberedVault.digest(config))
             if (save && !withCatalogKey(authenticate) {
                 rememberedVaults.update(original, checked) { record ->
-                    if (record.local) fileVaultPasswords.save(File(record.path), config, pass)
-                    else remoteVaultCredentials.save(SavedRemoteVaultCredentials(record, username, server, pass.decodeToString(), token))
+                    when {
+                        record.containerFile -> fileVaultPasswords.saveLunaCrypt(File(record.path), checked.configDigest.hexToByteArray(), pass)
+                        record.local -> fileVaultPasswords.save(File(record.path), config, pass)
+                        else -> remoteVaultCredentials.save(SavedRemoteVaultCredentials(record, username, server, pass.decodeToString(), token))
+                    }
                 }
             }) return null
             return checked
@@ -152,8 +160,11 @@ internal fun RememberedVaultEditor(record: RememberedVault, viewModel: BrowserVi
         SectionHeading(draft.kind.displayName)
         VaultEditField("Name", draft.title, enabled = !working) { draft = draft.copy(title = it) }
         if (record.local) {
-            OutlinedTextField(draft.path, {}, Modifier.fillMaxWidth(), readOnly = true, label = { Text("Vault folder") })
-            OutlinedButton(enabled = enabled, onClick = { choosing = true }) { Text("Choose folder") }
+            OutlinedTextField(draft.path, {}, Modifier.fillMaxWidth(), readOnly = true,
+                label = { Text(if (record.containerFile) "Vault file" else "Vault folder") })
+            OutlinedButton(enabled = enabled, onClick = { choosing = true }) {
+                Text(if (record.containerFile) "Choose file" else "Choose folder")
+            }
         } else {
             val dav = record.kind == VaultKind.WEBDAV
             VaultEditField(if (dav) "Vault folder URL" else "Endpoint (optional)", draft.endpoint, enabled,
@@ -188,7 +199,9 @@ internal fun RememberedVaultEditor(record: RememberedVault, viewModel: BrowserVi
         result?.let { Text(it, color = if (failure) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary) }
         if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(enabled = enabled && validLogin, onClick = { submit(false) }) { Text(if (record.local) "Test unlock" else "Test connection") }
+            OutlinedButton(enabled = enabled && validLogin, onClick = { submit(false) }) {
+                Text(if (record.local) "Test unlock" else "Test connection")
+            }
             FilledTonalButton(enabled = enabled && (!saveLogin || validLogin), onClick = {
                 if (existing && !sameTarget && !saveLogin) confirmMoveWithoutLogin = true else submit(true)
             }) { Text("Save") }
@@ -197,7 +210,14 @@ internal fun RememberedVaultEditor(record: RememberedVault, viewModel: BrowserVi
     }
     if (choosing) {
         val state by viewModel.state.collectAsState()
-        LocalVaultFolderChooser(viewModel, record.kind, state.preferences.showHidden,
+        if (record.containerFile) LocalVaultFileChooser(viewModel, state.preferences.showHidden, opening = true,
+            onDismiss = { choosing = false }) { file ->
+            choosing = false
+            edit {
+                val selected = viewModel.lunaCryptVaultBacking(file.ref)
+                draft = draft.copy(path = selected.path, configDigest = record.configDigest.takeIf { selected.path == record.path }.orEmpty())
+            }
+        } else LocalVaultFolderChooser(viewModel, record.kind, state.preferences.showHidden,
             { choosing = false }, existingOnly = true) { folder ->
             choosing = false
             edit {

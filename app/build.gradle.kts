@@ -33,8 +33,8 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 25
-        versionName = "1.14.0"
+        versionCode = 26
+        versionName = "1.15.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
@@ -207,6 +207,8 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
             "Lcom/lunaexplorer/app/playback/PlaybackService;" to "()V",
             "Lcom/lunaexplorer/app/terminal/TerminalService;" to "()V",
             "Lcom/lunaexplorer/app/ui/TerminalWorkspaceModel;" to "(Landroid/app/Application;)V",
+            "Lcom/lunaexplorer/app/storage/lunacrypt/LunaCryptNativeEntry;" to "(Ljava/lang/String;JZJ)V",
+            "Lcom/lunaexplorer/app/storage/lunacrypt/LunaCryptNativeException;" to "(I)V",
             // MBassador (smbj's event bus) builds handler invocations reflectively.
             "Lnet/engio/mbassy/dispatch/ReflectiveHandlerInvocation;" to "(Lnet/engio/mbassy/subscription/SubscriptionContext;)V",
             // Instantiated by SLF4J from the slf4j.provider property.
@@ -295,6 +297,19 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         require(vaultMethods.all { (name, sig) ->
             hasMethod("Lcom/lunaexplorer/app/storage/gocryptfs/NativeVolume;", name, sig)
         }) { "Release DEX is missing gocryptfs JNI entry points" }
+        val lunaCryptEntry = "Lcom/lunaexplorer/app/storage/lunacrypt/LunaCryptNativeEntry;"
+        val lunaCryptMethods = mapOf(
+            "create" to "(Ljava/lang/String;[BJIIJZIII)J", "open" to "(Ljava/lang/String;[BZ[B)J", "close" to "(J)V",
+            "passwordConfig" to "(J)[B",
+            "namesEqual" to "(Ljava/lang/String;Ljava/lang/String;)Z", "stat" to "(JLjava/lang/String;)$lunaCryptEntry",
+            "list" to "(JLjava/lang/String;)[$lunaCryptEntry", "mkdir" to "(JLjava/lang/String;)V",
+            "addFile" to "(JLjava/lang/String;JLjava/io/InputStream;)V", "move" to "(JLjava/lang/String;Ljava/lang/String;)V",
+            "remove" to "(JLjava/lang/String;)V", "availableBytes" to "(J)J", "openReader" to "(JLjava/lang/String;)J",
+            "readerRead" to "(JJ[BII)I", "closeReader" to "(J)V", "publish" to "(JLjava/lang/String;JLjava/lang/String;J)V",
+        )
+        require(lunaCryptMethods.all { (name, sig) ->
+            hasMethod("Lcom/lunaexplorer/app/storage/lunacrypt/NativeLunaCrypt;", name, sig)
+        }) { "Release DEX is missing LunaCrypt JNI entry points" }
         val assMethods = mapOf(
             "create" to "()J", "close" to "(J)V", "setHeader" to "(J[B)Z", "readScript" to "(J[B)Z",
             "addFont" to "(JLjava/lang/String;[B)V", "addEvent" to "(J[BJJ)V", "render" to "(JIIIIJZ[I)Z",

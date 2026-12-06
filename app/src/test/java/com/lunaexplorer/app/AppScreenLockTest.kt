@@ -24,6 +24,8 @@ class AppScreenLockTest {
         val shadow = shadowOf(activity)
         val overview = VaultOverview(activity)
         val lock = AppScreenLock(activity, overview)
+        val accessTransitions = mutableListOf<Boolean>()
+        val watch = lock.observeAccess { accessTransitions.add(lock.canAccess) }
         try {
             controller.start().resume()
             assertFalse(lock.hasOpened)
@@ -41,6 +43,7 @@ class AppScreenLockTest {
             controller.pause().stop()
             assertTrue(lock.hasOpened)
             assertFalse(lock.canAccess)
+            assertEquals(listOf(true, false), accessTransitions)
             assertNull(shadow.nextStartedActivityForResult)
 
             controller.restart().start().resume()
@@ -53,6 +56,7 @@ class AppScreenLockTest {
             activity.activityResultRegistry.dispatchResult(restarted.requestCode, Activity.RESULT_FIRST_USER, null)
             assertTrue(activity.isFinishing)
         } finally {
+            watch.close()
             overview.close()
             controller.pause().stop().destroy()
         }

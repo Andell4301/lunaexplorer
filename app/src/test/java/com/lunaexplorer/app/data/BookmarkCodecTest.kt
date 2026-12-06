@@ -10,7 +10,9 @@ import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.FolderView
 import com.lunaexplorer.app.model.SortOrder
 import com.lunaexplorer.app.model.ViewMode
+import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.core.NodeRef
+import kotlinx.serialization.json.JsonArray
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -102,5 +104,47 @@ class BookmarkCodecTest {
         assertEquals(listOf("/storage/emulated/0/Music"), saved.bookmarks.map { it.place.path })
         assertEquals(listOf("/storage/emulated/0/DCIM", "/storage/emulated/0/Download"),
             saved.homeBookmarks.map { it.place.path })
+    }
+
+    @Test fun `vault bookmarks only travel when their export options are selected`() {
+        val public = Bookmark("Pictures", place("/storage/emulated/0/Pictures"))
+        val localFolder = Bookmark("Local vault", Destination.Vault("/somewhere/ encrypted folder "))
+        val localContainer = Bookmark("Container", Destination.Vault("/somewhere/ data.luna ", containerFile = true))
+        val remote = Bookmark("Remote vault", Destination.RemoteVault("remote", VaultKind.WEBDAV, "https://example.test/vault/"))
+        val hidden = Location(listOf(Crumb(NodeRef("vault-test", "opaque"), "Hidden folder")))
+        val inside = Bookmark("Inside vault", Destination.Place(location = hidden))
+        val source = TransferSource(bookmarks = listOf(public, localFolder, localContainer, inside),
+            homeBookmarks = listOf(public, remote))
+        val defaults = SettingsRegistry.units.filter { it.selectedByDefaultForExport }.map { it.id }.toSet()
+        val defaultDocument = TransferCodec.export(source, defaults, "test", 0)
+        val empty = TransferSource()
+        val restored = SettingsPreviewer.apply(SettingsPreviewer.of(defaultDocument, empty), empty, defaults).source
+        assertEquals(listOf(public), restored.bookmarks)
+        assertEquals(listOf(public), restored.homeBookmarks)
+        assertFalse(TransferCodec.encode(defaultDocument).contains("example.test"))
+
+        val vaultIds = setOf("vaults.sidebarBookmarks", "vaults.homeBookmarks")
+        val vaultDocument = TransferCodec.export(source, vaultIds, "test", 0)
+        val vaultPreview = SettingsPreviewer.of(vaultDocument, empty)
+        val vaults = SettingsPreviewer.apply(vaultPreview, empty, vaultIds).source
+        assertEquals(listOf(localFolder, localContainer), vaults.bookmarks)
+        assertEquals(listOf(remote), vaults.homeBookmarks)
+    }
+
+    @Test fun `older mixed bookmark lists can still import a selected renamed vault bookmark`() {
+        val retained = Bookmark("Pictures", place("/storage/emulated/0/Pictures"))
+        val original = Bookmark("Original vault", Destination.Vault("/somewhere/ data.luna ", containerFile = true))
+        val renamed = original.copy(title = "Renamed vault")
+        val ignored = Bookmark("Other vault", Destination.Vault("/other"))
+        val existing = TransferSource(bookmarks = listOf(retained, original))
+        val id = "bookmarks.sidebar"
+        val legacy = TransferDocument(luna = TRANSFER_FORMAT, values = mapOf(id to JsonArray(listOf(renamed, ignored).map {
+            TransferCodec.json.encodeToJsonElement(Bookmark.serializer(), it)
+        })))
+        val preview = SettingsPreviewer.of(legacy, existing)
+        assertEquals(setOf(id), preview.suggested)
+        assertEquals(listOf(renamed.id, ignored.id), preview.rows.single().items.map { it.key })
+        val imported = SettingsPreviewer.apply(preview, existing, setOf(id), mapOf(id to setOf(renamed.id))).source
+        assertEquals(listOf(retained, renamed), imported.bookmarks)
     }
 }

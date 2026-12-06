@@ -20,10 +20,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.withResumed
+import com.lunaexplorer.app.model.Bookmark
+import com.lunaexplorer.app.model.BookmarkList
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.VaultLocked
 import com.lunaexplorer.app.storage.RememberedVault
+import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -37,6 +40,7 @@ internal fun VaultHubDialog(viewModel: BrowserViewModel, management: Overlay.Man
     val source = management ?: Overlay.VaultHub
     val authenticateCredential = LocalAuthenticateFileVault.current
     var editing by remember { mutableStateOf<RememberedVault?>(null) }
+    var bookmarking by remember { mutableStateOf<Bookmark?>(null) }
     var forgetting by remember { mutableStateOf<RememberedVault?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var prompting by remember { mutableStateOf(false) }
@@ -85,6 +89,7 @@ internal fun VaultHubDialog(viewModel: BrowserViewModel, management: Overlay.Man
                 if (prompting) stoppedDuringPrompt = true
                 else {
                     entries = null
+                    bookmarking = null
                     forgetting = null
                     job?.cancel()
                     if (editing == null) dismiss()
@@ -100,7 +105,9 @@ internal fun VaultHubDialog(viewModel: BrowserViewModel, management: Overlay.Man
     LaunchedEffect(Unit) { enter() }
 
     fun browseDirectory(vault: RememberedVault) = run {
-        val location = viewModel.localVaultLocation(vault.path)
+        val path = if (vault.containerFile) requireNotNull(File(vault.path).parent) { "Vault folder unavailable" }
+            else vault.path
+        val location = viewModel.localVaultLocation(path)
         if (viewModel.state.value.overlay == source) {
             viewModel.dismissOverlay()
             viewModel.navigate(location)
@@ -115,6 +122,21 @@ internal fun VaultHubDialog(viewModel: BrowserViewModel, management: Overlay.Man
         if (entries == null) enter()
     }
     val back: () -> Unit = { if (editing == null) dismiss() else leaveEditor() }
+    val proposal = bookmarking
+    if (proposal != null) {
+        val state by viewModel.state.collectAsState()
+        CompositionLocalProvider(LocalVaultWindowPolicy provides SecureFlagPolicy.SecureOn) {
+            PrivateVaultContent(true) {
+                AddBookmarkDialog(proposal, BookmarkList.SIDEBAR, viewModel, state.preferences.showHidden,
+                    onDismiss = { bookmarking = null }) { title, destination, list ->
+                    val suggested = proposal.title.takeIf { destination.sameAs(proposal.destination) }
+                    viewModel.bookmarks.addVaultBookmark(title, destination, list, suggested)
+                    bookmarking = null
+                }
+            }
+        }
+        return
+    }
     Dialog(onDismissRequest = back, properties = DialogProperties(usePlatformDefaultWidth = false,
         securePolicy = SecureFlagPolicy.SecureOn), content = vaultDialogContent(true) {
         Surface(Modifier.fillMaxSize()) {
@@ -154,7 +176,7 @@ internal fun VaultHubDialog(viewModel: BrowserViewModel, management: Overlay.Man
                                 RememberedVaultItem(vault, managing = management != null, enabled = !working,
                                     open = { run { viewModel.showVaultLogin(vault) } },
                                     edit = { failure = null; editing = vault }, openDirectory = { browseDirectory(vault) },
-                                    forget = { forgetting = vault })
+                                    bookmark = { bookmarking = viewModel.bookmarks.vaultProposal(vault) }, forget = { forgetting = vault })
                             }
                         }
                     }
@@ -181,11 +203,11 @@ internal fun VaultHubDialog(viewModel: BrowserViewModel, management: Overlay.Man
 
 @Composable
 private fun RememberedVaultItem(vault: RememberedVault, managing: Boolean, enabled: Boolean, open: () -> Unit,
-    edit: () -> Unit, openDirectory: () -> Unit, forget: () -> Unit) {
-    val local = vault.kind == VaultKind.GOCRYPTFS || vault.kind == VaultKind.CRYPTOMATOR
+    edit: () -> Unit, openDirectory: () -> Unit, bookmark: () -> Unit, forget: () -> Unit) {
+    val local = vault.local
     val icon = when (vault.kind) {
         VaultKind.GOCRYPTFS -> Icons.Outlined.Key
-        VaultKind.CRYPTOMATOR -> Icons.Outlined.Lock
+        VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT -> Icons.Outlined.Lock
         VaultKind.WEBDAV -> Icons.Outlined.Dns
         VaultKind.S3 -> Icons.Outlined.Cloud
     }
@@ -198,6 +220,8 @@ private fun RememberedVaultItem(vault: RememberedVault, managing: Boolean, enabl
                     onClick = { menu = false; open() })
                 DropdownMenuItem(text = { Text("Edit vault") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) },
                     onClick = { menu = false; edit() })
+                DropdownMenuItem(text = { Text("Bookmark vault") }, leadingIcon = { Icon(Icons.Outlined.BookmarkBorder, null) },
+                    onClick = { menu = false; bookmark() })
                 if (local) DropdownMenuItem(text = { Text("Go to vault directory") },
                     leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) }, onClick = { menu = false; openDirectory() })
                 DropdownMenuItem(text = { Text("Forget vault") }, leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null) },

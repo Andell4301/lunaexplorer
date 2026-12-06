@@ -37,8 +37,10 @@ import com.lunaexplorer.app.storage.fileShareChooser
 import com.lunaexplorer.app.storage.storageUri
 import com.lunaexplorer.app.ui.ActivityPictureInPicture
 import com.lunaexplorer.app.ui.BrowserViewModel
+import com.lunaexplorer.app.ui.LocalAppScreenLock
 import com.lunaexplorer.app.ui.LocalPictureInPicture
 import com.lunaexplorer.app.ui.LocalVaultOverview
+import com.lunaexplorer.app.ui.LocalVaultThumbnailsVisible
 import com.lunaexplorer.app.ui.VaultOverview
 import com.lunaexplorer.app.ui.LunaActions
 import com.lunaexplorer.app.ui.LunaApp
@@ -68,6 +70,14 @@ class MainActivity : FragmentActivity() {
     private lateinit var authentication: DeviceAuthentication
     private lateinit var screenLock: AppScreenLock
     private val vaultOverview = VaultOverview(this)
+    private var resumed = false
+    private var topResumed = true
+    private var vaultThumbnailsForeground by mutableStateOf(false)
+
+    private fun vaultThumbnailForeground(foreground: Boolean) {
+        if (!foreground) graph.thumbnails.setVaultThumbnailsForeground(false)
+        vaultThumbnailsForeground = foreground
+    }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
@@ -76,22 +86,29 @@ class MainActivity : FragmentActivity() {
 
     override fun onUserLeaveHint() {
         vaultOverview.leaving(true)
+        vaultThumbnailForeground(false)
         if (::screenLock.isInitialized) screenLock.leaving()
         super.onUserLeaveHint()
     }
 
     override fun onPause() {
+        resumed = false
+        vaultThumbnailForeground(false)
         vaultOverview.leaving(true)
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        vaultThumbnailForeground(topResumed)
         vaultOverview.leaving(false)
     }
 
     @androidx.annotation.RequiresApi(29)
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        topResumed = isTopResumedActivity
+        vaultThumbnailForeground(resumed && topResumed)
         vaultOverview.leaving(!isTopResumedActivity)
         if (::screenLock.isInitialized) screenLock.topResumed(isTopResumedActivity)
         super.onTopResumedActivityChanged(isTopResumedActivity)
@@ -147,8 +164,12 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()
-            SideEffect { if (state.ready) screenLock.configure(state.preferences.appScreenLock) }
             val canAccess = screenLock.canAccess
+            val showVaultThumbnails = vaultThumbnailsForeground && canAccess
+            SideEffect {
+                if (state.ready) screenLock.configure(state.preferences.appScreenLock)
+                graph.thumbnails.setVaultThumbnailsForeground(vaultThumbnailsForeground && screenLock.canAccess)
+            }
             val volumes = graph.fileVaults
             val timeoutMessage by volumes.timeoutMessage.collectAsStateWithLifecycle()
             LaunchedEffect(timeoutMessage) {
@@ -233,7 +254,8 @@ class MainActivity : FragmentActivity() {
 
             if (!screenLock.hasOpened) return@setContent
             val pip = pictureInPicture.takeUnless { state.preferences.appScreenLock }
-            CompositionLocalProvider(LocalPictureInPicture provides pip, LocalVaultOverview provides vaultOverview) {
+            CompositionLocalProvider(LocalPictureInPicture provides pip, LocalVaultOverview provides vaultOverview,
+                LocalVaultThumbnailsVisible provides showVaultThumbnails, LocalAppScreenLock provides screenLock) {
                 LunaApp(vm, LunaActions(
                     grantFolder = { path ->
                         try {

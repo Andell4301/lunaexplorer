@@ -28,6 +28,8 @@ sealed interface Overlay {
     data class ManageVaults(val fromCredentialSettings: Boolean = false) : Overlay
     data object VaultHub : Overlay
     data class OpenLocalVault(val folder: Entry, val cryptomator: Boolean) : Overlay
+    data class OpenLunaCryptVault(val file: Entry, val rememberedTitle: String? = null) : Overlay
+    data class CreateLunaCryptVault(val folder: Entry) : Overlay
     data object Queue : Overlay
     data class Overwrite(val operationId: String, val policy: ConflictPolicy, val inVault: Boolean = false) : Overlay
     data class EditBookmark(val bookmark: Bookmark, val list: BookmarkList) : Overlay

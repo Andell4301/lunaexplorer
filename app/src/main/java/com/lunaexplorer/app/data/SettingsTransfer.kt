@@ -96,8 +96,11 @@ class TransferUnit(
     /** For a sensitive unit, whether the vault may hold something for it: [read] is null while the vault is closed. */
     val mayHold: (TransferSource) -> Boolean = { false },
     val suggestOnImport: Boolean = true,
+    internal val exportWarning: String = "",
+    internal val readForImport: (TransferSource) -> JsonElement? = read,
 ) {
     val claims: Set<String> = claims.ifEmpty { setOf(id.substringAfterLast('.')) }
+    internal val selectedByDefaultForExport: Boolean get() = !sensitive && exportWarning.isEmpty()
 }
 
 object TransferCodec {

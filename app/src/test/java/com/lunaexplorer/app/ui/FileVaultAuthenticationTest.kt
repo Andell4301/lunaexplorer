@@ -25,10 +25,15 @@ import com.lunaexplorer.app.storage.cryptomator.LocalVaultFd
 import com.lunaexplorer.app.storage.cryptomator.WebDavTlsIdentity
 import com.lunaexplorer.app.storage.cryptomator.serveWebDavVault
 import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
+import com.lunaexplorer.app.storage.lunacrypt.LunaCryptArgon2id
+import com.lunaexplorer.app.storage.lunacrypt.LunaCryptCreation
+import com.lunaexplorer.app.storage.lunacrypt.LunaCryptCreationOutcome
 import com.lunaexplorer.core.LocalVaultBacking
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.MemoryStorageProvider
+import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.protectVaultBacking
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -53,6 +58,9 @@ class LocalVaultTestRunner(testClass: Class<*>) : RobolectricTestRunner(testClas
         InstrumentationConfiguration.Builder(super.createClassLoaderConfig(method))
             .doNotAcquireClass(LocalVaultFd::class.java)
             .doNotAcquireClass(com.lunaexplorer.app.storage.gocryptfs.NativeVolume::class.java)
+            .doNotAcquireClass(com.lunaexplorer.app.storage.lunacrypt.NativeLunaCrypt::class.java)
+            .doNotAcquireClass(com.lunaexplorer.app.storage.lunacrypt.LunaCryptNativeEntry::class.java)
+            .doNotAcquireClass(com.lunaexplorer.app.storage.lunacrypt.LunaCryptNativeException::class.java)
             .build()
 }
 
@@ -272,6 +280,68 @@ class FileVaultAuthenticationTest {
 
     private fun localPasswords() = FileVaultPasswords(harness.application.noBackupFilesDir.resolve("vault-passwords"), harness.vaultKeys) {
         MessageDigest.getInstance("SHA-256").digest(it.resolve("gocryptfs.conf").readBytes())
+    }
+
+    @Test fun `a LunaCrypt saved password unlocks from the dialog after device authentication`() {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val vm = harness.viewModel
+        val folder = requireNotNull(harness.state.location).ref
+        val backing = harness.directory.resolve("Travel vault")
+        val password = "test vault password"
+        val creation = LunaCryptCreation(4L * 1024 * 1024, catalogCapacity = 1L shl 20,
+            argon2id = LunaCryptArgon2id(memoryKiB = 8 * 1024, passes = 1, lanes = 1))
+        val file = runBlocking {
+            assertEquals(LunaCryptCreationOutcome.CREATED, vm.createLunaCryptVault(folder, backing.name, password.encodeToByteArray(), creation))
+            vm.localLunaCryptFile(backing.path)
+        }
+        fun lock() {
+            vm.unlockedFileVaults.value.forEach(vm::lockFileVaults)
+            assertTrue(harness.awaitUntil {
+                try {
+                    harness.graph.providers.protectVaultBacking(file.ref)
+                    true
+                } catch (_: StorageException) { false }
+            })
+            harness.vaultKeys.personPresent = false
+        }
+        var showing by mutableStateOf(true)
+        try {
+            lock()
+            approve = true
+            compose.setContent {
+                MaterialTheme {
+                    if (showing) CompositionLocalProvider(LocalAuthenticateFileVault provides ::authenticate) {
+                        LunaCryptVaultDialog(file, vm, creating = false) { showing = false }
+                    }
+                }
+            }
+            compose.waitUntil(10_000) { compose.onAllNodes(hasText("Password") and hasSetTextAction() and isEnabled()).fetchSemanticsNodes().isNotEmpty() }
+            type("Password", password)
+            compose.onNodeWithContentDescription("Remember vault").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Save password").performScrollTo().performClick()
+            compose.onNodeWithText("Unlock").performClick()
+            compose.waitUntil(30_000) { harness.idle(); !showing }
+            assertTrue(vm.fileVaultPasswords.hasSaved(backing, containerFile = true))
+            assertEquals(1, prompts)
+
+            lock()
+            approve = false
+            compose.runOnIdle { showing = true }
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Use saved password").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Use saved password").performClick()
+            compose.waitUntil(10_000) { prompts == 2 }
+            assertTrue(vm.unlockedFileVaults.value.isEmpty())
+            compose.onNodeWithText("Enter password").assertIsDisplayed()
+
+            approve = true
+            compose.onNodeWithText("Use saved password").performClick()
+            compose.waitUntil(30_000) { harness.idle(); !showing }
+            assertEquals(3, prompts)
+            assertTrue(vm.unlockedFileVaults.value.isNotEmpty())
+        } finally {
+            vm.unlockedFileVaults.value.forEach(vm::lockFileVaults)
+        }
     }
 
     @Test fun `saving a password from the hub authenticates before mounting`() {

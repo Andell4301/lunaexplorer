@@ -1,19 +1,45 @@
 package com.lunaexplorer.app.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowDropDown
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.Overlay
+import com.lunaexplorer.app.model.VAULT_THUMBNAIL_CACHE_BUDGETS_MIB
 import com.lunaexplorer.app.storage.VaultKind
 
 @Composable
 internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel, onChange: (Preferences) -> Unit,
     location: SettingsLocation, navigate: (SettingsLocation) -> Unit) {
+    if (location.vaultFormat == VaultFormat.LUNACRYPT) {
+        var open by remember { mutableStateOf<Boolean?>(null) }
+        open?.let { opening ->
+            LocalVaultFileChooser(viewModel, preferences.showHidden, opening, { open = null }) { entry ->
+                open = null
+                viewModel.showOverlay(if (opening) Overlay.OpenLunaCryptVault(entry) else Overlay.CreateLunaCryptVault(entry))
+            }
+        }
+        SettingsLink("Open LunaCrypt vault", "") { open = true }
+        SettingsLink("Create LunaCrypt vault", "") { open = false }
+        return
+    }
     var choosing by remember { mutableStateOf<VaultKind?>(null) }
     choosing?.let { kind ->
         LocalVaultFolderChooser(viewModel, kind, preferences.showHidden, { choosing = null }) { folder ->
@@ -35,6 +61,7 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
     SettingsLink("Remembered vaults", "") { viewModel.showOverlay(Overlay.ManageVaults()) }
     SettingsLink(VaultFormat.GOCRYPTFS.title, "") { choosing = VaultKind.GOCRYPTFS }
     SettingsLink(VaultFormat.CRYPTOMATOR.title, "") { navigate(location.copy(vaultFormat = VaultFormat.CRYPTOMATOR)) }
+    SettingsLink(VaultFormat.LUNACRYPT.title, "") { navigate(location.copy(vaultFormat = VaultFormat.LUNACRYPT)) }
     SettingsSectionHeading("Security")
     SwitchRow("Block screenshots in vaults", preferences.blockVaultScreenshots) {
         onChange(preferences.copy(blockVaultScreenshots = it))
@@ -65,19 +92,53 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
             isError = typed.toIntOrNull()?.let { it <= 0 } ?: true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
     }
+    VaultThumbnailCacheBudget(preferences.vaultThumbnailCacheBytes shr 20) { size ->
+        onChange(preferences.copy(vaultThumbnailCacheMiB = size))
+    }
     VaultThumbnailSettings(preferences, viewModel, onChange)
 }
 
-internal enum class VaultFormat(val title: String) { GOCRYPTFS("gocryptfs"), CRYPTOMATOR("Cryptomator") }
+@Composable
+private fun VaultThumbnailCacheBudget(sizeMiB: Int, onChange: (Int) -> Unit) {
+    val title = "Thumbnail memory budget"
+    var expanded by remember { mutableStateOf(false) }
+    fun label(size: Int) = if (size == 0) "Off" else "$size MiB"
+    Column(Modifier.fillMaxWidth().settingsSearchAnchor(title)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Box {
+                OutlinedButton(onClick = { expanded = true },
+                    modifier = Modifier.semantics { contentDescription = title }) {
+                    Text(label(sizeMiB))
+                    Icon(Icons.Outlined.ArrowDropDown, null)
+                }
+                FastDropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                    for (size in VAULT_THUMBNAIL_CACHE_BUDGETS_MIB) {
+                        DropdownMenuItem(text = { Text(label(size)) }, onClick = {
+                            expanded = false
+                            onChange(size)
+                        })
+                    }
+                }
+            }
+        }
+        Text("With Off, Luna uses memory to show thumbnails and releases them as you scroll away. " +
+            "A budget keeps recent thumbnails for scrolling back until the vault locks or Luna leaves the foreground.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+internal enum class VaultFormat(val title: String) { GOCRYPTFS("gocryptfs"), CRYPTOMATOR("Cryptomator"), LUNACRYPT("LunaCrypt") }
 
 internal val VaultKind.format: VaultFormat get() = when (this) {
     VaultKind.GOCRYPTFS -> VaultFormat.GOCRYPTFS
     VaultKind.CRYPTOMATOR, VaultKind.WEBDAV, VaultKind.S3 -> VaultFormat.CRYPTOMATOR
+    VaultKind.LUNACRYPT -> VaultFormat.LUNACRYPT
 }
 
 internal val VaultKind.formatName get() = format.title
 internal val VaultKind.storageName: String get() = when (this) {
-    VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR -> "Local"
+    VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT -> "Local"
     VaultKind.WEBDAV -> "WebDAV"
     VaultKind.S3 -> "S3"
 }

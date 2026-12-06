@@ -10,6 +10,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.VaultKind
@@ -244,5 +245,38 @@ class VaultHubTest {
         }
         assertEquals(harness.graph.local.refFor(directory.path), harness.state.location?.ref)
         assertTrue(harness.viewModel.unlockedFileVaults.value.isEmpty())
+    }
+
+    @Test fun anExtensionlessLunaCryptVaultCanBeBookmarkedFromTheHubAndReopened() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val vm = harness.viewModel
+        val file = harness.directory.resolve("Vault 1 ").apply { createNewFile() }
+        val record = RememberedVault(VaultKind.LUNACRYPT, "My vault", "", path = file.path)
+        vm.rememberedVaults.save(record)
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            MaterialTheme {
+                if (state.overlay == Overlay.VaultHub) VaultHubDialog(vm) { true }
+            }
+        }
+        compose.runOnIdle { vm.showOverlay(Overlay.VaultHub) }
+        val actions = hasContentDescription("Actions for ${record.title}")
+        compose.waitUntil(10_000) { compose.onAllNodes(actions).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(actions).performClick()
+        compose.onNodeWithText("Bookmark vault").performClick()
+        compose.onNodeWithText("Home").performClick()
+        compose.onNodeWithText("Add").performClick()
+        val bookmark = harness.state.homeBookmarks.single()
+        assertEquals(record.title, bookmark.title)
+        assertEquals(Destination.Vault(file.path, containerFile = true), bookmark.destination)
+        compose.runOnIdle {
+            assertEquals(Overlay.VaultHub, harness.state.overlay)
+            vm.dismissOverlay()
+            vm.openBookmark(bookmark)
+        }
+        val opened = harness.awaitUntil(rounds = 2_000) { harness.state.overlay is Overlay.OpenLunaCryptVault }
+        assertTrue(harness.state.message, opened)
+        val unlock = harness.state.overlay as Overlay.OpenLunaCryptVault
+        assertEquals(harness.graph.local.refFor(file.path), unlock.file.ref)
     }
 }

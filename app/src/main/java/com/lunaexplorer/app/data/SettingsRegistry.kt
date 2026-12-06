@@ -73,6 +73,14 @@ object SettingsRegistry {
             { it.thumbnails }, { p, v -> p.copy(thumbnails = v) }))
         add(int("files.vaultThumbnailsMaxMb", "Vaults", "Vault thumbnail file size (MB)", 0..Int.MAX_VALUE,
             { it.vaultThumbnailsMaxMb }, { p, v -> p.copy(vaultThumbnailsMaxMb = v) }))
+        add(unit("vaults.vaultThumbnailCacheMiB", "Vaults", "Thumbnail memory budget",
+            read = { JsonPrimitive(it.preferences.vaultThumbnailCacheMiB) },
+            write = { value, source ->
+                val size = (value.json as? JsonPrimitive)?.intOrNull
+                if (size == null || size !in VAULT_THUMBNAIL_CACHE_BUDGETS_MIB) {
+                    refuse("Choose one of ${VAULT_THUMBNAIL_CACHE_BUDGETS_MIB.joinToString()} MiB")
+                } else applied(source, source.preferences.copy(vaultThumbnailCacheMiB = size))
+            }))
         add(vaultThumbnailOverrides())
         add(int("files.vaultLockTimeoutMinutes", "Vaults", "Background vault lock timeout (minutes)", 0..Int.MAX_VALUE,
             { it.vaultLockTimeoutMinutes }, { p, v -> p.copy(vaultLockTimeoutMinutes = v) }))
@@ -239,12 +247,16 @@ object SettingsRegistry {
 
         add(bookmarks("bookmarks.sidebar", "Sidebar bookmarks", BookmarkList.SIDEBAR))
         add(bookmarks("bookmarks.home", "Home bookmarks", BookmarkList.HOME))
+        add(bookmarks("vaults.sidebarBookmarks", "Sidebar vault bookmarks", BookmarkList.SIDEBAR, vaultRoots = true))
+        add(bookmarks("vaults.homeBookmarks", "Home vault bookmarks", BookmarkList.HOME, vaultRoots = true))
         add(storedProcedures())
 
         add(openDefaults())
 
         add(flag("advanced.appScreenLock", "Advanced", "App screen lock",
             { it.appScreenLock }, { p, v -> p.copy(appScreenLock = v) }))
+        add(flag("advanced.playbackWhileAppLocked", "Advanced", "Allow background playback while Luna is locked",
+            { it.playbackWhileAppLocked }, { p, v -> p.copy(playbackWhileAppLocked = v) }))
         add(flag("advanced.requestEmojiFontOnStartup", "Advanced", "Request updated emoji font on startup",
             { it.requestEmojiFontOnStartup }, { p, v -> p.copy(requestEmojiFontOnStartup = v) }))
         add(unit("logs.recording", "Debug log", "Record debug log",
