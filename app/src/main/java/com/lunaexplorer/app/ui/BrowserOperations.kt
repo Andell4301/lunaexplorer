@@ -323,6 +323,16 @@ class BrowserOperations internal constructor(
     internal fun guardedSources(entries: List<Entry>, view: View? = _state.value.view): List<ExpectedOperationSource> =
         if (view is View.VirtualFolder) entries.map(::ExpectedOperationSource) else emptyList()
 
+    internal suspend fun checkComparisonCopy(request: OperationRequest) = withContext(Dispatchers.IO) {
+        val targets = request.folderCopyTargets.mapNotNull { it.existing?.ref }
+        if ((request.sources + targets).any(::isLiveDatabase)) {
+            throw StorageException(StorageError.UNSUPPORTED, "Use Copy to save a consistent snapshot of Luna’s live database.")
+        }
+        if (request.destination?.provider == graph.insideArchives.id && request.sources.any { it.isVaultEntry }) {
+            throw StorageException(StorageError.UNSUPPORTED, "Editing this archive requires a plaintext temporary file. Create a new archive instead.")
+        }
+    }
+
     fun restoreFromBin(items: List<TrashedItem>) {
         if (items.isEmpty()) return
         scope.launch {

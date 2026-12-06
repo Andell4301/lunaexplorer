@@ -159,22 +159,10 @@ class ProcedurePlanner(private val registry: ProviderRegistry) {
         currentCoroutineContext().ensureActive()
         step.validate()
         if (step.control == ProcedureControl.STOP) return emptyList()
-        val selected = linkedMapOf<NodeRef, Entry>()
-        for (source in step.sources) {
-            currentCoroutineContext().ensureActive()
-            val expanded = source.copy(location = expand(source.location, names), pattern = source.pattern?.let(names::expand))
-            for (entry in select(expanded, step.ignoreMissingSources)) selected[entry.ref] = entry
-        }
-        if (step.type != OperationType.CREATE_FOLDER && selected.isEmpty()) return emptyList()
-        if (step.type == OperationType.RENAME || step.type == OperationType.EXTRACT_ARCHIVE) {
-            require(selected.size == 1) { "Select exactly one item" }
-        }
-        val sources = if (step.type in setOf(OperationType.COPY, OperationType.MOVE,
-                OperationType.DELETE, OperationType.CREATE_ARCHIVE)) {
-            withoutDescendants(selected.values.toList())
-        } else selected.keys.toList()
+        val sources = selectSources(step, names).map { it.entry.ref }
+        if (step.type != OperationType.CREATE_FOLDER && sources.isEmpty()) return emptyList()
         val destination = step.destination?.let { location ->
-            resolveDestination(expand(location, names), step.createDestination, createFolder).ref
+            resolveDestination(location.expand(names), step.createDestination, createFolder).ref
         } ?: if (step.type == OperationType.RENAME) {
             registry.provider(sources.single()).parentOf(sources.single())
         } else null
@@ -189,21 +177,39 @@ class ProcedurePlanner(private val registry: ProviderRegistry) {
         ))
     }
 
-    private fun expand(location: ProcedureLocation, names: ProcedureNames): ProcedureLocation =
-        location.copy(children = location.children.map(names::expand))
+    internal suspend fun selectSources(
+        step: ProcedureStep,
+        names: ProcedureNames,
+        onLocation: ((ProcedureLocation) -> Unit)? = null,
+    ): List<ProcedureMatch> {
+        val selected = linkedMapOf<NodeRef, ProcedureMatch>()
+        for (source in step.sources) {
+            currentCoroutineContext().ensureActive()
+            val expanded = source.copy(location = source.location.expand(names), pattern = source.pattern?.let(names::expand))
+            for (match in select(expanded, step.ignoreMissingSources, onLocation)) selected[match.entry.ref] = match
+        }
+        if (selected.isNotEmpty() && (step.type == OperationType.RENAME || step.type == OperationType.EXTRACT_ARCHIVE)) {
+            require(selected.size == 1) { "Select exactly one item" }
+        }
+        return if (step.type in setOf(OperationType.COPY, OperationType.MOVE,
+                OperationType.DELETE, OperationType.CREATE_ARCHIVE)) {
+            withoutDescendants(selected.values.toList())
+        } else selected.values.toList()
+    }
 
     private suspend fun resolveDestination(
         location: ProcedureLocation,
         create: Boolean,
         createFolder: (suspend (OperationRequest) -> OperationResult)?,
     ): Entry {
-        var entry = registry.provider(location.ref).stat(location.ref)
-        var throughLink = entry.link
+        val found = inspectProcedureLocation(registry, location)
+        var entry = found.entry
+        var throughLink = found.throughLink
         requireFolder(entry)
-        for (name in location.children) {
+        for ((index, name) in found.missing.withIndex()) {
             currentCoroutineContext().ensureActive()
             val provider = registry.provider(entry.ref)
-            var child = provider.child(entry.ref, name)
+            var child = if (index == 0) null else provider.child(entry.ref, name)
             if (child == null) {
                 if (!create) throw StorageException(StorageError.NOT_FOUND, "Item not found: $name")
                 if (throughLink) throw StorageException(StorageError.UNSUPPORTED, "Cannot create folders through a folder link")
@@ -226,35 +232,36 @@ class ProcedurePlanner(private val registry: ProviderRegistry) {
         return entry
     }
 
-    private suspend fun resolve(location: ProcedureLocation): Entry {
-        var entry = registry.provider(location.ref).stat(location.ref)
-        for (name in location.children) {
-            currentCoroutineContext().ensureActive()
-            requireFolder(entry)
-            entry = registry.provider(entry.ref).child(entry.ref, name)
-                ?: throw StorageException(StorageError.NOT_FOUND, "Item not found: $name")
-        }
-        return entry
-    }
-
-    private suspend fun select(source: ProcedureSource, ignoreMissing: Boolean): List<Entry> {
+    private suspend fun select(
+        source: ProcedureSource,
+        ignoreMissing: Boolean,
+        onLocation: ((ProcedureLocation) -> Unit)?,
+    ): List<ProcedureMatch> {
+        var location = source.location
         val root = try {
-            resolve(source.location)
+            val found = inspectProcedureLocation(registry, location)
+            location = found.location
+            found.missing.firstOrNull()?.let { throw StorageException(StorageError.NOT_FOUND, "Item not found: $it") }
+            found.entry
         } catch (failure: StorageException) {
             currentCoroutineContext().ensureActive()
             if (ignoreMissing && failure.reason == StorageError.NOT_FOUND) return emptyList()
             throw failure
+        } finally {
+            onLocation?.invoke(location)
         }
-        val pattern = source.pattern ?: return listOf(root)
+        val pattern = source.pattern ?: return listOf(ProcedureMatch(root,
+            if (onLocation == null) emptyList() else source.location.children.dropLast(1)))
         requireFolder(root)
         if (root.link) throw StorageException(StorageError.UNSUPPORTED, "Cannot match files through a folder link")
-        val pending = ArrayDeque<NodeRef>()
+        val pending = ArrayDeque<Pair<NodeRef, List<String>>>()
         val visited = mutableSetOf<NodeRef>()
-        val selected = mutableListOf<Entry>()
-        pending.addLast(root.ref)
+        val selected = mutableListOf<ProcedureMatch>()
+        val parentNames = if (onLocation == null) emptyList() else source.location.children.ifEmpty { listOf(root.name) }
+        pending.addLast(root.ref to parentNames)
         while (pending.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
-            val folder = pending.removeFirst()
+            val (folder, parents) = pending.removeFirst()
             if (!visited.add(folder)) throw StorageException(StorageError.IO, "Folder cycle detected")
             registry.provider(folder).list(folder, complete = true).collect { batch ->
                 for (entry in batch) {
@@ -265,9 +272,9 @@ class ProcedurePlanner(private val registry: ProviderRegistry) {
                         ProcedureEntryKind.ALL -> true
                     }
                     if (kindMatches && matches(pattern, entry.name)) {
-                        selected += entry
+                        selected += ProcedureMatch(entry, parents)
                     } else if (source.recursive && entry.directory && !entry.link) {
-                        pending.addLast(entry.ref)
+                        pending.addLast(entry.ref to if (parents.isEmpty()) parents else parents + entry.name)
                     }
                 }
             }
@@ -275,15 +282,15 @@ class ProcedurePlanner(private val registry: ProviderRegistry) {
         return selected
     }
 
-    private suspend fun withoutDescendants(entries: List<Entry>): List<NodeRef> {
-        val folders = entries.filter { it.directory && !it.link }
-        return entries.filter { entry ->
+    private suspend fun withoutDescendants(selected: List<ProcedureMatch>): List<ProcedureMatch> {
+        val folders = selected.map { it.entry }.filter { it.directory && !it.link }
+        return selected.filter { (entry) ->
             currentCoroutineContext().ensureActive()
             folders.none { folder ->
                 entry.ref != folder.ref && entry.ref.provider == folder.ref.provider &&
                     registry.provider(entry.ref).isDescendant(entry.ref, folder.ref)
             }
-        }.map { it.ref }
+        }
     }
 
     private fun requireFolder(entry: Entry) {
@@ -315,4 +322,27 @@ class ProcedurePlanner(private val registry: ProviderRegistry) {
         while (patternAt < pattern.length && pattern[patternAt] == '*') patternAt++
         return patternAt == pattern.length
     }
+}
+
+data class ProcedureMatch(val entry: Entry, val parentNames: List<String>)
+
+internal fun ProcedureLocation.expand(names: ProcedureNames): ProcedureLocation =
+    copy(children = children.map(names::expand))
+
+internal data class ProcedureLocationLookup(val entry: Entry, val missing: List<String>, val throughLink: Boolean) {
+    val location get() = ProcedureLocation(entry.ref, missing)
+}
+
+internal suspend fun inspectProcedureLocation(registry: ProviderRegistry, location: ProcedureLocation): ProcedureLocationLookup {
+    var entry = registry.provider(location.ref).stat(location.ref)
+    var throughLink = entry.link
+    for ((index, name) in location.children.withIndex()) {
+        currentCoroutineContext().ensureActive()
+        if (!entry.directory) throw StorageException(StorageError.UNSUPPORTED, "Not a folder")
+        val child = registry.provider(entry.ref).child(entry.ref, name)
+            ?: return ProcedureLocationLookup(entry, location.children.drop(index), throughLink)
+        entry = child
+        throughLink = throughLink || entry.link
+    }
+    return ProcedureLocationLookup(entry, emptyList(), throughLink)
 }

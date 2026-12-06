@@ -41,6 +41,7 @@ internal suspend fun BrowserViewModel.awaitViewerClose(ref: NodeRef) {
 
 fun viewerFor(entry: Entry): ViewerKind = when {
     entry.directory || Capability.READ !in entry.capabilities -> ViewerKind.NONE
+    isChecksumManifest(entry.name) -> ViewerKind.CHECKSUM_MANIFEST
     looksLikeDatabase(entry) && !entry.ref.isVaultEntry -> ViewerKind.DATABASE
     documentExtension(entry) == "pdf" && (!entry.ref.isVaultEntry || Build.VERSION.SDK_INT >= 30) -> ViewerKind.PDF
     documentExtension(entry) != null && !entry.ref.isVaultEntry -> ViewerKind.DOCUMENT
@@ -60,7 +61,7 @@ private val TEXT_EXTENSIONS = setOf(
     "properties", "csv", "tsv", "sql", "sh", "bash", "zsh", "fish", "bat", "ps1", "kt", "kts", "java",
     "c", "h", "cpp", "hpp", "cc", "cs", "m", "py", "rb", "php", "pl", "lua", "go", "rs", "swift",
     "js", "ts", "jsx", "tsx", "css", "scss", "html", "htm", "gradle", "pro", "gitignore", "env",
-    "lst", "diff", "patch", "m3u", "m3u8",
+    "lst", "diff", "patch", "m3u", "m3u8", "sha256",
 )
 
 private val TEXT_MIME_TYPES = setOf("application/json", "application/xml", "application/x-sh", "application/javascript")
@@ -72,6 +73,10 @@ internal fun isTextual(name: String, mimeType: String): Boolean =
 
 @Composable
 fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, initialPage: Int = 0, onDismiss: () -> Unit) {
+    if (kind == ViewerKind.CHECKSUM_MANIFEST) {
+        ChecksumManifestViewer(entry, viewModel, onDismiss)
+        return
+    }
     if (kind == ViewerKind.PSD) {
         PsdViewer(entry, viewModel, onDismiss)
         return
@@ -124,7 +129,8 @@ fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, in
                             pdfEditorOpen = open
                         })
                     ViewerKind.HEX -> HexViewer(entry, viewModel, onDismiss)
-                    ViewerKind.PSD, ViewerKind.TEXT, ViewerKind.CODE, ViewerKind.DATABASE, ViewerKind.NONE -> Unit
+                    ViewerKind.PSD, ViewerKind.TEXT, ViewerKind.CODE, ViewerKind.DATABASE, ViewerKind.CHECKSUM_MANIFEST,
+                    ViewerKind.NONE -> Unit
                 }
             }
         }

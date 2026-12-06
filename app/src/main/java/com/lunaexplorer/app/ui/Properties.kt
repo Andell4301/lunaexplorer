@@ -34,11 +34,15 @@ import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Digest
 import com.lunaexplorer.core.EditableTag
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.core.FolderTotals
 import com.lunaexplorer.core.MetadataSection
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 @Composable
@@ -52,6 +56,12 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
     var facts by remember(entries) { mutableStateOf<FileFacts?>(null) }
     var message by remember(entries) { mutableStateOf<String?>(null) }
     var editingMetadata by remember(entries) { mutableStateOf(false) }
+    var manifest by remember(entries) { mutableStateOf<Pair<NodeRef, Pair<Entry, String>?>?>(null) }
+    var preparingManifest by remember(entries) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val canGenerateManifest = entries.isNotEmpty() && entries.all { entry ->
+        !entry.link && (if (entry.directory) Capability.LIST else Capability.READ) in entry.capabilities
+    }
 
     LaunchedEffect(entries) {
         if (single != null) facts = runCatching { viewModel.files.facts(single) }.getOrNull()
@@ -87,6 +97,27 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
                             onEditMetadata = { viewModel.requireArchivePassword(single) { editingMetadata = true } },
                             onMessage = { message = it })
                     }
+                    if (canGenerateManifest) {
+                        TextButton(enabled = !preparingManifest, onClick = {
+                            preparingManifest = true
+                            message = null
+                            scope.launch {
+                                try {
+                                    val base = viewModel.files.checksumManifestBase(entries)
+                                    val folder = viewModel.files.folderForSaving(base)
+                                    val destination = folder?.let { it to (viewModel.files.shownPathOf(base) ?: it.name) }
+                                    manifest = base to destination
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (failure: Exception) {
+                                    ensureActive()
+                                    message = failure.message ?: "Could not create the checksum manifest"
+                                } finally {
+                                    preparingManifest = false
+                                }
+                            }
+                        }) { Text("Create checksum manifest…") }
+                    }
                     Spacer(Modifier.height(40.dp))
                 }
                 Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
@@ -94,6 +125,9 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
         }
     })
     if (editingMetadata && single != null) MediaMetadataDialog(single, viewModel) { editingMetadata = false }
+    manifest?.let { (base, destination) ->
+        ChecksumManifestSave(entries, base, destination, viewModel) { manifest = null }
+    }
 }
 
 @Composable

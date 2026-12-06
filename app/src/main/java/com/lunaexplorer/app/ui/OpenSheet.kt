@@ -197,6 +197,9 @@ internal data class InternalTarget(val key: String, val title: String, val detai
 
 /** Without an [archives] engine the archive browser is offered by file extension alone. */
 internal fun internalTargets(entry: Entry, archives: ArchiveEngine? = null): List<Pair<ViewerKind, InternalTarget>> = buildList {
+    if (isChecksumManifest(entry.name)) {
+        add(ViewerKind.CHECKSUM_MANIFEST to InternalTarget("luna:sha256", "Verify checksums", "", Icons.Outlined.Description))
+    }
     add(ViewerKind.TEXT to InternalTarget("luna:text", "Text editor", "Edit as text", Icons.Outlined.Description))
     add(ViewerKind.CODE to InternalTarget("luna:code", "Code editor", "Edit with syntax highlighting", Icons.Outlined.Code))
     if (isPsd(entry)) {
@@ -268,6 +271,7 @@ private fun suits(entry: Entry, kind: ViewerKind, declared: String): Boolean {
             "application/epub+zip", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation")
         ViewerKind.TEXT, ViewerKind.CODE -> isTextual(entry.name, declared)
+        ViewerKind.CHECKSUM_MANIFEST -> isChecksumManifest(entry.name)
         // NONE is the archive browser row, which internalTargets adds only for archives.
         ViewerKind.NONE -> true
         ViewerKind.DATABASE -> true

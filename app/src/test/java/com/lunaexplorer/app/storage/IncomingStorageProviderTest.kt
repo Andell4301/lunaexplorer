@@ -115,7 +115,7 @@ class IncomingStorageProviderTest {
         FakeShareProvider.size = -1
         val entry = provider.metadata(provider.referenceTo(uri, "application/pdf"), checkReadable = false)
         val pending = mutableSetOf<NodeRef>()
-        provider.withQueuedCopy(entry, { pending }) { pending += it }
+        provider.withQueuedCopies(listOf(entry), { pending }) { pending += it }
         val queued = pending.single()
         val restarted = IncomingStorageProvider(context)
 
@@ -134,10 +134,11 @@ class IncomingStorageProviderTest {
     }
 
     @Test fun `failed input preparation removes its partial copy before enqueue`() = runTest {
-        FakeShareProvider.size = 1000
         val entry = provider.metadata(provider.referenceTo(uri), checkReadable = false)
         val result = try {
-            provider.withQueuedCopy(entry, { emptySet() }) { throw AssertionError("No usable source") }
+            provider.withQueuedCopies(listOf(entry, entry.copy(name = "changed.txt", size = 1000)), { emptySet() }) {
+                throw AssertionError("A partially staged batch reached the queue")
+            }
             null
         } catch (failure: IllegalStateException) { failure }
         assertNotNull(result)
@@ -159,7 +160,7 @@ class IncomingStorageProviderTest {
         }
         val entry = provider.metadata(provider.referenceTo(uri), checkReadable = false)
         val job = launch {
-            provider.withQueuedCopy(entry, { emptySet() }) { throw AssertionError("Cancelled input reached the queue") }
+            provider.withQueuedCopies(listOf(entry), { emptySet() }) { throw AssertionError("Cancelled input reached the queue") }
         }
         withTimeout(5_000) { reading.await(); job.cancelAndJoin() }
         assertEquals(0L, closed.count)

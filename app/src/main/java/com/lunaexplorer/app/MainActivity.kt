@@ -63,7 +63,7 @@ class MainActivity : FragmentActivity() {
     private val graph get() = (application as LunaApplication).graph
     private lateinit var vm: BrowserViewModel
     private val requestedFolder = mutableStateOf<String?>(null)
-    private val requestedFile = mutableStateOf<ViewerAdvertising.ViewRequest?>(null)
+    private val requestedFile = mutableStateOf<ViewerAdvertising.FileRequest?>(null)
     private val requestedQueue = mutableStateOf(false)
     private val requestedTerminal = mutableStateOf(false)
     private lateinit var pictureInPicture: ActivityPictureInPicture
@@ -131,7 +131,7 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         Shortcuts.folderFrom(intent)?.let { requestedFolder.value = it }
-        ViewerAdvertising.viewRequestFrom(intent)?.let { requestedFile.value = it }
+        ViewerAdvertising.fileRequestFrom(intent)?.let { requestedFile.value = it }
         if (intent.action == ProcedureNotifications.ACTION) requestedQueue.value = true
         if (intent.action == TerminalService.ACTION_OPEN) requestedTerminal.value = true
     }
@@ -156,7 +156,7 @@ class MainActivity : FragmentActivity() {
         authentication = DeviceAuthentication(this)
         requestedFolder.value = Shortcuts.folderFrom(intent)
         // On recreation the ViewModel already holds whatever this intent opened.
-        if (savedInstanceState == null) requestedFile.value = ViewerAdvertising.viewRequestFrom(intent)
+        if (savedInstanceState == null) requestedFile.value = ViewerAdvertising.fileRequestFrom(intent)
         if (savedInstanceState == null) requestedQueue.value = intent.action == ProcedureNotifications.ACTION
         if (savedInstanceState == null) requestedTerminal.value = intent.action == TerminalService.ACTION_OPEN
         pictureInPicture = ActivityPictureInPicture(this)
@@ -207,7 +207,10 @@ class MainActivity : FragmentActivity() {
                 val request = pendingFile
                 if (canAccess && request != null) {
                     requestedFile.value = null
-                    vm.openExternal(request.uri, request.type, request.save)
+                    when (request) {
+                        is ViewerAdvertising.ViewRequest -> vm.openExternal(request.uri, request.type, request.save)
+                        is ViewerAdvertising.ShareRequest -> vm.openShared(request.uris, request.type)
+                    }
                 }
             }
             val systemDark = isSystemInDarkTheme()

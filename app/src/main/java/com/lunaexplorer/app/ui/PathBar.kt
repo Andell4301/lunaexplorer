@@ -238,6 +238,12 @@ internal fun PathBar(
                             val tools = buildList {
                                 if (directory != null) {
                                     add(PathMenuAction(ExplorerAction.PROPERTIES, onClick = onProperties))
+                                    if (!directory.link && Capability.LIST in directory.capabilities) {
+                                        add(PathMenuAction(ExplorerAction.COMPARE_FOLDERS) {
+                                            val title = path ?: state.location?.crumbs?.joinToString(" / ") { it.name } ?: directory.name
+                                            viewModel.showOverlay(Overlay.CompareFolders(directory.ref, title))
+                                        })
+                                    }
                                     if (vault == null && path != null) add(PathMenuAction(ExplorerAction.SYSTEM_FILES, onClick = onSystemBrowser))
                                     if (viewModel.canOpenTerminalHere()) add(PathMenuAction(ExplorerAction.TERMINAL_HERE) {
                                         viewModel.showOverlay(Overlay.Terminal(directory.ref, state.selectedEntries))

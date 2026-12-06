@@ -84,6 +84,8 @@ Luna can request all-files access for shared storage or use individual folders g
 
 If another app opens a PDF in Luna, choose **⋮ → Save as…** in the viewer to keep it. You can also select **Save with Luna** directly from Android’s **Open with** menu. Choose a destination and edit the filename before saving. A PDF named `attachment.tmp` is suggested as `attachment.pdf`. After you confirm, Luna keeps a verified copy of the incoming attachment in private storage while the save is queued or waiting for a filename conflict to be resolved. Luna removes that copy when the operation finishes or is cancelled.
 
+**Save with Luna** is also available in Android’s **Share** sheet. Share one or more files, choose a folder or unlocked vault, and review their names. Luna prepares the whole batch and queues it as one copy operation.
+
 In **Luna sound picker**, choose **Browse files…** to pick your own audio from Android’s file picker. **Use sound** saves a copy in the device’s shared `Alarms`, `Ringtones`, or `Notifications` folder so the app that requested it can play the sound later.
 
 Android 11 and later close `Android/data` and `Android/obb` to file managers. With [Shizuku](https://shizuku.rikka.app/) installed and running, Luna can optionally browse and edit them through a small helper that Shizuku runs as the adb shell user (Settings, Storage access). The helper is part of Luna, runs only while Luna does, and touches nothing outside those folders.
@@ -105,6 +107,10 @@ The local shell shows the full working directory above a separate `$ ` prompt, k
 The local shell runs `/system/bin/sh` as Luna's app user, with the tools Android supplies. It has Luna's storage permissions, not root or Shizuku privileges, and is not a Linux distribution. Commands entered in either shell execute directly; they do not use Luna's operation queue, verification or recycle bin. Returning to files refreshes the listing.
 
 File-operation capabilities depend on the storage provider. Copies are verified before completion; interrupted operations and cleanup failures are reported. Atomicity and recovery guarantees depend on the provider and filesystem.
+
+Choose **Folder actions → Compare folders…** and pick a second folder. Luna matches files by relative path and compares their sizes and modification times. Enable **Verify SHA-256** to check file contents, including copies with different timestamps. Choose a direction and select the files to copy. Luna asks before replacing any files and checks the destination again before publishing each copy.
+
+Choose **Create checksum manifest…** in **Properties** for a folder or selected items in the same folder. Open the resulting `.sha256` file in Luna, choose the folder to check, and tap **Verify** to see which files match, have changed, or are missing. To check one file, use **Choose file…** and tap **Verify**. If the manifest lists several files, select the entry to compare. This also works for renamed copies.
 
 ### Virtual folders
 
@@ -181,6 +187,8 @@ Names, child paths and source patterns accept `{date}` (`yyyy-MM-dd`), `{time}` 
 Each step can run unconditionally or when all or any of its conditions match earlier steps: succeeded, failed, skipped, completed items or no completed items. Conditions can reference any earlier step, and a conditional Stop action can end the run. Steps stop on failure by default; choose Continue to allow later steps to handle a failure. Completed changes remain, and a run with failures is still reported as failed even if later steps succeed. Item counts cover successful primary file actions, excluding automatic destination creation. A source pattern with no matches completes without changing anything; a step skipped by its conditions is reported separately.
 
 Procedures run manually or on once, interval, daily or weekly schedules. Scheduling uses WorkManager without alarm permissions: due times are approximate, checked every 15 minutes, and Android can delay background work further. Runs never overlap for the same procedure. An unsuccessful or interrupted run pauses automatic execution until a manual run succeeds. History, cancellation and reports are available in the procedures page and operation queue. Success and failure notifications can be enabled separately. Procedures and their notification and schedule settings are included in settings exports; imported schedules start disabled. Scheduled runs use the same storage providers as the browser, including Shizuku when enabled and connected; network access still needs available credentials.
+
+Choose **Preview** on a saved procedure or in its editor before scheduling. The preview shows current source matches, destinations, name collisions, and steps whose results may depend on earlier changes. Previewing leaves files untouched.
 
 Media playback uses Android's codecs, so supported formats vary by device. Office documents are reading previews and may differ from their original layout. In a PDF, use **Find** to highlight and step through matches in its text layer. PDF Find uses Android 15 or later, or Android 12–14 with SDK Extension 13 or later. PDF text selection requires Android 15 or later. Legacy DOC/PPT files, protected Office documents and DRM-protected EPUBs require another app. The interface is currently available in English.
 

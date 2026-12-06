@@ -194,6 +194,57 @@ class BrowserFiles internal constructor(
         request.id
     }
 
+    internal suspend fun checksumManifestBase(entries: List<Entry>): NodeRef = withContext(Dispatchers.IO) {
+        val first = entries.first()
+        if (entries.size == 1 && first.directory) return@withContext first.ref
+        require(entries.all { it.ref.provider == first.ref.provider }) { "Select items from one folder" }
+        val provider = graph.providers.provider(first.ref)
+        val parent = requireNotNull(provider.parentOf(first.ref)) { "Choose items in a folder" }
+        require(entries.drop(1).all { provider.parentOf(it.ref) == parent }) { "Select items from one folder" }
+        parent
+    }
+
+    internal suspend fun saveChecksumManifest(entries: List<Entry>, base: NodeRef, destination: NodeRef, name: String,
+        confirmed: Boolean): String {
+        require(isChecksumManifest(name)) { "Use a .sha256 file name" }
+        return queueEditedCopy(entries.first(), destination, name, confirmed, askOnExisting = true) { privateVault, enqueue ->
+            val selected = entries.takeUnless { it.singleOrNull()?.directory == true }
+            val manifests = Sha256Manifest(graph.providers)
+            if (privateVault == null) {
+                graph.incoming.withGeneratedChecksumManifest(graph.database::pendingSources, enqueue) {
+                    manifests.write(base, selected, it, destination to name)
+                }
+            } else {
+                val buffer = VaultImageBuffer(Sha256Manifest.MAX_BYTES, "Checksum manifest is too large")
+                val bytes = try {
+                    manifests.write(base, selected, buffer, destination to name)
+                    currentCoroutineContext().ensureActive()
+                    buffer.toByteArray()
+                } finally {
+                    buffer.clear()
+                }
+                graph.vaultChecksumInputs.withQueuedInput(name, "text/plain", bytes, graph.database::pendingSources,
+                    privateVault, enqueue)
+            }
+        }
+    }
+
+    internal suspend fun checksumManifestParent(entry: Entry): NodeRef? = withContext(Dispatchers.IO) {
+        graph.providers.provider(entry.ref).parentOf(entry.ref)
+    }
+
+    internal suspend fun verifyChecksumManifest(entry: Entry, base: NodeRef): List<ChecksumResult> = withContext(Dispatchers.IO) {
+        Sha256Manifest(graph.providers).verify(entry.ref, base)
+    }
+
+    internal suspend fun manifestFileChecksums(entry: Entry): List<ManifestChecksum> = withContext(Dispatchers.IO) {
+        Sha256Manifest(graph.providers).fileChecksums(entry.ref)
+    }
+
+    internal suspend fun verifyManifestFile(file: NodeRef, expected: ManifestChecksum): ChecksumResult = withContext(Dispatchers.IO) {
+        Sha256Manifest(graph.providers).verifyFile(file, expected)
+    }
+
     internal suspend fun saveEditedPhoto(source: Entry, destination: NodeRef, name: String, mimeType: String,
         confirmed: Boolean, encode: suspend (OutputStream, checkCancelled: () -> Unit) -> Unit): String =
         queueEditedCopy(source, destination, name, confirmed) { privateVault, enqueue ->
@@ -400,7 +451,7 @@ class BrowserFiles internal constructor(
     }
 
     private suspend fun queueEditedCopy(source: Entry, destination: NodeRef, name: String, confirmed: Boolean,
-        expectedReplacement: ExpectedReplacement? = null,
+        expectedReplacement: ExpectedReplacement? = null, askOnExisting: Boolean = false,
         prepare: suspend (String?, suspend (NodeRef) -> Unit) -> Unit): String = withContext(Dispatchers.IO) {
         val sourceVault = source.ref.provider.takeIf { source.ref.isVaultEntry }
         val destinationVault = destination.provider.takeIf { destination.isVaultEntry }
@@ -409,11 +460,13 @@ class BrowserFiles internal constructor(
         require(privateVault == null || destination.provider != graph.insideArchives.id) {
             "Choose a folder outside the archive"
         }
-        val existing = graph.providers.provider(destination).child(destination, name)
-        if (expectedReplacement == null) {
-            require(existing == null) { "An item named $name already exists here" }
-        } else if (existing == null || !expectedReplacement.matches(existing)) {
-            throw StorageException(StorageError.CONFLICT, "The original file changed while it was open. Save a copy or reopen it.")
+        if (!askOnExisting || expectedReplacement != null) {
+            val existing = graph.providers.provider(destination).child(destination, name)
+            if (expectedReplacement == null) {
+                require(existing == null) { "An item named $name already exists here" }
+            } else if (existing == null || !expectedReplacement.matches(existing)) {
+                throw StorageException(StorageError.CONFLICT, "The original file changed while it was open. Save a copy or reopen it.")
+            }
         }
         val id = UUID.randomUUID().toString()
         prepare(privateVault) { input ->

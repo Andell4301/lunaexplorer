@@ -147,7 +147,8 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                     graph.virtualFolderChanges.trySend(changed.toSet())
                 }
                 if (request.sources.any { it.provider in setOf(
-                    graph.incoming.id, graph.vaultSubtitleInputs.id, graph.vaultImageInputs.id, graph.settingsExportInputs.id,
+                    graph.incoming.id, graph.vaultSubtitleInputs.id, graph.vaultImageInputs.id, graph.vaultChecksumInputs.id,
+                    graph.settingsExportInputs.id,
                 ) }) {
                     withContext(NonCancellable) { graph.queue.discardFinishedInputs() }
                 }

@@ -2,6 +2,7 @@ package com.lunaexplorer.app.ui
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
 import androidx.compose.material.icons.automirrored.outlined.MergeType
 import androidx.compose.material.icons.automirrored.outlined.NoteAdd
@@ -25,6 +26,7 @@ internal val ExplorerAction.actionIcon: ImageVector get() = when (this) {
     PIN_HOME -> Icons.Outlined.PushPin
     NEW_TAB -> Icons.Outlined.Add
     PROPERTIES, VAULT_CONFIG -> Icons.Outlined.Info
+    COMPARE_FOLDERS -> Icons.AutoMirrored.Outlined.CompareArrows
     SYSTEM_FILES, OPEN -> Icons.AutoMirrored.Outlined.OpenInNew
     TERMINAL_HERE, TERMINAL -> Icons.Outlined.Terminal
     VAULT_THUMBNAILS -> Icons.Outlined.Image

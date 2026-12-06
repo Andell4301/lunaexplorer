@@ -125,14 +125,16 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     internal suspend fun metadata(ref: NodeRef, checkReadable: Boolean): Entry = withContext(Dispatchers.IO) {
         queuedFile(ref)?.let { file ->
             if (!file.isFile) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
+            val details = ref.key.substringAfter('/')
             val name = when {
                 ref.key.startsWith(SUBTITLE) -> "Subtitles"
                 ref.key.startsWith(IMAGE) -> "Edited image"
                 ref.key.startsWith(PDF) -> "Edited PDF"
                 ref.key.startsWith(PACKAGE) -> "App package"
-                else -> "Shared file"
+                ref.key.startsWith(CHECKSUM_MANIFEST) -> "Checksum manifest"
+                else -> details.substringAfter('#', "").takeIf { it.isNotEmpty() }?.let(Uri::decode) ?: "Shared file"
             }
-            return@withContext entry(ref, name, file.length(), file.lastModified(), ref.key.substringAfter('/'))
+            return@withContext entry(ref, name, file.length(), file.lastModified(), details.substringBefore('#'))
         }
         val uri = uriOf(ref)
         if (uri.scheme == ContentResolver.SCHEME_FILE) fileEntry(ref, uri) else contentEntry(ref, uri, checkReadable)
@@ -140,7 +142,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
 
     private fun queuedFile(ref: NodeRef): File? {
         if (ref.provider != id || !(ref.key.startsWith(SAVED) || ref.key.startsWith(SUBTITLE) || ref.key.startsWith(IMAGE) ||
-                ref.key.startsWith(PDF) || ref.key.startsWith(PACKAGE))) return null
+                ref.key.startsWith(PDF) || ref.key.startsWith(PACKAGE) || ref.key.startsWith(CHECKSUM_MANIFEST))) return null
         val token = ref.key.substringAfter(':').substringBefore('/')
         if (!validToken(token)) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
         return File(queued, "$FILE_PREFIX$token")
@@ -149,13 +151,19 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     private fun validToken(token: String): Boolean = runCatching { UUID.fromString(token).toString() }.getOrNull() == token
 
     // A sender's grant can expire while the copy is queued or waiting for a conflict decision.
-    internal suspend fun withQueuedCopy(entry: Entry, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (NodeRef) -> Unit) {
-        require(!entry.directory && entry.ref.provider == id && queuedFile(entry.ref) == null)
+    internal suspend fun withQueuedCopies(entries: List<Entry>, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (List<NodeRef>) -> Unit) {
+        require(entries.isNotEmpty() && entries.all { !it.directory && it.ref.provider == id && queuedFile(it.ref) == null })
         val types = MimeTypeMap.getSingleton()
-        val extension = types.getExtensionFromMimeType(entry.mimeType.substringBefore(';').lowercase())
-        val mime = extension?.let(types::getMimeTypeFromExtension) ?: "application/octet-stream"
-        withQueuedInput(SAVED, entry.size, mime, pending, enqueue) { openRead(entry.ref) }
+        val inputs = entries.map { entry ->
+            val extension = types.getExtensionFromMimeType(entry.mimeType.substringBefore(';').lowercase())
+            val mime = extension?.let(types::getMimeTypeFromExtension) ?: "application/octet-stream"
+            QueuedInput(SAVED, mime, entry.name)
+        }
+        withInputFiles(inputs, pending, enqueue) { index, file ->
+            val entry = entries[index]
+            prepareVerifiedInput(file, entry.size) { openRead(entry.ref) }
+        }
     }
 
     internal suspend fun withQueuedSubtitle(text: String, pending: suspend () -> Set<NodeRef>, enqueue: suspend (NodeRef) -> Unit) =
@@ -182,35 +190,54 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         check(file.length() > 0) { "The app package could not be written" }
     }
 
+    internal suspend fun withGeneratedChecksumManifest(pending: suspend () -> Set<NodeRef>, enqueue: suspend (NodeRef) -> Unit,
+        write: suspend (OutputStream) -> Unit) = withInputFile(CHECKSUM_MANIFEST, "text/plain", pending, enqueue) { file ->
+        file.outputStream().buffered().use { write(it) }
+    }
+
     private suspend fun withQueuedInput(prefix: String, size: Long?, mime: String, pending: suspend () -> Set<NodeRef>,
         enqueue: suspend (NodeRef) -> Unit, open: suspend () -> InputStream) =
-        withInputFile(prefix, mime, pending, enqueue) { file ->
-            val expected = MessageDigest.getInstance("SHA-256")
-            open().use { input ->
-                file.outputStream().use { output -> input.digestTo(expected, output) }
-            }
-            check(size == null || file.length() == size) { "The shared file changed size" }
-            val actual = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { it.digestTo(actual, null) }
-            check(actual.digest().contentEquals(expected.digest())) { "The saved input could not be verified" }
+        withInputFile(prefix, mime, pending, enqueue) { file -> prepareVerifiedInput(file, size, open) }
+
+    private suspend fun prepareVerifiedInput(file: File, size: Long?, open: suspend () -> InputStream) {
+        val expected = MessageDigest.getInstance("SHA-256")
+        open().use { input ->
+            file.outputStream().use { output -> input.digestTo(expected, output) }
         }
+        check(size == null || file.length() == size) { "The shared file changed size" }
+        val actual = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { it.digestTo(actual, null) }
+        check(actual.digest().contentEquals(expected.digest())) { "The saved input could not be verified" }
+    }
+
+    private data class QueuedInput(val prefix: String, val mime: String, val name: String? = null)
 
     private suspend fun withInputFile(prefix: String, mime: String, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (NodeRef) -> Unit, prepare: suspend (File) -> Unit) = withContext(Dispatchers.IO) {
-        val token = UUID.randomUUID().toString()
-        val file = File(queued, "$FILE_PREFIX$token")
-        copyLock.withLock {
-            check(queued.isDirectory || queued.mkdirs()) { "Could not prepare the shared file" }
-            check(file.createNewFile()) { "Could not prepare the shared file" }
-            preparing += file
-        }
+        enqueue: suspend (NodeRef) -> Unit, prepare: suspend (File) -> Unit) =
+        withInputFiles(listOf(QueuedInput(prefix, mime)), pending, { enqueue(it.single()) }) { _, file -> prepare(file) }
+
+    private suspend fun withInputFiles(inputs: List<QueuedInput>, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (List<NodeRef>) -> Unit, prepare: suspend (Int, File) -> Unit) = withContext(Dispatchers.IO) {
+        val files = mutableSetOf<File>()
         try {
-            prepare(file)
+            val refs = inputs.mapIndexed { index, input ->
+                val token = UUID.randomUUID().toString()
+                val file = File(queued, "$FILE_PREFIX$token")
+                copyLock.withLock {
+                    check(queued.isDirectory || queued.mkdirs()) { "Could not prepare the shared file" }
+                    check(file.createNewFile()) { "Could not prepare the shared file" }
+                    files += file
+                    preparing += file
+                }
+                prepare(index, file)
+                val name = input.name?.let { "#${Uri.encode(it)}" }.orEmpty()
+                NodeRef(id, "${input.prefix}$token/${input.mime}$name")
+            }
             currentCoroutineContext().ensureActive()
-            enqueue(NodeRef(id, "$prefix$token/$mime"))
+            enqueue(refs)
         } finally {
             withContext(NonCancellable) {
-                copyLock.withLock { preparing -= file }
+                copyLock.withLock { preparing.removeAll(files) }
                 discardFinishedCopies(pending)
             }
         }
@@ -344,6 +371,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         const val SAVED = "saved:"
         const val SUBTITLE = "subtitle:"
         const val IMAGE = "image:"
+        const val CHECKSUM_MANIFEST = "sha256:"
         const val PDF = "pdf:"
         const val PACKAGE = "package:"
         const val FILE_PREFIX = "luna-input-"

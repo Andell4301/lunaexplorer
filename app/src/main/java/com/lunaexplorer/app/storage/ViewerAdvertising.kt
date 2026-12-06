@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import androidx.core.content.IntentCompat
 
 object ViewerAdvertising {
     /** [key] is what `Preferences.openWithLuna` stores; [alias] is the manifest alias name. */
@@ -41,12 +42,34 @@ object ViewerAdvertising {
         advertise(ComponentName(context.packageName, SOUNDS_ALIAS), pickSounds)
     }
 
-    data class ViewRequest(val uri: Uri, val type: String?, val save: Boolean = false)
+    internal sealed interface FileRequest
+    internal data class ViewRequest(val uri: Uri, val type: String?, val save: Boolean = false) : FileRequest
+    internal data class ShareRequest(val uris: List<Uri>, val type: String?) : FileRequest
 
-    fun viewRequestFrom(intent: Intent?): ViewRequest? {
+    internal fun fileRequestFrom(intent: Intent): FileRequest? = when (intent.action) {
+        Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> shareRequestFrom(intent)
+        else -> viewRequestFrom(intent)
+    }
+
+    internal fun viewRequestFrom(intent: Intent?): ViewRequest? {
         if (intent?.action != Intent.ACTION_VIEW) return null
         val uri = intent.data ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri ?: return null
         if (uri.scheme != "content" && uri.scheme != "file") return null
         return ViewRequest(uri, intent.type, save = intent.component?.className == SAVE_ALIAS)
+    }
+
+    private fun shareRequestFrom(intent: Intent): ShareRequest {
+        val multiple = intent.action == Intent.ACTION_SEND_MULTIPLE
+        val extras = try {
+            if (multiple) IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                .orEmpty().filterIsInstance<Uri>()
+            else listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+        } catch (_: RuntimeException) {
+            emptyList()
+        }
+        val uris = extras.ifEmpty {
+            intent.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }.orEmpty()
+        }
+        return ShareRequest(if (multiple) uris.distinct() else uris.take(1), intent.type)
     }
 }

@@ -29,4 +29,23 @@ class ViewerAdvertisingTest {
         assertNull(ViewerAdvertising.viewRequestFrom(Intent(Intent.ACTION_SEND).setDataAndType(uri, "text/plain")))
         assertNull(ViewerAdvertising.viewRequestFrom(Intent(Intent.ACTION_VIEW).setType("text/plain")))
     }
+
+    @Test fun `files shared through clip data retain their order`() {
+        val another = Uri.parse("content://other.app.files/docs/second.txt")
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).setType("text/plain").apply {
+            clipData = ClipData.newRawUri("Files", another).apply {
+                addItem(ClipData.Item(uri))
+                addItem(ClipData.Item("Shared text"))
+            }
+        }
+        assertEquals(ViewerAdvertising.ShareRequest(listOf(another, uri), "text/plain"),
+            ViewerAdvertising.fileRequestFrom(intent))
+    }
+
+    @Test fun `the SEND extra identifies the attachment`() {
+        val intent = Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT, "About the attachment")
+            .putExtra(Intent.EXTRA_STREAM, uri)
+        assertEquals(ViewerAdvertising.ShareRequest(listOf(uri), "text/plain"), ViewerAdvertising.fileRequestFrom(intent))
+    }
 }

@@ -72,18 +72,21 @@ class ViewerAliasManifestTest {
             intent.setPackage(context.packageName), PackageManager.MATCH_DEFAULT_ONLY
         ).map { it.activityInfo.name }
         val pdf = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse("content://sender/attachment.tmp"), "application/pdf")
+        val shares = listOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE).map { Intent(it).setType("image/*") }
         val alarm = Intent(RingtoneManager.ACTION_RINGTONE_PICKER)
             .putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM)
         val viewer = ViewerAdvertising.componentFor(context, ViewerAdvertising.kinds.single { it.key == "documents" })
         val save = "com.lunaexplorer.app.open.SaveAlias"
         assertTrue(viewer.className in targets(pdf))
         assertTrue(save in targets(pdf))
+        for (share in shares) assertEquals(listOf(save), targets(share))
         assertTrue("com.lunaexplorer.app.open.SoundsAlias" in targets(alarm))
         assertTrue(requireNotNull(ViewerAdvertising.viewRequestFrom(
             Intent(pdf).setComponent(ComponentName(context.packageName, save)))).save)
         assertFalse(requireNotNull(ViewerAdvertising.viewRequestFrom(Intent(pdf).setComponent(viewer))).save)
         ViewerAdvertising.apply(context, setOf("documents"), saveFiles = false, pickSounds = false)
         assertEquals(listOf(viewer.className), targets(pdf))
+        for (share in shares) assertTrue(targets(share).isEmpty())
         assertTrue(targets(alarm).isEmpty())
     }
 

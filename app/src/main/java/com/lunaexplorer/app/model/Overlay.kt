@@ -4,7 +4,7 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.ConflictPolicy
 import com.lunaexplorer.core.NodeRef
 
-enum class ViewerKind { IMAGE, PSD, TEXT, CODE, MEDIA, DATABASE, PDF, DOCUMENT, HEX, NONE }
+enum class ViewerKind { IMAGE, PSD, TEXT, CODE, MEDIA, DATABASE, PDF, DOCUMENT, HEX, CHECKSUM_MANIFEST, NONE }
 
 sealed interface Overlay {
     data object Create : Overlay
@@ -39,6 +39,7 @@ sealed interface Overlay {
         override fun toString() = "RemoteVaultLogin"
     }
     data class Properties(val entries: List<Entry>) : Overlay
+    data class CompareFolders(val left: NodeRef, val leftPath: String, val right: NodeRef? = null, val rightPath: String = "") : Overlay
     data class Viewer(val entry: Entry, val kind: ViewerKind, val initialPage: Int = 0) : Overlay
     data class Package(val entry: Entry) : Overlay
     data class Install(val entry: Entry) : Overlay

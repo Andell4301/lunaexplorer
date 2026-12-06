@@ -8,6 +8,7 @@ import com.lunaexplorer.app.model.StoredProcedure
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -18,6 +19,37 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class, qualifiers = "w393dp-h852dp-xhdpi")
 class ProcedureSettingsUiTest : RobolectricBrowserUiTest() {
+    @Test
+    fun previewsStoredAndEditedStepsWithoutRunningThem() {
+        awaitListing()
+        val root = ProcedureLocation(requireNotNull(fixture.graph.local.refFor(fixture.directory.absolutePath)))
+        val source = File(fixture.directory, "beta.txt")
+        val destination = File(fixture.directory, "preview-target")
+        val copy = ProcedureStep(OperationType.COPY, listOf(ProcedureSource(root, "beta.???")),
+            root.copy(children = listOf(destination.name)), createDestination = true)
+        val delete = ProcedureStep(OperationType.DELETE, copy.sources)
+        val procedure = StoredProcedure(name = "Test preview", steps = listOf(copy, delete))
+        runBlocking { fixture.graph.procedures.save(procedure) }
+
+        openSettingsPage("Stored procedures")
+        clickDescription("Preview Test preview")
+        awaitText("To ${destination.absolutePath}")
+        compose.onNodeWithText("Creates missing folders").assertExists()
+        compose.onNodeWithText("2. Delete permanently").assertExists()
+        assertTrue(source.exists())
+        assertFalse(destination.exists())
+        val previewBack = hasContentDescription("Back") and hasAnyAncestor(hasTestTag("procedure-preview"))
+        compose.onNode(previewBack).performClick()
+
+        clickDescription("Edit Test preview")
+        clickDescription("Remove step 1")
+        click("Preview")
+        awaitText(source.absolutePath)
+        assertEquals(procedure, fixture.graph.procedures.procedures.value.single())
+        assertTrue(fixture.graph.database.procedureRuns.value.isEmpty())
+        assertTrue(source.exists())
+    }
+
     @Test
     fun savesAndEditsOrderedActionsWithMultipleSourcesAndASchedule() {
         awaitListing()

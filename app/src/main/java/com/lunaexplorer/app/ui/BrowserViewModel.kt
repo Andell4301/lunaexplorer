@@ -104,12 +104,18 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     val operations = BrowserOperations(graph, viewModelScope, _state, resolver, ::showMessage)
+    private val folderComparison = FolderComparison(graph.providers)
     val procedures = Procedures(graph, viewModelScope, resolver, ::showMessage)
     val transfer = SettingsTransfer(application, graph, viewModelScope, _state, resolver, vault, smb, b2, servers, ::persist,
         ::showMessage, ::setPreferences, ::importVirtualFolders) { refreshAccess() }
     val archives: ArchiveEngine get() = graph.archives
     val tools = StorageTools(application, graph, viewModelScope, resolver, { _state.value.roots },
         delete = { operations.deleteEntries(it, _state.value.recycleBin) }, message = ::showMessage)
+
+    internal suspend fun compareFolders(left: NodeRef, right: NodeRef, includeHidden: Boolean,
+        verifyContents: Boolean): FolderComparisonResult = if (left.isVaultEntry || right.isVaultEntry) {
+        DebugLog.duringVaultOperation { folderComparison.compare(left, right, includeHidden, verifyContents) }
+    } else folderComparison.compare(left, right, includeHidden, verifyContents)
 
     private var resortToken = 0L
 
@@ -888,6 +894,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         }
         if (leaving || state.deleteCheck?.entries?.any { closed(it.ref) } == true) cancelDeleteCheck()
         val closeOverlay = when (val overlay = state.overlay) {
+            is Overlay.CompareFolders -> closed(overlay.left) || overlay.right?.let(::closed) == true
             is Overlay.Viewer -> closed(overlay.entry.ref)
             is Overlay.Properties -> overlay.entries.any { closed(it.ref) }
             is Overlay.Opening -> closed(overlay.entry.ref)
@@ -1620,68 +1627,93 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     private var externalEntry: Entry? = null
     private var externalSource: NodeRef? = null
 
-    fun openExternal(uri: Uri, declaredType: String?, save: Boolean = false) {
+    private fun loadExternal(failureMessage: String, load: suspend () -> Unit) {
         externalOpen?.cancel()
         externalEntry = null
         externalSource = null
         dismissIncomingSave()
         externalOpen = viewModelScope.launch {
             try {
-                val (entry, incoming) = withContext(Dispatchers.IO) {
-                    val ref = graph.incoming.referenceTo(uri, declaredType)
-                    val local = uri.path?.takeIf { !save && uri.scheme == "file" && File(it).canRead() }
-                        ?.let(graph.local::referenceTo)?.takeUnless(graph::closedToApps)
-                    val metadata = if (local != null) graph.providers.provider(local).stat(local)
-                        else graph.incoming.metadata(ref, checkReadable = !save)
-                    metadata to ref
-                }
-                val declared = declaredType?.takeIf { it.contains('/') && !it.endsWith("/*") }
-                val typed = if (declared != null && entry.mimeType == "application/octet-stream") entry.copy(mimeType = declared) else entry
-                externalEntry = typed.takeUnless { it.directory }
-                externalSource = incoming
-                when {
-                    save -> {
-                        require(!typed.directory) { "Choose a file to save" }
-                        requestIncomingSave(typed)
-                    }
-                    packages.isPackage(typed) -> showOverlay(Overlay.Package(typed))
-                    opensAsArchive(typed, graph.archives) -> browseArchive(typed)
-                    else -> when (val kind = viewerFor(typed)) {
-                        ViewerKind.NONE -> showOverlay(Overlay.Opening(typed))
-                        else -> showOverlay(Overlay.Viewer(typed, kind))
-                    }
-                }
+                load()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                showMessage(error.message ?: "Luna could not open this file")
+                currentCoroutineContext().ensureActive()
+                showMessage(error.message ?: failureMessage)
             }
         }
+    }
+
+    fun openExternal(uri: Uri, declaredType: String?, save: Boolean = false) = loadExternal("Luna could not open this file") {
+        val (entry, incoming) = withContext(Dispatchers.IO) {
+            val ref = graph.incoming.referenceTo(uri, declaredType)
+            val local = uri.path?.takeIf { !save && uri.scheme == "file" && File(it).canRead() }
+                ?.let(graph.local::referenceTo)?.takeUnless(graph::closedToApps)
+            val metadata = if (local != null) graph.providers.provider(local).stat(local)
+                else graph.incoming.metadata(ref, checkReadable = !save)
+            metadata to ref
+        }
+        val declared = declaredType?.takeIf { it.contains('/') && !it.endsWith("/*") }
+        val typed = if (declared != null && entry.mimeType == "application/octet-stream") entry.copy(mimeType = declared) else entry
+        externalEntry = typed.takeUnless { it.directory }
+        externalSource = incoming
+        when {
+            save -> {
+                require(!typed.directory) { "Choose a file to save" }
+                requestIncomingSave(typed)
+            }
+            packages.isPackage(typed) -> showOverlay(Overlay.Package(typed))
+            opensAsArchive(typed, graph.archives) -> browseArchive(typed)
+            else -> when (val kind = viewerFor(typed)) {
+                ViewerKind.NONE -> showOverlay(Overlay.Opening(typed))
+                else -> showOverlay(Overlay.Viewer(typed, kind))
+            }
+        }
+    }
+
+    internal fun openShared(uris: List<Uri>, declaredType: String?) = loadExternal("Luna could not open the shared files") {
+        require(uris.isNotEmpty()) { "No shared files" }
+        val entries = withContext(Dispatchers.IO) {
+            uris.map { uri ->
+                val ref = graph.incoming.referenceTo(uri, declaredType)
+                graph.incoming.metadata(ref, checkReadable = false).also { entry ->
+                    require(!entry.directory && entry.mimeType != android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                        "Choose files to save"
+                    }
+                }
+            }
+        }
+        _state.update { it.copy(saveIncoming = entries) }
     }
 
     internal fun canSaveIncoming(entry: Entry): Boolean = entry == externalEntry
 
     internal fun requestIncomingSave(entry: Entry) {
-        if (canSaveIncoming(entry)) _state.update { it.copy(saveIncoming = entry) }
+        if (canSaveIncoming(entry)) _state.update { it.copy(saveIncoming = listOf(entry)) }
     }
 
-    internal fun dismissIncomingSave() { _state.update { it.copy(saveIncoming = null) } }
+    internal fun dismissIncomingSave() { _state.update { it.copy(saveIncoming = emptyList()) } }
 
-    internal suspend fun saveIncoming(entry: Entry, folder: NodeRef, name: String, vaultConfirmed: Boolean) {
-        require(entry == _state.value.saveIncoming && canSaveIncoming(entry)) { "Open the shared file again" }
-        val sourceEntry = entry.copy(ref = requireNotNull(externalSource))
-        validateName(name)
+    internal suspend fun saveIncoming(entries: List<Entry>, folder: NodeRef, names: List<String>, vaultConfirmed: Boolean): String {
+        require(entries.isNotEmpty() && entries == _state.value.saveIncoming && entries.size == names.size) {
+            "Open the shared files again"
+        }
+        names.forEach(::validateName)
+        val sources = entries.zip(names) { entry, name ->
+            entry.copy(ref = if (canSaveIncoming(entry)) requireNotNull(externalSource) else entry.ref, name = name)
+        }
         require(!folder.isVaultEntry || vaultConfirmed) { "Confirm the transfer into the vault" }
         requireNotNull(files.folderForSaving(folder)) { "This folder is read-only" }
         val staging = withContext(Dispatchers.IO) {
             (graph.providers.provider(folder) as? PathAddressable)?.pathOf(folder)?.let(graph.incoming::ownsDirectory) == true
         }
         require(!staging) { "Choose a folder outside Luna’s temporary files" }
-        graph.incoming.withQueuedCopy(sourceEntry, graph.database::pendingSources) { source ->
-            val request = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = folder,
-                name = name, vaultConfirmed = vaultConfirmed)
+        val name = names.singleOrNull()
+        val request = OperationRequest(type = OperationType.COPY, destination = folder, name = name, vaultConfirmed = vaultConfirmed)
+        val title = if (name != null) "Save $name" else "Save ${names.size} files"
+        graph.incoming.withQueuedCopies(sources, graph.database::pendingSources) { staged ->
             try {
-                graph.queue.enqueue(request, "Save $name")
+                graph.queue.enqueue(request.copy(sources = staged), title)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -1689,6 +1721,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 if (graph.database.request(request.id) == null) throw error
             }
         }
+        return request.id
     }
 
     fun setPreferences(preferences: Preferences) {

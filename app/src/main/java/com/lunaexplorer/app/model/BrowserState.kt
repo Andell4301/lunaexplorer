@@ -96,7 +96,7 @@ data class BrowserState(
     val openingArchive: ArchiveOpening? = null,
     val deleteCheck: DeleteCheck? = null,
     val vaultShare: List<Entry>? = null,
-    val saveIncoming: Entry? = null,
+    val saveIncoming: List<Entry> = emptyList(),
     val operations: List<QueueItem> = emptyList(),
 ) {
     val tab: BrowserTab? get() = tabs.find { it.id == activeTabId }

@@ -24,6 +24,7 @@ enum class ExplorerAction(val label: String) {
     PIN_HOME("Pin to home screen"),
     NEW_TAB("New tab"),
     PROPERTIES("Properties"),
+    COMPARE_FOLDERS("Compare folders…"),
     SYSTEM_FILES("Open in system files app"),
     TERMINAL_HERE("Open terminal here"),
     TERMINAL("Terminal"),
@@ -78,7 +79,7 @@ data class ExplorerMenus(val layouts: Map<ExplorerSurface, List<ExplorerAction>>
 }
 
 private val locationActions = listOf(NEW_FOLDER, NEW_FILE, IMPORT_VAULT, FILTER, VIEW_SORT, HIDDEN_FILES,
-    SELECT_ALL, REFRESH, FORWARD, BOOKMARK, PIN_HOME, NEW_TAB, PROPERTIES, SYSTEM_FILES, TERMINAL_HERE, TERMINAL,
+    SELECT_ALL, REFRESH, FORWARD, BOOKMARK, PIN_HOME, NEW_TAB, PROPERTIES, COMPARE_FOLDERS, SYSTEM_FILES, TERMINAL_HERE, TERMINAL,
     VAULT_THUMBNAILS, VAULT_CONFIG, VAULT_SCREENSHOTS, BOOKMARK_VAULT, LOCK_VAULT, GOCRYPTFS_VAULT, CRYPTOMATOR_VAULT)
 
 private val selectionActions = listOf(OPEN, GO_TO_LOCATION, TERMINAL_HERE, COPY, COPY_ARCHIVE_MEMBERS, MOVE,

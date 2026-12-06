@@ -5,6 +5,10 @@ import com.lunaexplorer.app.model.StoredProcedure
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.ProcedureLocation
+import com.lunaexplorer.core.ProcedureMatch
+import com.lunaexplorer.core.ProcedurePreview
+import com.lunaexplorer.core.ProcedureStep
+import com.lunaexplorer.core.ProcedureStepPreview
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.containsProcedurePlaceholder
@@ -26,6 +30,20 @@ class Procedures internal constructor(
 ) {
     val saved = graph.procedures.procedures
     val runs = graph.database.procedureRuns
+    private val previewer = ProcedurePreview(graph.providers)
+
+    suspend fun preview(steps: List<ProcedureStep>): List<ProcedureStepPreview> =
+        withContext(Dispatchers.IO) { previewer.inspect(steps) }
+
+    internal fun previewPath(match: ProcedureMatch): String =
+        previewPath(ProcedureLocation(match.entry.ref), match.parentNames + match.entry.name)
+
+    internal fun previewDestination(row: ProcedureStepPreview): String? = row.destination?.let { location ->
+        previewPath(location, listOfNotNull(row.destinationAnchorName) + location.children)
+    }
+
+    private fun previewPath(location: ProcedureLocation, names: List<String>): String =
+        shownPath(location) ?: names.joinToString("/").ifEmpty { "Selected location" }
 
     suspend fun save(procedure: StoredProcedure) {
         procedure.validate()

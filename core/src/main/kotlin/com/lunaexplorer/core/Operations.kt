@@ -38,6 +38,15 @@ data class ExpectedOperationSource(
 }
 
 @Serializable
+data class FolderCopyTarget(
+    val source: NodeRef,
+    val path: List<String>,
+    val existing: ExpectedOperationSource? = null,
+    val sourceSha256: String? = null,
+    val targetSha256: String? = null,
+)
+
+@Serializable
 data class OperationRequest(
     val id: String = UUID.randomUUID().toString(),
     val type: OperationType,
@@ -59,6 +68,7 @@ data class OperationRequest(
     val retryVaults: Set<String> = emptySet(),
     val expectedReplacement: ExpectedReplacement? = null,
     val expectedSources: List<ExpectedOperationSource> = emptyList(),
+    val folderCopyTargets: List<FolderCopyTarget> = emptyList(),
 )
 
 val OperationRequest.involvesVault: Boolean
@@ -169,6 +179,17 @@ class OperationEngine(
         require(request.expectedReplacement == null || request.type == OperationType.COPY && sources.size == 1 &&
             request.conflictPolicy == ConflictPolicy.REPLACE && request.name != null) { "A guarded replacement requires one file" }
         val expectedSources = request.expectedSources.associateBy { it.ref }
+        val folderCopyTargets = request.folderCopyTargets.associateBy { it.source }
+        if (folderCopyTargets.isNotEmpty()) {
+            require(request.type == OperationType.COPY && request.destination != null && request.name == null &&
+                request.expectedReplacement == null && request.folderCopyTargets.size == sources.size &&
+                sources.all { it in folderCopyTargets && it in expectedSources }) { "Invalid compared file selection" }
+            require(request.folderCopyTargets.distinctBy { it.path }.size == sources.size)
+            request.folderCopyTargets.forEach { target ->
+                require(target.path.isNotEmpty() && target.path.size <= 257)
+                target.path.forEach(::validateName)
+            }
+        }
         onEvent(OperationEvent.Started(request.id, sources.size))
         // DeferredWrites providers read this context element to group the run's writes until flush.
         val run = StorageRun(sourcesContainVaultData = request.sources.any { it.isVaultEntry })
@@ -187,7 +208,7 @@ class OperationEngine(
                         removeAfterFlush = removeAfterFlush, expectedSources = expectedSources)
                     val outcome = try {
                         when (request.type) {
-                            OperationType.COPY, OperationType.MOVE -> session.transfer(requireNotNull(source))
+                            OperationType.COPY, OperationType.MOVE -> requireNotNull(source).let { session.transfer(it, folderCopyTargets[it]) }
                             OperationType.DELETE -> session.delete(requireNotNull(source))
                             OperationType.RENAME -> session.rename(requireNotNull(source))
                             OperationType.CREATE_FOLDER -> session.createFolder()
@@ -284,10 +305,14 @@ class OperationEngine(
             expectedSources[ref]?.requireMatch(provider.stat(ref))
         }
 
-        suspend fun transfer(ref: NodeRef): ItemOutcome {
+        suspend fun transfer(ref: NodeRef, folderCopy: FolderCopyTarget? = null): ItemOutcome {
             val origin = registry.provider(ref)
             val original = selectedSource(origin, ref)
-            val parent = request.destination ?: throw IllegalArgumentException("A destination folder is required")
+            val root = request.destination ?: throw IllegalArgumentException("A destination folder is required")
+            if (folderCopy != null && (original.directory || original.link || original.name != folderCopy.path.last())) {
+                throw StorageException(StorageError.CONFLICT, "The source changed. Compare the folders again.")
+            }
+            val parent = if (folderCopy == null) root else resolveFolderCopyParent(root, folderCopy, create = true)
             val target = registry.provider(parent)
             val targetFolder = target.stat(parent)
             requireDirectory(targetFolder)
@@ -295,7 +320,7 @@ class OperationEngine(
             if (original.directory && parent.provider == ref.provider && origin.isDescendant(parent, ref)) {
                 throw StorageException(StorageError.UNSUPPORTED, "A folder cannot be copied or moved into itself")
             }
-            val wantedName = request.name ?: original.name
+            val wantedName = folderCopy?.path?.last() ?: request.name ?: original.name
             validateName(wantedName)
             val existing = if (destinationChildren != null) {
                 destinationChildren.firstOrNull { target.namesEqual(it.name, wantedName) }
@@ -303,6 +328,7 @@ class OperationEngine(
                 target.child(parent, wantedName)
             }
             val expected = request.expectedReplacement
+            if (folderCopy != null) checkFolderCopyTarget(folderCopy, existing)
             if (expected != null) {
                 if (original.directory) throw StorageException(StorageError.UNSUPPORTED, "Folders cannot replace a file")
                 requireExpectedReplacement(existing, expected)
@@ -312,7 +338,8 @@ class OperationEngine(
                 if (request.type == OperationType.MOVE) requireDeletableTree(origin, original, mutableSetOf(), overwrite = request.overwriteSource)
                 return mergeInto(origin, original, target, existing.ref)
             }
-            val finalName = resolveName(target, parent, wantedName, existing, original.directory) ?: return skipped(ref)
+            val finalName = if (folderCopy != null) wantedName
+                else resolveName(target, parent, wantedName, existing, original.directory) ?: return skipped(ref)
             val replace = if (existing != null && finalName == wantedName) existing else null
             if (replace?.ref == ref) throw StorageException(StorageError.UNSUPPORTED, "The source and destination are the same item")
             if (replace != null) requireSafeReplacement(targetFolder, replace, original.directory)
@@ -341,17 +368,43 @@ class OperationEngine(
             val created = createDestination(target, parent, targetFolder, original, finalName, replace)
             copyTree(origin, original, target, created, 0)
             validateSourceTree(origin, verifyContent = false)
+            folderCopy?.sourceSha256?.let { compared ->
+                if (manifest.single().hash?.digest?.toHexString() != compared) {
+                    throw StorageException(StorageError.CONFLICT, "The source changed. Compare the folders again.")
+                }
+            }
             journal(JournalPhase.VERIFIED, message = "All copied bytes were reread and SHA-256 verified")
             currentCoroutineContext().ensureActive()
-            val committed = if (inPlaceName != null) target.stat(created.ref) else {
+            val committed = if (inPlaceName != null) {
+                if (folderCopy != null) {
+                    if (resolveFolderCopyParent(root, folderCopy, create = false) != parent) failChangedComparisonTarget()
+                    val visible = target.child(parent, finalName)
+                    if (visible?.ref != created.ref || visible.directory || visible.link || visible.name != finalName) {
+                        failChangedComparisonTarget()
+                    }
+                }
+                target.stat(created.ref)
+            } else {
                 journal(JournalPhase.COMMITTING, message = "Publishing as $finalName")
                 registry.protectVaultBacking(parent)
                 replace?.let { registry.protectVaultBacking(it.ref) }
-                val verifiedReplace = if (expected == null) replace else {
-                    val previous = requireExpectedReplacement(target.child(parent, finalName), expected)
-                    val digest = hash(target, previous.ref, expected.bytes)
-                    if (digest.size != expected.bytes || digest.digest.toHexString() != expected.sha256) failChangedReplacement()
-                    requireExpectedReplacement(target.child(parent, finalName), expected)
+                val verifiedReplace = when {
+                    folderCopy != null -> {
+                        if (resolveFolderCopyParent(root, folderCopy, create = false) != parent) failChangedComparisonTarget()
+                        val current = checkFolderCopyTarget(folderCopy, target.child(parent, finalName))
+                        val compared = folderCopy.targetSha256
+                        if (compared == null) current else {
+                            if (current == null || hash(target, current.ref).digest.toHexString() != compared) failChangedComparisonTarget()
+                            checkFolderCopyTarget(folderCopy, target.child(parent, finalName))
+                        }
+                    }
+                    expected != null -> {
+                        val previous = requireExpectedReplacement(target.child(parent, finalName), expected)
+                        val digest = hash(target, previous.ref, expected.bytes)
+                        if (digest.size != expected.bytes || digest.digest.toHexString() != expected.sha256) failChangedReplacement()
+                        requireExpectedReplacement(target.child(parent, finalName), expected)
+                    }
+                    else -> replace
                 }
                 try {
                     target.commit(created.ref, parent, finalName, verifiedReplace) { retained, message ->
@@ -386,6 +439,44 @@ class OperationEngine(
             return ItemOutcome(ref, committed.ref, ItemStatus.SUCCESS,
                 "${if (request.type == OperationType.MOVE) "Moved" else "Copied"} ${original.name}",
                 artifacts = retainedByCommit.toList())
+        }
+
+        private suspend fun resolveFolderCopyParent(root: NodeRef, copy: FolderCopyTarget, create: Boolean): NodeRef {
+            val target = registry.provider(root)
+            var folder = target.stat(root)
+            if (!folder.directory || folder.link) failChangedComparisonTarget()
+            for (name in copy.path.dropLast(1)) {
+                currentCoroutineContext().ensureActive()
+                val child = target.child(folder.ref, name)
+                folder = if (child != null) {
+                    if (!child.directory || child.link || child.name != name) failChangedComparisonTarget()
+                    child
+                } else {
+                    if (!create || copy.existing != null) failChangedComparisonTarget()
+                    val authoritative = target.stat(folder.ref)
+                    requireDirectory(authoritative)
+                    if (authoritative.link) failChangedComparisonTarget()
+                    requireCapability(authoritative, Capability.CREATE)
+                    registry.protectVaultBacking(folder.ref)
+                    journal(JournalPhase.COMMITTING, null, "Creating folder $name")
+                    val made = target.create(folder.ref, name, directory = true)
+                    journal(JournalPhase.PUBLISHED, made.ref, "Created folder $name")
+                    emit(OperationEvent.ItemFinished(request.id, ItemOutcome(null, made.ref, ItemStatus.SUCCESS, "Created folder $name")))
+                    made
+                }
+            }
+            registry.protectVaultBacking(folder.ref)
+            return folder.ref
+        }
+
+        private fun checkFolderCopyTarget(copy: FolderCopyTarget, entry: Entry?): Entry? {
+            val expected = copy.existing
+            if (expected == null) {
+                if (entry != null) failChangedComparisonTarget()
+            } else if (entry == null || entry.name != copy.path.last() || entry.directory || entry.link || !expected.matches(entry)) {
+                failChangedComparisonTarget()
+            }
+            return entry
         }
 
         // Probe the created item's rename support; MTP folders can create children that cannot be renamed.
@@ -1012,6 +1103,9 @@ class OperationEngine(
 
     private fun failChangedReplacement(): Nothing = throw StorageException(StorageError.CONFLICT,
         "The original file changed while it was open. Save a copy or reopen it.")
+
+    private fun failChangedComparisonTarget(): Nothing =
+        throw StorageException(StorageError.CONFLICT, "The destination changed. Compare the folders again.")
 
     private suspend fun hash(provider: StorageProvider, ref: NodeRef, limit: Long = Long.MAX_VALUE): Hash {
         val digest = MessageDigest.getInstance("SHA-256")

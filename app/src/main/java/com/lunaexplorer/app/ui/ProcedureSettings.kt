@@ -46,6 +46,7 @@ internal fun ProcedureSettings(
     var history by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<StoredProcedure?>(null) }
     var deleting by remember { mutableStateOf<StoredProcedure?>(null) }
+    var previewing by remember { mutableStateOf<StoredProcedure?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     DisposableEffect(Unit) { onDispose { onBackChanged(null) } }
@@ -98,6 +99,8 @@ internal fun ProcedureSettings(
                     }
                     TextButton(onClick = { editing = procedure },
                         modifier = Modifier.semantics { contentDescription = "Edit ${procedure.name}" }) { Text("Edit") }
+                    TextButton(onClick = { previewing = procedure },
+                        modifier = Modifier.semantics { contentDescription = "Preview ${procedure.name}" }) { Text("Preview") }
                     TextButton(onClick = { history = if (history == procedure.id) null else procedure.id },
                         modifier = Modifier.semantics { contentDescription = "History ${procedure.name}" }) { Text("History") }
                 }
@@ -119,6 +122,7 @@ internal fun ProcedureSettings(
             }
         }
     }
+    previewing?.let { ProcedurePreviewDialog(it.steps, procedures) { previewing = null } }
     deleting?.let { procedure ->
         AlertDialog(
             onDismissRequest = { deleting = null },
@@ -182,6 +186,7 @@ private fun ProcedureEditor(
     var notifyOnFailure by remember { mutableStateOf(original.notifyOnFailure) }
     var stepIndex by remember { mutableStateOf<Int?>(null) }
     var clonedStep by remember { mutableStateOf<ProcedureStep?>(null) }
+    var previewing by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     var failureStep by remember { mutableStateOf<String?>(null) }
@@ -266,11 +271,15 @@ private fun ProcedureEditor(
             }
         }
     }
-    OutlinedButton(onClick = { stepIndex = steps.size }, modifier = Modifier.padding(top = 12.dp)) {
-        Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
-        Spacer(Modifier.width(8.dp))
-        Text("Add step")
+    FlowRow(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { stepIndex = steps.size }) {
+            Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Add step")
+        }
+        OutlinedButton(enabled = !busy && steps.isNotEmpty(), onClick = { previewing = true }) { Text("Preview") }
     }
+    if (previewing) ProcedurePreviewDialog(steps, procedures) { previewing = false }
     HorizontalDivider(Modifier.padding(vertical = 12.dp))
     ProcedureScheduleEditor(schedule, onChange = { schedule = it }, onValid = { scheduleValid = it })
     HorizontalDivider(Modifier.padding(vertical = 12.dp))
@@ -786,12 +795,12 @@ private fun ProcedureStepSummary(step: ProcedureStep, procedures: Procedures) {
         color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
-private fun stepTitle(step: ProcedureStep): String {
+internal fun stepTitle(step: ProcedureStep): String {
     val action = if (step.control == ProcedureControl.STOP) "Stop procedure" else operationLabel(step.type)
     return if (step.label.isEmpty()) action else "${step.label} · $action"
 }
 
-private fun conditionSummary(step: ProcedureStep, steps: List<ProcedureStep>): String = "When " +
+internal fun conditionSummary(step: ProcedureStep, steps: List<ProcedureStep>): String = "When " +
     step.conditions.joinToString(if (step.conditionMatch == ProcedureConditionMatch.ALL) " and " else " or ") { condition ->
         "step ${steps.indexOfFirst { it.id == condition.stepId } + 1}: ${conditionLabel(condition.test).lowercase()}"
     }

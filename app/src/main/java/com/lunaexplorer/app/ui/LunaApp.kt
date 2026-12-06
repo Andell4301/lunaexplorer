@@ -424,6 +424,7 @@ private fun LunaScaffold(
             }
         }
         Overlay.Delete -> DeleteDialog(state, viewModel, dismiss)
+        is Overlay.CompareFolders -> FolderComparisonDialog(overlay, viewModel, state.preferences.showHidden, dismiss)
         Overlay.NewFile -> NameDialog("New file", "File name", "Create",
             presets = DOT_FILES, onDismiss = dismiss) {
             viewModel.files.createTextFile(it); dismiss()
@@ -519,8 +520,10 @@ private fun LunaScaffold(
         is Overlay.ArchivePassword -> ArchivePasswordDialog(overlay.title, overlay.error, overlay.verifying,
             onUnlock = viewModel::unlockArchive, onDismiss = viewModel::dismissArchivePassword)
     }
-    state.saveIncoming?.let { entry ->
-        key(entry) { IncomingSaveDialog(entry, viewModel, state.preferences.showHidden, state.session.skipVaultTransferWarning) }
+    if (state.saveIncoming.isNotEmpty()) {
+        key(state.saveIncoming) {
+            IncomingSaveDialog(state.saveIncoming, viewModel, state.preferences.showHidden, state.session.skipVaultTransferWarning)
+        }
     }
     val pendingVault by viewModel.operations.vaultPrompt.collectAsStateWithLifecycle()
     pendingVault?.let { VaultOperationDialog(it, state, viewModel.operations) }

@@ -139,9 +139,12 @@ class AppGraph(
     internal val clipFiles = ClipFiles(File(application.filesDir, "video-clips"), probe)
     internal val vaultSubtitleInputs = VaultSubtitleInputs { it in fileVaults.unlocked.value }
     internal val vaultImageInputs = MemoryOperationInputs("${VAULT_PROVIDER_PREFIX}image-inputs", "Image") { it in fileVaults.unlocked.value }
+    internal val vaultChecksumInputs = MemoryOperationInputs("${VAULT_PROVIDER_PREFIX}checksum-inputs", "Checksum manifest") {
+        it in fileVaults.unlocked.value
+    }
     internal val settingsExportInputs = MemoryOperationInputs("settings-export-inputs", "Settings")
     val providers: ProviderRegistry = ProviderRegistry(listOf(assistedLocal, saf, insideArchives, smb, b2, ftp, sftp, incoming,
-        clipFiles.provider, vaultSubtitleInputs, vaultImageInputs, settingsExportInputs))
+        clipFiles.provider, vaultSubtitleInputs, vaultImageInputs, vaultChecksumInputs, settingsExportInputs))
     internal val virtualIndex = VirtualFolderIndex(application, providers)
     @Volatile internal var virtualSourceProviders = emptySet<String>()
     internal val virtualFolderChanges = Channel<Set<NodeRef>>(Channel.UNLIMITED)
@@ -155,6 +158,7 @@ class AppGraph(
         incoming.discardFinishedCopies(database::pendingSources)
         vaultSubtitleInputs.discardFinished(database::pendingSources)
         vaultImageInputs.discardFinished(database::pendingSources)
+        vaultChecksumInputs.discardFinished(database::pendingSources)
         settingsExportInputs.discardFinished(database::pendingSources)
     }
     internal val vaultShares = VaultShares(application, providers, withinVaultDeadline = { fileVaults.withinAccessDeadline() })
@@ -164,6 +168,7 @@ class AppGraph(
         virtualIndex.lockVault(id)
         vaultSubtitleInputs.revoke(id)
         vaultImageInputs.revoke(id)
+        vaultChecksumInputs.revoke(id)
         queue.closeVault(id)
     }, VaultNotifications(application)::post,
         alarm = VaultTimeoutAlarm(application), clearThumbnails = { thumbnails.clearVaultThumbnails(it) })
