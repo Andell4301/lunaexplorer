@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.ui
 
+import android.content.ComponentName
 import androidx.compose.ui.test.*
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.model.Overlay
@@ -11,6 +12,7 @@ import androidx.work.impl.WorkManagerImpl
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.storage.pdfworker.PdfWorkerService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.android.asCoroutineDispatcher
@@ -48,6 +50,8 @@ internal class RobolectricBrowserRuntime {
     private val executor = TrackedExecutor()
     fun prepare(application: LunaApplication) {
         this.application = application
+        // Robolectric cannot open the PDF worker's socketpair.
+        shadowOf(application).declareComponentUnbindable(ComponentName(application, PdfWorkerService::class.java))
         // Dispatchers.Main caches its Handler; each Robolectric test gets a fresh main looper.
         Dispatchers.setMain(Handler(Looper.getMainLooper()).asCoroutineDispatcher())
         WorkManagerTestInitHelper.initializeTestWorkManager(application,

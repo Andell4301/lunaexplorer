@@ -119,9 +119,9 @@ class RingtonePickerActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (intent.action != RingtoneManager.ACTION_RINGTONE_PICKER) { finish(); return }
-        appScreenLock = AppScreenLock(this, overview)
         val app = application as LunaApplication
-        val lockSetting = app.graph.appScreenLockEnabled
+        appScreenLock = AppScreenLock(this, overview, app.graph.appScreenLockGrace)
+        val lockSetting = app.graph.appScreenLockSettings
         lifecycleScope.launch { lockSetting.filterNotNull().collect(appScreenLock::configure) }
         val request = SoundPickerRequest(intent)
         val usage = when (request.type) {
@@ -143,7 +143,7 @@ class RingtonePickerActivity : FragmentActivity() {
                     val saved = withContext(Dispatchers.IO) { app.graph.database.loadSession() }
                     if (saved != null) preferences = saved.preferences
                 } catch (_: Exception) { ensureActive() }
-                lockSetting.compareAndSet(null, preferences.appScreenLock)
+                lockSetting.compareAndSet(null, preferences.appScreenLockSettings)
                 app.configureStartupEmojiFont(preferences.requestEmojiFontOnStartup)
             }
             if (!appScreenLock.hasOpened) return@setContent
@@ -216,6 +216,10 @@ class RingtonePickerActivity : FragmentActivity() {
                                     .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/*", "application/ogg")))
                             } catch (_: ActivityNotFoundException) { error = "Could not open the Android file picker" }
                         }) { Text("Browse files…") }
+                        Text("Files chosen with Browse files may fail in apps that require system sounds.",
+                            Modifier.padding(bottom = 10.dp), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        HorizontalDivider()
                         val options = choices
                         if (options == null && customUri == null) {
                             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { CircularProgressIndicator() }

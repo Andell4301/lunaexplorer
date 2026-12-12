@@ -58,17 +58,34 @@ internal class PdfViewportState(
         private set
     private var gap = 8f
     private var fitted by mutableStateOf(emptyList<Size>())
+    private val overflowWidths = mutableStateMapOf<Int, Int>()
     private var starts = DoubleArray(0)
     private val vertical get() = direction == PdfDirection.VERTICAL
     private val continuous get() = layout == PdfPageLayout.CONTINUOUS
     private val contentWidth: Double get() = if (continuous) {
-        if (vertical) viewport.width.toDouble() else starts.lastOrNull() ?: 0.0
+        if (vertical) {
+            val widest = if (overflowWidths.isEmpty()) 0f else visiblePages().maxOfOrNull { documentBounds(it).right } ?: 0f
+            maxOf(viewport.width.toFloat(), widest).toDouble()
+        } else starts.lastOrNull() ?: 0.0
     } else fitted.getOrNull(page)?.width?.toDouble() ?: 0.0
     private val contentHeight: Double get() = if (continuous) {
         if (vertical) starts.lastOrNull() ?: 0.0 else viewport.height.toDouble()
     } else fitted.getOrNull(page)?.height?.toDouble() ?: 0.0
     private val originX get() = ((viewport.width - contentWidth * zoom) / 2).coerceAtLeast(0.0)
     private val originY get() = ((viewport.height - contentHeight * zoom) / 2).coerceAtLeast(0.0)
+
+    fun showPageOverflow(index: Int, width: Int) {
+        val pageSize = pageSizes.getOrNull(index) ?: return
+        if (!vertical || !continuous || width <= pageSize.width || overflowWidths[index] == width) return
+        overflowWidths[index] = width
+        boundScroll()
+    }
+
+    fun sourceSize(index: Int): IntSize {
+        val size = pageSizes[index]
+        val width = overflowWidths[index] ?: return size
+        return IntSize(width, size.height)
+    }
 
     fun updateViewport(size: IntSize, pageGap: Float = gap) {
         if (viewport == size && gap == pageGap) return
@@ -108,7 +125,8 @@ internal class PdfViewportState(
     }
 
     fun revealMatch(index: Int, bounds: Rect) {
-        val points = pageSizes.getOrNull(index) ?: return
+        if (index !in pageSizes.indices) return
+        val points = sourceSize(index)
         motionGeneration++
         page = index
         if (fitted.isEmpty()) return
@@ -138,6 +156,7 @@ internal class PdfViewportState(
         motionGeneration++
         if (horizontal) scrollX = (contentWidth * zoom - viewport.width).coerceAtLeast(0.0) * fraction.coerceIn(0f, 1f)
         else scrollY = (contentHeight * zoom - viewport.height).coerceAtLeast(0.0) * fraction.coerceIn(0f, 1f)
+        boundScroll()
         updatePage()
     }
 
@@ -174,8 +193,8 @@ internal class PdfViewportState(
     }
 
     private fun boundScroll() {
-        scrollX = scrollX.coerceIn(0.0, (contentWidth * zoom - viewport.width).coerceAtLeast(0.0))
         scrollY = scrollY.coerceIn(0.0, (contentHeight * zoom - viewport.height).coerceAtLeast(0.0))
+        scrollX = scrollX.coerceIn(0.0, (contentWidth * zoom - viewport.width).coerceAtLeast(0.0))
     }
 
     private fun updatePage() {
@@ -196,16 +215,17 @@ internal class PdfViewportState(
     }
 
     private fun documentBounds(index: Int): Rect {
-        val size = fitted.getOrNull(index) ?: return Rect.Zero
-        val x = if (!continuous) 0f else if (vertical) (viewport.width - size.width) / 2 else starts[index].toFloat()
-        val y = if (!continuous) 0f else if (vertical) starts[index].toFloat() else (viewport.height - size.height) / 2
-        return Rect(Offset(x, y), size)
+        val base = fitted.getOrNull(index) ?: return Rect.Zero
+        val x = if (!continuous) 0f else if (vertical) (viewport.width - base.width) / 2 else starts[index].toFloat()
+        val y = if (!continuous) 0f else if (vertical) starts[index].toFloat() else (viewport.height - base.height) / 2
+        return Rect(Offset(x, y), fittedWithOverflow(index, base))
     }
 
     fun bounds(index: Int): Rect {
-        val size = fitted.getOrNull(index) ?: return Rect.Zero
-        val x = if (!continuous) 0.0 else if (vertical) (viewport.width - size.width) / 2.0 else starts[index]
-        val y = if (!continuous) 0.0 else if (vertical) starts[index] else (viewport.height - size.height) / 2.0
+        val base = fitted.getOrNull(index) ?: return Rect.Zero
+        val size = fittedWithOverflow(index, base)
+        val x = if (!continuous) 0.0 else if (vertical) (viewport.width - base.width) / 2.0 else starts[index]
+        val y = if (!continuous) 0.0 else if (vertical) starts[index] else (viewport.height - base.height) / 2.0
         return Rect(Offset((originX + x * zoom - scrollX).toFloat(), (originY + y * zoom - scrollY).toFloat()),
             Size(size.width * zoom, size.height * zoom))
     }
@@ -218,9 +238,17 @@ internal class PdfViewportState(
         return (pageAt(start)..pageAt(end)).toList()
     }
 
-    fun fittedSize(index: Int): IntSize = fitted.getOrNull(index)?.let {
-        IntSize(it.width.roundToInt().coerceAtLeast(1), it.height.roundToInt().coerceAtLeast(1))
+    private fun fittedWithOverflow(index: Int, base: Size): Size {
+        val width = overflowWidths[index] ?: return base
+        return Size((base.width * width / pageSizes[index].width).coerceAtMost(16_000f), base.height)
+    }
+
+    fun fittedSize(index: Int): IntSize = fitted.getOrNull(index)?.let { base ->
+        val size = fittedWithOverflow(index, base)
+        IntSize(size.width.roundToInt().coerceAtLeast(1), size.height.roundToInt().coerceAtLeast(1))
     } ?: IntSize.Zero
+
+    fun fittedPageWidth(index: Int): Float = fitted.getOrNull(index)?.width ?: 0f
 
     fun imageViewport(index: Int): ZoomImageViewport = ZoomImageViewport(bounds(index), viewport)
 

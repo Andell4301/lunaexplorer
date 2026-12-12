@@ -106,7 +106,13 @@ internal abstract class RemoteVaultStore(private val stagingDirectory: File, tra
         }
     }
 
-    override fun read(path: String, offset: Long, length: Long?, expectedVersion: String?): InputStream {
+    override fun readWhole(path: String, size: Long, expectedVersion: String?): InputStream =
+        download(path, 0L, null, expectedVersion, size)
+
+    override fun read(path: String, offset: Long, length: Long?, expectedVersion: String?): InputStream =
+        download(path, offset, length, expectedVersion, null)
+
+    private fun download(path: String, offset: Long, length: Long?, expectedVersion: String?, wholeSize: Long?): InputStream {
         require(path.isNotEmpty() && offset >= 0 && (length == null || length >= 0))
         if (length == 0L) return ByteArrayInputStream(byteArrayOf())
         val range = offset > 0 || length != null
@@ -129,6 +135,7 @@ internal abstract class RemoteVaultStore(private val stagingDirectory: File, tra
                 throw StorageException(StorageError.CONFLICT, "Vault file changed")
             val body = lease.response.body!!
             val contentLength = body.contentLength()
+            if (wholeSize != null && contentLength != wholeSize) throw IOException("Vault file size changed")
             var remaining = contentLength
             if (range) {
                 val match = RANGE.matchEntire(lease.response.header("Content-Range").orEmpty())

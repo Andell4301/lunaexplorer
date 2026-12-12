@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
+import android.os.Process
 import android.webkit.WebView
 import androidx.annotation.MainThread
 import androidx.emoji2.text.EmojiCompatInitializer
@@ -47,6 +48,7 @@ class LunaApplication : Application() {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun onCreate() {
         super.onCreate()
+        if (if (Build.VERSION.SDK_INT >= 28) Process.isIsolated() else Process.myUid() != applicationInfo.uid) return
         MediaLog.setLogLevel(MediaLog.LOG_LEVEL_OFF)
         // Install logging before creating providers or their libraries.
         DebugLog.install(this)

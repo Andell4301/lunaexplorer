@@ -66,7 +66,7 @@ class BrowserFilesImageSaveTest {
                 }
                 val entry = requireNotNull(graph.local.child(parent, file.name))
                 val files = harness.viewModel.files
-                files.withPsdDocument(entry) { _, _, verifyUnchanged ->
+                files.withPsdDocument(entry) { _, _, verifyUnchanged, _ ->
                     files.saveEditedPhoto(entry, parent, "edited.psd", "image/vnd.adobe.photoshop", confirmed = false) { output, _ ->
                         verifyUnchanged()
                         output.write(1)

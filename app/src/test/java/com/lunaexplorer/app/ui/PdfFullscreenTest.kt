@@ -8,6 +8,7 @@ import android.graphics.pdf.content.PdfPageTextContent
 import android.os.ParcelFileDescriptor
 import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -48,8 +49,10 @@ class PdfFullscreenTest {
             harness.graph.local.stat(requireNotNull(harness.graph.local.referenceTo(File(harness.directory, "manual.pdf").path)))
         }
         compose.setContent {
-            MaterialTheme {
-                if (shown) ViewerScreen(entry, ViewerKind.PDF, harness.viewModel) { shown = false }
+            CompositionLocalProvider(LocalOpenPdf provides { _, descriptor -> PdfReadingFile(descriptor) }) {
+                MaterialTheme {
+                    if (shown) ViewerScreen(entry, ViewerKind.PDF, harness.viewModel) { shown = false }
+                }
             }
         }
         awaitPage(1)

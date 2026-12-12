@@ -26,6 +26,7 @@ internal interface CryptomatorStore : AutoCloseable {
     }
     fun stat(path: String): CipherEntry?
     fun read(path: String, offset: Long = 0, length: Long? = null, expectedVersion: String? = null): InputStream
+    fun readWhole(path: String, size: Long, expectedVersion: String?): InputStream = read(path, 0L, size, expectedVersion)
     fun mkdir(path: String)
     fun write(path: String, replace: Boolean, expectedVersion: String? = null): VaultOutputStream
     fun writeCreated(path: String, expectedVersion: String?, initialCiphertext: ByteArray): VaultOutputStream {

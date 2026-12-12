@@ -59,6 +59,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -118,6 +119,7 @@ internal fun parseClipTime(text: String): Long? {
 
 private data class ClipSaveRequest(val name: String, val start: Long, val end: Long, val burn: Boolean)
 private data class QueuedVideoClip(val id: String, val name: String, val destination: String)
+private data class ClipOverwrite(val folder: Entry, val destination: String, val clip: ClipSaveRequest)
 
 @Composable
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -131,6 +133,7 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
     val browserState by viewModel.state.collectAsStateWithLifecycle()
     val selection = remember(player) { player.clipSelection() }
     var pending by remember { mutableStateOf<ClipSaveRequest?>(null) }
+    var overwrite by remember { mutableStateOf<ClipOverwrite?>(null) }
     var vaultSave by remember { mutableStateOf<(() -> Unit)?>(null) }
     var savingTo by remember { mutableStateOf<String?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
@@ -159,7 +162,7 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
     val close = { job?.cancel(); frameJob?.cancel(); player.pause(); onDismiss() }
     BackHandler(onBack = close)
 
-    fun save(folder: Entry, destination: String, clip: ClipSaveRequest, vaultConfirmed: Boolean) {
+    fun save(folder: Entry, destination: String, clip: ClipSaveRequest, vaultConfirmed: Boolean, overwriteOriginal: Boolean = false) {
         player.pause()
         frameJob?.cancel()
         failure = null
@@ -168,12 +171,16 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
         val request = scope.launch(start = CoroutineStart.LAZY) {
             var owned: File? = null
             try {
+                val replacement = if (overwriteOriginal) {
+                    exportProgress = VideoClipProgress(VideoClipPhase.CHECKING_ORIGINAL)
+                    viewModel.files.captureOriginalReplacement(entry)
+                } else null
                 val output = viewModel.files.createClipFile()
                 owned = output
                 exportVideoClip(context, player.source,
                     VideoClipRequest(clip.start, clip.end, clip.burn, selection), output) { exportProgress = it }
                 exportProgress = null
-                val operationId = viewModel.files.saveClip(output, folder.ref, clip.name, vaultConfirmed)
+                val operationId = viewModel.files.saveClip(output, folder.ref, clip.name, vaultConfirmed, replacement)
                 owned = null
                 queued = QueuedVideoClip(operationId, clip.name, destination)
             } catch (cancelled: CancellationException) {
@@ -248,13 +255,37 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
         }
     }
     val choosing = pending
-    if (choosing != null) FolderDestinationChooser(viewModel, browserState.preferences.showHidden,
-        onDismiss = { pending = null }, onChoose = { folder, path ->
-            pending = null
-            val vault = folder.ref.isVaultEntry
-            val render = { save(folder, path, choosing, vaultConfirmed = vault) }
-            if (vault && !viewModel.state.value.session.skipVaultTransferWarning) vaultSave = render else render()
-        })
+    if (choosing != null && overwrite == null) {
+        val sameFolder = rememberSameDestinationFolder(viewModel, listOf(entry.ref))
+        val originalFolder by produceState<Entry?>(null, entry) {
+            value = if (entry.name.substringAfterLast('.', "").lowercase(Locale.ROOT) in setOf("mp4", "m4v")) {
+                viewModel.files.originalReplacementFolder(entry)
+            } else null
+        }
+        FolderDestinationChooser(viewModel, browserState.preferences.showHidden, onDismiss = { pending = null },
+            sameFolder = sameFolder, onOverwrite = originalFolder?.let { folder ->
+                {
+                    val path = sameFolder?.takeIf { it.ref == folder.ref }?.crumbs?.joinToString(" / ") { it.name } ?: folder.name
+                    overwrite = ClipOverwrite(folder, path, choosing.copy(name = entry.name))
+                }
+            },
+            onChoose = { folder, path ->
+                pending = null
+                val vault = folder.ref.isVaultEntry
+                val render = { save(folder, path, choosing, vaultConfirmed = vault) }
+                if (vault && !viewModel.state.value.session.skipVaultTransferWarning) vaultSave = render else render()
+            })
+    }
+    overwrite?.let { replacing ->
+        AlertDialog(onDismissRequest = { overwrite = null }, title = { Text("Overwrite original?") },
+            text = { Text(replacing.clip.name) },
+            confirmButton = { TextButton(onClick = {
+                pending = null
+                overwrite = null
+                save(replacing.folder, replacing.destination, replacing.clip, vaultConfirmed = false, overwriteOriginal = true)
+            }) { Text("Overwrite") } },
+            dismissButton = { TextButton(onClick = { overwrite = null }) { Text("Cancel") } })
+    }
     vaultSave?.let { render ->
         var skip by remember { mutableStateOf(false) }
         AlertDialog(onDismissRequest = { vaultSave = null }, title = { Text("Transfer into vault?") },
@@ -424,6 +455,7 @@ internal fun VideoClipEditor(
                     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(if (stepping) "Reading frames…" else when (exportProgress?.phase) {
+                                VideoClipPhase.CHECKING_ORIGINAL -> "Checking original…"
                                 VideoClipPhase.READING_SUBTITLES -> "Reading subtitles…"
                                 VideoClipPhase.RENDERING -> "Rendering clip…"
                                 null -> "Saving clip…"

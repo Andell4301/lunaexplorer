@@ -75,6 +75,33 @@ class PictureInPictureControllerTest {
         assertEquals(1, pip.entered)
     }
 
+    @Test fun `locking before the pinned window appears keeps the transition only until Android responds`() {
+        val (activity, pip) = started()
+        shadowOf(activity.packageManager).setSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE, true)
+        controller!!.pause().resume()
+        pip.arm(video())
+        pip.leaving()
+        assertTrue(pip.entering)
+        modeChanged(activity, true)
+        assertTrue(pip.active)
+        assertFalse(pip.entering)
+        modeChanged(activity, false)
+        pip.arm(video(autoEnter = false))
+        assertTrue(pip.enter())
+        assertTrue(pip.entering)
+        controller!!.pause().stop()
+        assertFalse(pip.entering)
+    }
+
+    @Test fun `a missing mode callback cannot grant lasting playback access`() {
+        val (_, pip) = started()
+        pip.arm(video(autoEnter = false))
+        assertTrue(pip.enter())
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(3))
+        assertFalse(pip.entering)
+        assertFalse(pip.active)
+    }
+
     @Test fun `leaving a paused video does not enter it`() {
         val (_, pip) = started()
         pip.arm(video(playing = false))

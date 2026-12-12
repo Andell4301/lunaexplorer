@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpsConfigurator
 import com.sun.net.httpserver.HttpsParameters
 import com.sun.net.httpserver.HttpsServer
+import java.io.File
 import java.math.BigInteger
 import java.net.InetSocketAddress
 import java.security.KeyPair
@@ -85,9 +86,14 @@ internal class WebDavTlsServer(identity: WebDavTlsIdentity = WebDavTlsIdentity()
     override fun close() = server.stop(0)
 }
 
-internal fun serveWebDavVault(identity: WebDavTlsIdentity, port: Int = 0, password: String = "server-secret"): WebDavTlsServer {
+internal fun serveWebDavVault(identity: WebDavTlsIdentity, port: Int = 0, password: String = "server-secret",
+    directory: File? = null): WebDavTlsServer {
     val files = mutableMapOf<String, ByteArray>()
-    ZipInputStream(requireNotNull(WebDavTlsServer::class.java.getResourceAsStream("/cryptomator/cryptofs-2.8.0.zip"))).use { zip ->
+    if (directory != null) {
+        for (file in directory.walkTopDown().filter { it.isFile }) {
+            files["/vault/${file.relativeTo(directory).invariantSeparatorsPath}"] = file.readBytes()
+        }
+    } else ZipInputStream(requireNotNull(WebDavTlsServer::class.java.getResourceAsStream("/cryptomator/cryptofs-2.8.0.zip"))).use { zip ->
         while (true) {
             val entry = zip.nextEntry ?: break
             files["/vault/${entry.name}"] = zip.readBytes()

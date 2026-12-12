@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.ui
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
 import android.util.Size
@@ -14,6 +15,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.io.ByteArrayOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -92,6 +94,66 @@ class PhotoEditsTest {
         val tile = source.renderRegion(edits, Rect(12, 22, 29, 39), sample = 1) {}
         assertEquals(Color.RED, tile.getPixel(8, 8))
         assertEquals(Color.BLACK, tile.getPixel(0, 0))
+    }
+
+    @Test fun `eraser exposes the photo under part of a stroke and allows drawing again`() {
+        val input = Bitmap.createBitmap(120, 80, Bitmap.Config.ARGB_8888).apply { eraseColor(0x800000ff.toInt()) }
+        val base = PhotoStroke(listOf(Offset(.1f, .5f), Offset(.9f, .5f)), .16f, Color.RED)
+        val erase = PhotoStroke(listOf(Offset(.5f, .5f)), .28f, Color.WHITE, erase = true)
+        val repaint = PhotoStroke(listOf(Offset(.5f, .5f)), .06f, Color.GREEN)
+        val edits = PhotoEdits(strokes = listOf(base, erase, repaint))
+        val output = renderPhoto(input, edits)
+        try {
+            assertEquals(Color.RED, output.getPixel(28, 40))
+            assertEquals(input.getPixel(54, 40), output.getPixel(54, 40))
+            assertEquals(Color.GREEN, output.getPixel(60, 40))
+            assertEquals(Color.RED, output.getPixel(90, 40))
+        } finally {
+            input.recycle()
+            output.recycle()
+        }
+    }
+
+    @Test fun `text placed after rotating and flipping stays upright during cropped PNG export`() {
+        val input = Bitmap.createBitmap(240, 160, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }
+        val upright = Bitmap.createBitmap(160, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }
+        val crop = PhotoCrop(.125f, .125f, .875f, .875f)
+        val style = PhotoTextStyle(Color.CYAN, .18f, PhotoTextFont.MONOSPACE, bold = true, italic = true)
+        val label = PhotoText(1, "Luna\nWide", Offset(.5f, .5f), style)
+        val plain = PhotoEdits(crop = crop, texts = listOf(label))
+        val transformed = PhotoEdits(crop = crop, turns = 1, mirrored = true, texts = listOf(label.copy(turns = 1, mirrored = true)),
+            strokes = listOf(
+                PhotoStroke(listOf(Offset(.5f, .5f)), .6f, Color.RED),
+                PhotoStroke(listOf(Offset(.5f, .5f)), .8f, Color.WHITE, erase = true),
+            ))
+        val expected = renderPhoto(upright, plain)
+        try {
+            PhotoSource(input, Size(input.width, input.height)).use { source ->
+                val png = ByteArrayOutputStream().apply { source.encode(transformed, PhotoFormat.PNG, this) {} }.toByteArray()
+                val saved = BitmapFactory.decodeByteArray(png, 0, png.size)
+                val region = Rect(20, 40, 103, 128)
+                val tile = source.renderRegion(transformed, region, sample = 1) {}
+                try {
+                    assertEquals(expected.width, saved.width)
+                    assertEquals(expected.height, saved.height)
+                    var textPixels = 0
+                    for (y in 0 until saved.height) for (x in 0 until saved.width) {
+                        val pixel = expected.getPixel(x, y)
+                        assertEquals(pixel, saved.getPixel(x, y))
+                        if (region.contains(x, y)) assertEquals(pixel, tile.getPixel(x - region.left, y - region.top))
+                        if (pixel == Color.CYAN) textPixels++
+                    }
+                    assertTrue(textPixels > 100)
+                } finally {
+                    tile.recycle()
+                    saved.recycle()
+                }
+            }
+        } finally {
+            expected.recycle()
+            input.recycle()
+            upright.recycle()
+        }
     }
 
     private fun photo() = Bitmap.createBitmap(

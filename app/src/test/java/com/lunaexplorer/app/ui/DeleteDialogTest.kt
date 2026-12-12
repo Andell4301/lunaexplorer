@@ -9,6 +9,8 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.text.TextLayoutResult
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.core.MemoryStorageProvider
+import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -77,7 +79,67 @@ class DeleteDialogTest {
         assertEquals(1, layouts.single().lineCount)
     }
 
-    @Test fun `moving into a vault offers overwrite by default and explains it while unchecked`() {
+    @Test fun `a prechecked deletion can be switched back to the bin for just that prompt`() {
+        show()
+        viewModel.setPreferences(state.preferences.copy(recycleBin = true, overwriteDeleteDefault = OverwriteDeleteDefault.EVERYWHERE))
+        requestDeleting("small")
+        val overwrite = compose.onNodeWithContentDescription("Overwrite contents")
+        overwrite.assertIsOn()
+        compose.onNodeWithText("Overwrite then delete").assertExists()
+        overwrite.performClick().assertIsOff()
+        compose.onNodeWithText("Move to bin").assertExists()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.waitUntil(10_000) { compose.waitForIdle(); state.overlay == null }
+        viewModel.requestDelete()
+        compose.waitUntil(10_000) { compose.waitForIdle(); state.overlay == Overlay.Delete }
+        overwrite.assertIsOn()
+    }
+
+    @Test fun `the overwrite preference can turn off the vault import preselection`() {
+        assertTrue(harness.awaitUntil { state.ready })
+        viewModel.setPreferences(state.preferences.copy(overwriteDeleteDefault = OverwriteDeleteDefault.OFF))
+        vaultImport()
+        compose.onNodeWithContentDescription("Overwrite then delete").assertIsOff().performClick().assertIsOn()
+    }
+
+    private fun offerVaultCopy(importing: Boolean, canMove: Boolean = true) {
+        assertTrue(harness.awaitUntil { state.ready })
+        viewModel.showScreen(Screen.BROWSER)
+        assertTrue(harness.awaitUntil { state.entries.size == 2 })
+        viewModel.setPreferences(state.preferences.copy(moveOnVaultImport = true))
+        val vault = MemoryStorageProvider("vault-test")
+        harness.graph.providers.register(vault)
+        val source = state.entries.single { it.name == "small" }.ref
+        val request = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = vault.root)
+        viewModel.operations.submit(request, "Transfer", allowImportOptions = canMove, chooseImportMode = importing)
+        val prompt = requireNotNull(viewModel.operations.vaultPrompt.value)
+        compose.setContent { MaterialTheme { VaultOperationDialog(prompt, state, viewModel.operations) } }
+    }
+
+    @Test fun `a vault import can start on move and switch back to copy without changing the preference`() {
+        offerVaultCopy(importing = true)
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithContentDescription("Overwrite then delete").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Copy").performClick()
+        compose.onNodeWithContentDescription("Overwrite then delete").assertDoesNotExist()
+        compose.onNodeWithText("Import").assertIsEnabled()
+        assertTrue(state.preferences.moveOnVaultImport)
+    }
+
+    @Test fun `the import preference cannot turn an explicit copy into a move`() {
+        offerVaultCopy(importing = false)
+        compose.onNodeWithContentDescription("Delete originals").assertIsOff()
+        compose.onNodeWithText("Copy").assertIsEnabled()
+    }
+
+    @Test fun `an import that cannot delete originals still offers only copy`() {
+        offerVaultCopy(importing = true, canMove = false)
+        compose.onNodeWithText("Move").assertDoesNotExist()
+        compose.onNodeWithText("Copy").assertIsEnabled()
+    }
+
+    private fun vaultImport() {
         assertTrue(harness.awaitUntil { state.ready })
         viewModel.showScreen(Screen.BROWSER)
         assertTrue(harness.awaitUntil { state.entries.size == 2 })
@@ -86,10 +148,14 @@ class DeleteDialogTest {
         viewModel.dropInto(listOf(state.entries.single { it.name == "small" }), vault.root, move = true)
         val prompt = requireNotNull(viewModel.operations.vaultPrompt.value)
         compose.setContent { MaterialTheme { VaultOperationDialog(prompt, state, viewModel.operations) } }
-        val overwrite = compose.onNodeWithContentDescription("Overwrite then delete")
         compose.waitUntil(10_000) {
             compose.onAllNodesWithContentDescription("Overwrite then delete").fetchSemanticsNodes().isNotEmpty()
         }
+    }
+
+    @Test fun `moving into a vault offers overwrite by default and explains it while unchecked`() {
+        vaultImport()
+        val overwrite = compose.onNodeWithContentDescription("Overwrite then delete")
         val note = compose.onNodeWithText("Thumbnails", substring = true)
         note.assertIsDisplayed()
         overwrite.assertIsOn().performClick()

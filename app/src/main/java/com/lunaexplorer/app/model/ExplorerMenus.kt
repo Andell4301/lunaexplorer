@@ -13,7 +13,7 @@ enum class ExplorerSurface(val label: String) {
 enum class ExplorerAction(val label: String) {
     NEW_FOLDER("New folder"),
     NEW_FILE("New file"),
-    IMPORT_VAULT("Import files and folders…"),
+    IMPORT_VAULT("Import files and folders"),
     FILTER("Filter files"),
     VIEW_SORT("View and sort"),
     HIDDEN_FILES("Hidden files"),
@@ -24,7 +24,7 @@ enum class ExplorerAction(val label: String) {
     PIN_HOME("Pin to home screen"),
     NEW_TAB("New tab"),
     PROPERTIES("Properties"),
-    COMPARE_FOLDERS("Compare folders…"),
+    COMPARE_FOLDERS("Compare folders"),
     SYSTEM_FILES("Open in system files app"),
     TERMINAL_HERE("Open terminal here"),
     TERMINAL("Terminal"),
@@ -33,8 +33,8 @@ enum class ExplorerAction(val label: String) {
     VAULT_SCREENSHOTS("Vault screenshot permission"),
     BOOKMARK_VAULT("Bookmark vault"),
     LOCK_VAULT("Lock vault"),
-    GOCRYPTFS_VAULT("gocryptfs vault…"),
-    CRYPTOMATOR_VAULT("Cryptomator vault…"),
+    GOCRYPTFS_VAULT("gocryptfs vault"),
+    CRYPTOMATOR_VAULT("Cryptomator vault"),
     OPEN("Open"),
     COPY("Copy"),
     COPY_ARCHIVE_MEMBERS("Copy archive members"),
@@ -45,7 +45,7 @@ enum class ExplorerAction(val label: String) {
     RENAME("Rename"),
     DELETE("Delete"),
     GO_TO_LOCATION("Go to location"),
-    MOVE_TO_VAULT("Move to vault…"),
+    MOVE_TO_VAULT("Move to vault"),
     COPY_TO_CLIPBOARD("Copy to clipboard"),
     SHARE_WITHOUT_METADATA("Share without metadata"),
     LOOK_INSIDE("Look inside"),
@@ -53,6 +53,11 @@ enum class ExplorerAction(val label: String) {
     EDIT_METADATA("Edit or clear metadata"),
     OVERWRITE_DELETE("Overwrite then delete"),
     MERGE_PDFS("Merge PDFs"),
+    EDIT_FILE_TAGS("Edit file tags"),
+    VERSION_HISTORY("Version history"),
+    RECOVER_HIDDEN_FILES("Recover hidden files"),
+    CONVERT_FILE("Convert file"),
+    REDUCE_FILE_SIZE("Reduce file size"),
 }
 
 @Serializable
@@ -79,19 +84,21 @@ data class ExplorerMenus(val layouts: Map<ExplorerSurface, List<ExplorerAction>>
 }
 
 private val locationActions = listOf(NEW_FOLDER, NEW_FILE, IMPORT_VAULT, FILTER, VIEW_SORT, HIDDEN_FILES,
-    SELECT_ALL, REFRESH, FORWARD, BOOKMARK, PIN_HOME, NEW_TAB, PROPERTIES, COMPARE_FOLDERS, SYSTEM_FILES, TERMINAL_HERE, TERMINAL,
+    SELECT_ALL, REFRESH, FORWARD, BOOKMARK, PIN_HOME, NEW_TAB, PROPERTIES, COMPARE_FOLDERS, RECOVER_HIDDEN_FILES, SYSTEM_FILES, TERMINAL_HERE, TERMINAL,
     VAULT_THUMBNAILS, VAULT_CONFIG, VAULT_SCREENSHOTS, BOOKMARK_VAULT, LOCK_VAULT, GOCRYPTFS_VAULT, CRYPTOMATOR_VAULT)
 
 private val selectionActions = listOf(OPEN, GO_TO_LOCATION, TERMINAL_HERE, COPY, COPY_ARCHIVE_MEMBERS, MOVE,
     MOVE_TO_VAULT, SHARE, SHARE_WITHOUT_METADATA, COPY_TO_CLIPBOARD, LOOK_INSIDE, EXTRACT_MEMBERS, EXTRACT_ARCHIVE,
-    ADD_TO_ARCHIVE, MERGE_PDFS, RENAME, EDIT_METADATA, PROPERTIES, DELETE, OVERWRITE_DELETE)
+    ADD_TO_ARCHIVE, MERGE_PDFS, RENAME, EDIT_METADATA, EDIT_FILE_TAGS, VERSION_HISTORY, CONVERT_FILE, REDUCE_FILE_SIZE, PROPERTIES,
+    DELETE, OVERWRITE_DELETE)
 
 private fun defaultActions(surface: ExplorerSurface): List<ExplorerAction> =
     when (surface) {
         ExplorerSurface.LOCATION_MENU -> locationActions
-        ExplorerSurface.SELECTION_MENU -> listOf(OPEN, COPY, EXTRACT_MEMBERS, MOVE, SHARE, RENAME, PROPERTIES, DELETE)
+        ExplorerSurface.SELECTION_MENU -> listOf(OPEN, COPY, EXTRACT_MEMBERS, MOVE, SHARE, RENAME, EDIT_FILE_TAGS, VERSION_HISTORY, PROPERTIES, DELETE)
         ExplorerSurface.SELECTION_BAR -> listOf(COPY, EXTRACT_MEMBERS, MOVE, SHARE, RENAME, DELETE)
         ExplorerSurface.SELECTION_MORE -> listOf(OPEN, GO_TO_LOCATION, TERMINAL_HERE, COPY_ARCHIVE_MEMBERS, MOVE_TO_VAULT,
-            COPY_TO_CLIPBOARD, SHARE_WITHOUT_METADATA, LOOK_INSIDE, EXTRACT_ARCHIVE, ADD_TO_ARCHIVE, MERGE_PDFS, EDIT_METADATA,
-            PROPERTIES, OVERWRITE_DELETE)
+            COPY_TO_CLIPBOARD, SHARE_WITHOUT_METADATA, LOOK_INSIDE, EXTRACT_ARCHIVE, ADD_TO_ARCHIVE, MERGE_PDFS, CONVERT_FILE,
+            REDUCE_FILE_SIZE, EDIT_METADATA,
+            EDIT_FILE_TAGS, VERSION_HISTORY, PROPERTIES, OVERWRITE_DELETE)
     }

@@ -53,6 +53,9 @@ internal class TextDocument private constructor(
     fun row(index: Int, spans: ColorSpans?): AnnotatedString =
         spans?.annotate(text, starts[index], ends[index]) ?: AnnotatedString(row(index))
 
+    fun row(index: Int, annotated: AnnotatedString): AnnotatedString =
+        annotated.subSequence(starts[index], ends[index])
+
     /** [matches] get a background on top of [spans]; one that crosses into the next row is clipped to this one. */
     fun row(index: Int, spans: ColorSpans?, matches: TextMatches?, current: Int, match: Color, currentMatch: Color): AnnotatedString {
         val from = starts[index]

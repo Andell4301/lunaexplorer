@@ -302,6 +302,10 @@ class FileVaults internal constructor(
     }
     suspend fun configContents(id: String): ByteArray = mounted(id).configContents()
     suspend fun passwordConfig(id: String): ByteArray = mounted(id).passwordConfig()
+    internal fun hasLunaCryptDetails(id: String): Boolean = synchronized(volumes) {
+        volumes.values.any { it.id == id && id in _unlocked.value && it is LunaCryptStorageProvider }
+    }
+    internal suspend fun lunaCryptDetails(id: String) = checkNotNull(mounted(id) as? LunaCryptStorageProvider).details()
 
     private fun close(id: String?, timedOut: Boolean): Job? {
         val closing = synchronized(volumes) {

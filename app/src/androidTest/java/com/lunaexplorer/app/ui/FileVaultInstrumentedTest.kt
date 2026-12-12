@@ -56,8 +56,8 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
                 vm.state.value.directoryPath == backing.path && !vm.state.value.loading
             }
             openFolderActions()
-            awaitText("Cryptomator vault…")
-            compose.onNodeWithText("Cryptomator vault…").performScrollTo().performClick()
+            awaitText("Cryptomator vault")
+            compose.onNodeWithText("Cryptomator vault").performScrollTo().performClick()
             awaitText("Password")
             compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput("test passphrase")
         }
@@ -108,7 +108,7 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
             awaitText("Selected file")
             compose.onNodeWithContentDescription("Select Selected file").performClick()
             compose.onNodeWithText("More").performClick()
-            compose.onNodeWithText("Move to vault…").performScrollTo().performClick()
+            compose.onNodeWithText("Move to vault").performScrollTo().performClick()
             fun choose(label: String) {
                 val row = hasText(label) and hasAnyAncestor(isDialog()) and hasClickAction() and isEnabled()
                 awaitCondition("Destination choice: $label", 10_000) { compose.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
@@ -141,7 +141,7 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
             compose.onNode(hasText("Inbox") and hasAnyDescendant(hasContentDescription("Select Inbox"))).performClick()
             awaitCondition("Vault destination folder", 10_000) { vm.state.value.directory?.ref == folder.ref }
             openFolderActions()
-            compose.onNodeWithText("Import files and folders…").performScrollTo().performClick()
+            compose.onNodeWithText("Import files and folders").performScrollTo().performClick()
             fun choose(label: String) {
                 val inPicker = hasText(label) and hasAnyAncestor(isDialog()) and hasClickAction()
                 awaitCondition("Picker row: $label", 10_000) { compose.onAllNodes(inPicker).fetchSemanticsNodes().isNotEmpty() }
@@ -192,7 +192,7 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
             awaitCondition("Vault tab", 30_000) { vm.state.value.directory?.ref?.isVaultEntry == true }
         }
         openFolderActions()
-        compose.onNodeWithText("gocryptfs vault…").performScrollTo().performClick()
+        compose.onNodeWithText("gocryptfs vault").performScrollTo().performClick()
         enterPassword(true)
         fun blocksScreenshots() = compose.runOnUiThread {
             compose.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
@@ -251,7 +251,7 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
         compose.onNodeWithText("Go to vault directory").performClick()
         awaitCondition("Encrypted directory reached", 10_000) { vm.state.value.directoryPath == folder.path }
         openFolderActions()
-        compose.onNodeWithText("gocryptfs vault…").performScrollTo().performClick()
+        compose.onNodeWithText("gocryptfs vault").performScrollTo().performClick()
         awaitCondition("Already open vault reached", 10_000) { vm.state.value.directory?.ref == mounted }
         assertTrue(blocksScreenshots())
         captureStatus.assertDoesNotExist()

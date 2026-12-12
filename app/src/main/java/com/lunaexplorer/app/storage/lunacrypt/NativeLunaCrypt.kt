@@ -43,6 +43,7 @@ internal class LunaCryptNativeException(result: Int) : IOException("LunaCrypt er
         const val LOCKED_KEY = 16
         const val BACKING_BUSY = 17
         const val CREDENTIAL_CHANGED = 18
+        const val KDF = 19
     }
 }
 
@@ -54,6 +55,7 @@ internal object NativeLunaCrypt {
     external fun open(path: String, password: ByteArray, readOnly: Boolean, expectedConfigDigest: ByteArray? = null): Long
     external fun close(handle: Long)
     external fun passwordConfig(handle: Long): ByteArray
+    external fun details(handle: Long): LongArray
     external fun namesEqual(first: String, second: String): Boolean
     external fun stat(handle: Long, path: String): LunaCryptNativeEntry?
     external fun list(handle: Long, path: String): Array<LunaCryptNativeEntry>

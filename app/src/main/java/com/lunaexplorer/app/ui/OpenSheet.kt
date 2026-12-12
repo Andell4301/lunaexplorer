@@ -99,9 +99,11 @@ fun OpenSheet(
 
                 val all = internalTargets(entry, LocalArchives.current)
                 val suited = all.filter { (kind, _) -> suits(entry, kind, declared) }
+                val recommended = viewerFor(entry.copy(mimeType = declared))
                 // The hex viewer suits every file, so it alone does not make a file one Luna has a viewer for.
                 val specific = suited.any { (kind, _) -> kind != ViewerKind.HEX }
                 val shown = if (allViewers || !specific) all else suited
+                val ordered = if (recommended == ViewerKind.JSON) shown.sortedBy { it.first != recommended } else shown
                 Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text("IN LUNA", Modifier.weight(1f),
@@ -112,12 +114,12 @@ fun OpenSheet(
                         }
                     }
                 }
-                shown.forEach { (kind, target) ->
+                ordered.forEach { (kind, target) ->
                     OpenRow(
                         icon = target.icon,
                         title = target.title,
                         detail = target.detail,
-                        highlight = viewerFor(entry) == kind,
+                        highlight = recommended == kind,
                     ) {
                         saveDefault(target.key, target.title)
                         onInternal(kind)
@@ -200,8 +202,13 @@ internal fun internalTargets(entry: Entry, archives: ArchiveEngine? = null): Lis
     if (isChecksumManifest(entry.name)) {
         add(ViewerKind.CHECKSUM_MANIFEST to InternalTarget("luna:sha256", "Verify checksums", "", Icons.Outlined.Description))
     }
-    add(ViewerKind.TEXT to InternalTarget("luna:text", "Text editor", "Edit as text", Icons.Outlined.Description))
-    add(ViewerKind.CODE to InternalTarget("luna:code", "Code editor", "Edit with syntax highlighting", Icons.Outlined.Code))
+    add(ViewerKind.MARKDOWN to InternalTarget("luna:markdown", "Markdown viewer", "", Icons.AutoMirrored.Outlined.MenuBook))
+    add(ViewerKind.RTF to InternalTarget("luna:rtf", "RTF viewer", "", Icons.AutoMirrored.Outlined.MenuBook))
+    add(ViewerKind.JSON to InternalTarget("luna:json", "JSON editor", "", Icons.Outlined.Code))
+    if (!isJson(entry.name, entry.mimeType) || fitsTextViewer(entry)) {
+        add(ViewerKind.TEXT to InternalTarget("luna:text", "Text editor", "Edit as text", Icons.Outlined.Description))
+        add(ViewerKind.CODE to InternalTarget("luna:code", "Code editor", "Edit with syntax highlighting", Icons.Outlined.Code))
+    }
     if (isPsd(entry)) {
         add(ViewerKind.PSD to InternalTarget("luna:psd", "PSD viewer", "", Icons.Outlined.ImageIcon))
     } else {
@@ -270,6 +277,9 @@ private fun suits(entry: Entry, kind: ViewerKind, declared: String): Boolean {
         ViewerKind.DOCUMENT -> extension in setOf("epub", "docx", "pptx") || declared in setOf(
             "application/epub+zip", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+        ViewerKind.MARKDOWN -> isMarkdown(entry.name, declared)
+        ViewerKind.RTF -> isRtf(entry.name, declared)
+        ViewerKind.JSON -> isJson(entry.name, declared)
         ViewerKind.TEXT, ViewerKind.CODE -> isTextual(entry.name, declared)
         ViewerKind.CHECKSUM_MANIFEST -> isChecksumManifest(entry.name)
         // NONE is the archive browser row, which internalTargets adds only for archives.
@@ -286,6 +296,8 @@ internal fun looksLikeDatabase(entry: Entry): Boolean =
 private val OPEN_AS_TYPES = listOf(
     "text/plain" to "Text",
     "text/html" to "Web page",
+    "text/markdown" to "Markdown",
+    "application/rtf" to "RTF",
     "application/json" to "JSON",
     "application/xml" to "XML",
     "image/*" to "Image",

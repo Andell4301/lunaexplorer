@@ -16,14 +16,22 @@ data class ProcedureStepPreview(
     val conditionalStops: List<Int> = emptyList(),
     val stoppedBy: Int? = null,
     val problem: String? = null,
+    val fromCopyStep: Int? = null,
+    val copyChanges: CopyChangesPreview? = null,
 )
 
-class ProcedurePreview(private val registry: ProviderRegistry) {
-    private val planner = ProcedurePlanner(registry)
+class ProcedurePreview(private val registry: ProviderRegistry, tags: ProcedureTags? = null, copies: CopyChangesHistory? = null) {
+    private val planner = ProcedurePlanner(registry, tags, copies)
 
-    suspend fun inspect(steps: List<ProcedureStep>, names: ProcedureNames = ProcedureNames()): List<ProcedureStepPreview> {
+    suspend fun inspect(
+        steps: List<ProcedureStep>,
+        names: ProcedureNames = ProcedureNames(),
+        procedureId: String = "",
+    ): List<ProcedureStepPreview> {
         validateProcedureSteps(steps)
         val changes = linkedMapOf<Int, List<ProcedureLocation>>()
+        val tagChanges = linkedMapOf<Int, TagChange>()
+        val stepNumbers = steps.mapIndexed { index, step -> step.id to index + 1 }.toMap()
         val conditionalStops = mutableListOf<Int>()
         var stoppedBy: Int? = null
         return steps.mapIndexed { index, step ->
@@ -36,8 +44,40 @@ class ProcedurePreview(private val registry: ProviderRegistry) {
                     if (step.conditions.isEmpty()) stoppedBy = number else conditionalStops += number
                     ProcedureStepPreview(conditionalStops = stops)
                 }
-                else -> inspectStep(step, names, changes, number).copy(conditionalStops = stops)
+                step.copyChanges != null -> inspectCopyChanges(step, names, procedureId, changes, number).copy(conditionalStops = stops)
+                else -> inspectStep(step, names, changes, tagChanges, number,
+                    step.tagAction?.copyStepId?.let(stepNumbers::getValue)).copy(conditionalStops = stops)
             }
+        }
+    }
+
+    private suspend fun inspectCopyChanges(
+        step: ProcedureStep,
+        names: ProcedureNames,
+        procedureId: String,
+        changes: MutableMap<Int, List<ProcedureLocation>>,
+        number: Int,
+    ): ProcedureStepPreview {
+        val source = step.sources.single().location.expand(names)
+        val destination = checkNotNull(step.destination).expand(names)
+        val affectedBy = changes.entries.filter { (_, earlier) ->
+            earlier.any { overlap(it, source) || overlap(it, destination) }
+        }.map { (index, _) -> index }
+        return try {
+            val scope = planner.copyChangesScope(step, names, procedureId)
+            val plan = planner.planCopyChanges(step, scope, previewOnly = true)
+            if (affectedBy.isNotEmpty() || plan.preview.rows.any { it.action != CopyChangesAction.CONFLICT }) {
+                changes[number] = listOf(ProcedureLocation(scope.destination))
+            }
+            ProcedureStepPreview(destination = ProcedureLocation(scope.destination), destinationAnchorName = plan.destinationName,
+                affectedBy = affectedBy, copyChanges = plan.preview)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (affectedBy.isNotEmpty()) changes[number] = listOf(destination)
+            ProcedureStepPreview(destination = destination, affectedBy = affectedBy,
+                problem = failure.message ?: "Could not preview step")
         }
     }
 
@@ -45,7 +85,9 @@ class ProcedurePreview(private val registry: ProviderRegistry) {
         step: ProcedureStep,
         names: ProcedureNames,
         changes: MutableMap<Int, List<ProcedureLocation>>,
+        tagChanges: MutableMap<Int, TagChange>,
         number: Int,
+        fromCopyStep: Int?,
     ): ProcedureStepPreview {
         val sourceLocations = mutableListOf<ProcedureLocation>()
         var sources = emptyList<ProcedureMatch>()
@@ -104,12 +146,27 @@ class ProcedurePreview(private val registry: ProviderRegistry) {
             }.ifEmpty { listOf(folder) }
         }.orEmpty()
         val scopes = sourceLocations + targets
-        val affectedBy = changes.entries.filter { (_, earlier) ->
+        val affectedByFiles = changes.entries.filter { (_, earlier) ->
             earlier.any { changed -> scopes.any { scope -> overlap(changed, scope) } }
         }.map { (index, _) -> index }
+        val requiredTags = step.sources.mapNotNullTo(mutableSetOf()) { it.tag }
+        val affectedByTags = tagChanges.entries.filter { (_, earlier) ->
+            earlier.tag in requiredTags && (earlier.locations == null ||
+                earlier.locations.any { changed -> sourceLocations.any { scope -> overlap(changed, scope) } })
+        }.map { (index, _) -> index }
+        val affectedBy = (affectedByFiles + affectedByTags).distinct().sorted()
 
         val hasAction = step.type == OperationType.CREATE_FOLDER || sources.isNotEmpty()
-        if (hasAction || affectedBy.isNotEmpty()) {
+        val tagAction = step.tagAction
+        if (tagAction != null) {
+            if (fromCopyStep != null || hasAction || affectedBy.isNotEmpty()) {
+                val locations: List<ProcedureLocation>? = if (fromCopyStep != null) null else buildList {
+                    addAll(sources.map { ProcedureLocation(it.entry.ref) })
+                    if (affectedBy.isNotEmpty()) addAll(sourceLocations)
+                }
+                tagChanges[number] = TagChange(tagAction.tag, locations)
+            }
+        } else if (hasAction || affectedBy.isNotEmpty()) {
             changes[number] = buildList {
                 if (step.type in setOf(OperationType.DELETE, OperationType.MOVE, OperationType.RENAME)) {
                     addAll(sources.map { ProcedureLocation(it.entry.ref) })
@@ -134,8 +191,11 @@ class ProcedurePreview(private val registry: ProviderRegistry) {
             createsDestination = createsDestination,
             affectedBy = affectedBy,
             problem = problem,
+            fromCopyStep = fromCopyStep,
         )
     }
+
+    private data class TagChange(val tag: String, val locations: List<ProcedureLocation>?)
 
     private suspend fun findExisting(folder: NodeRef, names: List<String>, unchanged: NodeRef?): Map<String, Entry> {
         val provider = registry.provider(folder)

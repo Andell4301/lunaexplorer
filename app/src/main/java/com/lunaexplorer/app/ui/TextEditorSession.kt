@@ -16,6 +16,9 @@ import kotlinx.coroutines.withContext
 /** Above either limit one text field cannot lay the file out without stalling the main thread. */
 internal const val MAX_EDITABLE_CHARS = 256 * 1024
 internal const val MAX_EDITABLE_LINE_CHARS = 20_000
+internal const val MAX_TEXT_VIEW_BYTES = 8L * 1024 * 1024
+
+internal fun fitsTextViewer(entry: Entry): Boolean = entry.size?.let { it <= MAX_TEXT_VIEW_BYTES } != false
 
 internal fun tooLargeToEdit(text: String): Boolean {
     if (text.length > MAX_EDITABLE_CHARS) return true
@@ -135,10 +138,12 @@ internal class TextEditorSession private constructor(
 
     companion object {
         fun forFile(entry: Entry, files: BrowserFiles, scope: CoroutineScope, code: Boolean) = TextEditorSession(
-            entry.ref, null, entry, code, CodeLanguage.fromFilename(entry.name), scope, "This file could not be read",
+            entry.ref, null, entry, code,
+            if (isJson(entry.name, entry.mimeType)) CodeLanguage.JSON else CodeLanguage.fromFilename(entry.name),
+            scope, "This file could not be read",
             load = {
                 val writable = Capability.WRITE in files.currentCapabilities(entry)
-                files.readBytes(entry, limit = 8L * 1024 * 1024).map { bytes ->
+                files.readBytes(entry, limit = MAX_TEXT_VIEW_BYTES).map { bytes ->
                     withContext(Dispatchers.Default) {
                         if (!AndroidBinaryXml.looksCompiled(bytes)) {
                             return@withContext EditorContent(String(bytes, Charsets.UTF_8), writable, derived = false)

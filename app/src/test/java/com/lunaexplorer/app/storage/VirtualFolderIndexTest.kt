@@ -12,6 +12,7 @@ import com.lunaexplorer.app.model.VirtualRuleMode
 import com.lunaexplorer.app.model.VirtualRuleOperator
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
+import com.lunaexplorer.core.FileAnnotation
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.ProviderRegistry
@@ -45,6 +46,31 @@ class VirtualFolderIndexTest {
     @Before
     fun clearIndex() {
         context.deleteDatabase("virtual-folders.db")
+    }
+
+    @Test
+    fun `tag rules and indexed searches see annotation edits without rescanning storage`() = runBlocking {
+        val storage = CountingProvider("test")
+        val file = storage.files.file(storage.root, "receipt.pdf", "")
+        val folder = storage.files.folder(storage.root, "Receipts")
+        val source = VirtualFolderSource(storage.root, "Internal")
+        val index = VirtualFolderIndex(context, ProviderRegistry(listOf(storage)))
+        val view = VirtualFolder(title = "To review", roots = listOf(source.ref), rule = VirtualFolderRule.Group(
+            rules = listOf(VirtualFolderRule.Predicate(VirtualRuleField.TAG, VirtualRuleOperator.EQUALS, "To review")),
+        ))
+
+        index.scan(source)
+        val listed = storage.listed.size
+        val annotations = mapOf(
+            file to FileAnnotation(setOf("To review"), "Reimburse for travel"),
+            folder to FileAnnotation(setOf("to review"), "Reimburse for travel"),
+        )
+        assertEquals(listOf(file), index.query(listOf(source), view, annotations = annotations).matches.map { it.entry.ref })
+        assertEquals(listOf(file), index.indexedSearch(listOf(source), source.ref,
+            SearchFilter(tag = "To review", comment = "travel"), annotations)?.map { it.ref })
+        assertTrue(index.query(listOf(source), view).matches.isEmpty())
+        assertEquals(listed, storage.listed.size)
+        assertEquals(0, storage.reads)
     }
 
     @Test

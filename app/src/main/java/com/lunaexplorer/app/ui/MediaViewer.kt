@@ -146,10 +146,15 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
     val subtitleAppearance = browserState.preferences.subtitleAppearance
     val video = entry.mimeType.startsWith("video/")
     val activity = LocalActivity.current
+    val power = remember(context) { context.getSystemService(PowerManager::class.java) }
     val pip = LocalPictureInPicture.current
     val privateMedia = entry.ref.isVaultEntry
     val screenLock = LocalAppScreenLock.current
-    val pipOn = !privateMedia && video && pip?.supported == true
+    val overview = LocalVaultOverview.current
+    val preferences = browserState.preferences
+    val pipOn = !privateMedia && video && pip?.supported == true &&
+        (!preferences.appScreenLock || preferences.pipWhileAppLocked)
+    val canBackground = pip != null && (!preferences.appScreenLock || preferences.playbackWhileAppLocked)
     val inPip = pip?.active == true
     var manualBackground by rememberSaveable(entry.ref) { mutableStateOf(false) }
     val videoExit = browserState.preferences.videoExitBehavior
@@ -178,7 +183,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
             }
     }
 
-    LaunchedEffect(entry.ref, screenLock) {
+    LaunchedEffect(entry.ref, screenLock, pip) {
         var session: MediaPlayback? = null
         var accessObserver: AutoCloseable? = null
         val directory = File(context.cacheDir, "subtitles/${UUID.randomUUID()}")
@@ -187,8 +192,26 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                 viewModel.files.playbackSource(entry)
             }
             val opened = MediaPlayback(context, source, directory, entry.name, showAlbumArt = !video) { backgroundRequested ->
-                (!privateMedia || viewModel.canPlayVault(entry.ref.provider)) && (screenLock?.canAccess != false ||
-                    backgroundRequested && viewModel.state.value.preferences.playbackWhileAppLocked)
+                when {
+                    privateMedia && !viewModel.canPlayVault(entry.ref.provider) -> PlaybackAccess.BLOCKED
+                    screenLock?.canAccess != false -> PlaybackAccess.ALLOWED
+                    else -> {
+                        val current = viewModel.state.value.preferences
+                        val host = pip?.takeIf { video && !privateMedia && it.supported && !clipOpen }
+                        val picture = when {
+                            host == null -> PipPhase.NONE
+                            screenLock.returningFromPip -> PipPhase.ACTIVE
+                            host.phase == PipPhase.LEAVING -> PipPhase.LEAVING
+                            !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ->
+                                if (host.active && power?.isInteractive != false) PipPhase.LEAVING else PipPhase.NONE
+                            host.active || host.entering -> PipPhase.ACTIVE
+                            else -> PipPhase.NONE
+                        }
+                        lockedPlaybackAccess(current, backgroundRequested, picture,
+                            automaticPicture = host?.autoEnterSuppressed == false &&
+                                current.videoExitBehavior == VideoExitBehavior.PICTURE_IN_PICTURE)
+                    }
+                }
             }
             session = opened
             accessObserver = screenLock?.observeAccess(opened::updatePlaybackAccess)
@@ -219,6 +242,10 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
     }
 
     val player = playback
+    if (inPip && pipOn && player != null) DisposableEffect(overview) {
+        overview?.pipVideo(true)
+        onDispose { overview?.pipVideo(false) }
+    }
     val artworkData = player?.artworkData
     var albumArt by remember(artworkData) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(artworkData) {
@@ -226,9 +253,9 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
             albumArt = withContext(Dispatchers.Default) { decodeOriented(artworkData, target = 1024) }
         }
     }
-    val power = remember(context) { context.getSystemService(PowerManager::class.java) }
     LaunchedEffect(player, subtitleAppearance) { player?.setSubtitleAppearance(subtitleAppearance) }
     SideEffect { player?.setBackground(backgroundOn) }
+    LaunchedEffect(player, inPip, pip?.entering) { player?.updatePlaybackAccess() }
     // Off screen the poll would wake the main thread all the way through background play.
     LaunchedEffect(player) {
         if (player != null) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -242,8 +269,10 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                 Lifecycle.Event.ON_START -> player?.onScreen(true)
                 Lifecycle.Event.ON_STOP -> {
                     val closing = activity?.isFinishing == true || activity?.isChangingConfigurations == true
+                    if (!closing) player?.updatePlaybackAccess()
+                    val unlocking = screenLock?.unlockingPip == true && video && !privateMedia
                     if (pauseOnStop(player?.background == true, pip?.phase ?: PipPhase.NONE,
-                            power?.isInteractive != false, closing)) player?.pause()
+                            power?.isInteractive != false, closing, unlocking)) player?.pause()
                     player?.onScreen(false)
                 }
                 else -> Unit
@@ -640,7 +669,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                                         onClick = { dismissMenu(); gestureDialog = true })
                                     HorizontalDivider()
                                 }, actions = {
-                                if (pipOn) IconButton(enabled = player != null, onClick = {
+                                IconButton(enabled = pipOn && player != null, onClick = {
                                     // inPip only flips on the callback, so the shrink would show chrome.
                                     chromeShown = false
                                     if (pip?.enter() != true) {
@@ -648,7 +677,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                                         hint = PlayerHint(Icons.Outlined.PictureInPictureAlt, "Unavailable")
                                     }
                                 }) { Icon(Icons.Outlined.PictureInPictureAlt, "Picture in picture") }
-                                IconButton(enabled = player != null && pip != null, onClick = {
+                                IconButton(enabled = player != null && canBackground, onClick = {
                                     val current = player ?: return@IconButton
                                     val previous = manualBackground
                                     manualBackground = true
@@ -805,7 +834,8 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
         }) { viewedSubtitle = null; trackDialog = true }
         export?.let { (text, name) ->
             SaveToFolderDialog(viewModel, name, browserState.preferences.showHidden, browserState.session.skipVaultTransferWarning,
-                onDismiss = { export = null }, failureMessage = "The subtitle could not be saved", sourceVault = player.source.vaultId) {
+                onDismiss = { export = null }, failureMessage = "The subtitle could not be saved", sourceVault = player.source.vaultId,
+                sourceRefs = listOf(entry.ref)) {
                     folder, chosenName, confirmed ->
                 viewModel.files.saveSubtitle(text, folder, chosenName, player.source.vaultId, confirmed)
             }

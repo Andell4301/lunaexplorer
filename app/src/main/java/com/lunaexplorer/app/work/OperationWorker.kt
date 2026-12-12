@@ -44,6 +44,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
         while (currentCoroutineContext().isActive) {
             val request = graph.database.claimNext() ?: break
             var completedMutation = false
+            var annotationUpdateFailed = false
             var stepType: OperationType? = null
             var stepDestination: NodeRef? = null
             var procedureResult: ProcedureExecutionResult? = null
@@ -54,6 +55,16 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                         if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
                         val emit: suspend (OperationEvent) -> Unit = { event ->
                             record(event, request)
+                            if (event is OperationEvent.SourceChanged) {
+                                completedMutation = true
+                                try {
+                                    graph.annotations.sourceChanged(event)
+                                } catch (cancelled: CancellationException) { throw cancelled }
+                                catch (_: Exception) {
+                                    currentCoroutineContext().ensureActive()
+                                    annotationUpdateFailed = true
+                                }
+                            }
                             if (event is OperationEvent.ItemFinished && (event.outcome.status == ItemStatus.SUCCESS || event.outcome.destination != null)) {
                                 val type = stepType ?: request.type
                                 val source = event.outcome.source.takeIf { type in setOf(OperationType.MOVE, OperationType.DELETE, OperationType.RENAME) || request.deleteAfterArchive }
@@ -78,17 +89,19 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                             }
                         }
                         if (request.type == OperationType.PROCEDURE) {
-                            ProcedureExecution(ProcedurePlanner(graph.providers), graph.engine).run(request,
+                            ProcedureExecution(ProcedurePlanner(graph.providers, graph.annotations, graph.procedures), graph.engine).run(request,
                                 onStep = { number, step ->
                                     if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
                                     stepType = step.type.takeIf { step.control == null }
                                     stepDestination = null
-                                    val action = step.control?.name ?: step.type.name
+                                    val action = step.copyChanges?.let { "Copy changes" } ?: step.tagAction?.change?.label
+                                        ?: step.control?.name ?: step.type.name
                                     val title = step.label.ifEmpty { action.lowercase().replace('_', ' ') }
                                     graph.database.journal(request.id,
                                         "Step $number/${request.steps.size}: $title", emptyList())
                                 }, onEvent = emit, onOperation = { stepDestination = it.destination }, onStepFinished = { number, step, result ->
-                                    val action = step.control?.name ?: step.type.name
+                                    val action = step.copyChanges?.let { "Copy changes" } ?: step.tagAction?.change?.label
+                                        ?: step.control?.name ?: step.type.name
                                     val title = step.label.ifEmpty { action.lowercase().replace('_', ' ') }
                                     val detail = "Step $number/${request.steps.size}: $title — " +
                                         result.status.name.lowercase() +
@@ -107,6 +120,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                     graph.database.saveConflicts(request.id, if (procedure) emptyList() else conflicts, request.involvesVault)
                     val status = when {
                         conflicts.isNotEmpty() && !procedure -> "CONFLICT"
+                        annotationUpdateFailed -> "PARTIAL"
                         result.outcomes.all { it.status == ItemStatus.SUCCESS || it.status == ItemStatus.SKIPPED } -> "SUCCEEDED"
                         completedMutation || result.outcomes.any { it.status == ItemStatus.SUCCESS || it.destination != null } -> "PARTIAL"
                         else -> "FAILED"
@@ -120,7 +134,8 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                     val detail = if (procedure) {
                         requireNotNull(procedureResult).summary() + if (counts.isEmpty()) "" else " · $counts"
                     } else if (request.involvesVault) counts else conflicts.firstOrNull()?.message ?: counts
-                    finish(request, status, detail)
+                    val report = if (annotationUpdateFailed) "$detail · Could not update some tags or comments" else detail
+                    finish(request, status, report)
                 }
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
@@ -140,7 +155,9 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                 finish(request, if (completedMutation) "PARTIAL" else "FAILED", detail)
             } finally {
                 graph.queue.running.remove(request.id)
-                graph.queue.forgetSecret(request.id)
+                if (graph.database.queue.value.none { it.id == request.id && it.status == "CONFLICT" }) {
+                    graph.queue.forgetSecret(request.id)
+                }
                 if (changed.isNotEmpty()) withContext(NonCancellable) {
                     try { graph.virtualIndex.markChanged(changed) } catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { currentCoroutineContext().ensureActive() }
@@ -199,7 +216,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
             } else graph.database.journal(event.requestId, event.outcome.message.orEmpty(), event.outcome.artifacts,
                 "${event.outcome.status.name.lowercase()}: ${event.outcome.message ?: "Item completed"}" +
                     (event.outcome.error?.let { " ($it)" } ?: ""), source = event.outcome.source, destination = event.outcome.destination)
-            is OperationEvent.Finished -> Unit
+            is OperationEvent.Finished, is OperationEvent.SourceChanged -> Unit
         }
     }
     override suspend fun getForegroundInfo(): ForegroundInfo = foreground("File operations")

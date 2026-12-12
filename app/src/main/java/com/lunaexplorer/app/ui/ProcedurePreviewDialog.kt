@@ -9,19 +9,21 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.lunaexplorer.core.CopyChangesAction
 import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.ProcedureStep
 import com.lunaexplorer.core.ProcedureStepPreview
+import com.lunaexplorer.core.ProcedureTagTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 
 @Composable
-internal fun ProcedurePreviewDialog(steps: List<ProcedureStep>, procedures: Procedures, onDismiss: () -> Unit) {
-    var rows by remember(steps) { mutableStateOf<List<ProcedureStepPreview>?>(null) }
-    var failure by remember(steps) { mutableStateOf<String?>(null) }
-    LaunchedEffect(steps, procedures) {
+internal fun ProcedurePreviewDialog(steps: List<ProcedureStep>, procedures: Procedures, procedureId: String, onDismiss: () -> Unit) {
+    var rows by remember(steps, procedureId) { mutableStateOf<List<ProcedureStepPreview>?>(null) }
+    var failure by remember(steps, procedureId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(steps, procedures, procedureId) {
         try {
-            rows = procedures.preview(steps)
+            rows = procedures.preview(steps, procedureId)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -64,6 +66,13 @@ internal fun ProcedurePreviewDialog(steps: List<ProcedureStep>, procedures: Proc
                                 Text("$name already exists at the destination", Modifier.padding(vertical = 3.dp),
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                             }
+                            itemsIndexed(row.copyChanges?.rows.orEmpty(), key = { at, _ -> "step-$index-backup-$at" }) { _, change ->
+                                val message = listOfNotNull(change.action.label, change.path.joinToString("/"), change.issue)
+                                    .joinToString(" · ")
+                                val color = if (change.action == CopyChangesAction.CONFLICT) MaterialTheme.colorScheme.error
+                                    else LocalContentColor.current
+                                Text(message, Modifier.padding(vertical = 3.dp), style = MaterialTheme.typography.bodyMedium, color = color)
+                            }
                         }
                     }
                 }
@@ -92,6 +101,13 @@ private fun PreviewStepDetails(
     if (row.affectedBy.isNotEmpty()) {
         Text("May change after ${stepNumbers(row.affectedBy)}", style = MaterialTheme.typography.bodySmall)
     }
+    step.tagAction?.let { action ->
+        Text(action.tag, style = MaterialTheme.typography.bodyMedium)
+        row.fromCopyStep?.let { stepNumber ->
+            Text(if (action.target == ProcedureTagTarget.ORIGINALS) "Originals copied by step $stepNumber"
+                else "Copies made by step $stepNumber", style = MaterialTheme.typography.bodySmall)
+        }
+    }
     if (destination != null) {
         val name = row.targetNames.singleOrNull().takeIf { step.name != null }
         val path = if (name == null) destination else destination + (if (destination.endsWith('/')) "" else "/") + name
@@ -104,7 +120,11 @@ private fun PreviewStepDetails(
     if (step.type == OperationType.DELETE && step.keepVersions) {
         Text("Keep versions on versioned storage", style = MaterialTheme.typography.bodySmall)
     }
-    if (step.control == null && step.type != OperationType.CREATE_FOLDER) {
+    row.copyChanges?.let { changes ->
+        Text("${changes.unchanged} unchanged · ${changes.destinationOnly} destination only",
+            style = MaterialTheme.typography.bodySmall)
+    }
+    if (step.control == null && step.type != OperationType.CREATE_FOLDER && row.fromCopyStep == null && step.copyChanges == null) {
         if (row.sources.isNotEmpty()) {
             val count = row.sources.size
             Text(if (count == 1) "1 item matches now" else "$count items match now",

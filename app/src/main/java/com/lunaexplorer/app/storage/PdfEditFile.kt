@@ -20,27 +20,28 @@ import com.artifex.mupdf.fitz.SeekableInputStream
 import com.artifex.mupdf.fitz.SeekableStream
 import com.artifex.mupdf.fitz.StructuredText
 import com.artifex.mupdf.fitz.android.AndroidDrawDevice
-import java.io.Closeable
 import java.io.IOException
+import kotlinx.serialization.Serializable
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 internal const val EDIT_PDF_MIME = "application/pdf"
 private val wholePage = PdfEditBounds(0f, 0f, 1f, 1f)
 
+@Serializable
 internal data class PdfEditTextSelection(val start: PdfEditPoint, val end: PdfEditPoint,
     val startHandle: PdfEditPoint, val endHandle: PdfEditPoint, val quads: List<PdfEditBounds>, val replacementText: String? = null)
 
 private data class PdfMarkupText(val page: Int, val bounds: Rect, val text: StructuredText)
 
 internal class PdfEditFile(private val source: ParcelFileDescriptor, private val password: String? = null,
-    checkActive: () -> Unit = {}) : Closeable {
+    checkActive: () -> Unit = {}) : PdfEditReader {
     private val input = PdfEditInput(source, checkActive)
     private val pdf: PDFDocument
     private var markupText: PdfMarkupText? = null
     private var closed = false
-    val info: PdfEditDocument
-    val canCopyText: Boolean
+    override val info: PdfEditDocument
+    override val canCopyText: Boolean
 
     init {
         try {
@@ -70,7 +71,7 @@ internal class PdfEditFile(private val source: ParcelFileDescriptor, private val
     }
 
     @Synchronized
-    fun documentDetails(checkActive: () -> Unit = {}): PdfDocumentDetails {
+    override fun documentDetails(checkActive: () -> Unit): PdfDocumentDetails {
         check(!closed) { "The PDF has been closed." }
         input.checkActive = checkActive
         try {
@@ -79,22 +80,17 @@ internal class PdfEditFile(private val source: ParcelFileDescriptor, private val
         } finally { input.checkActive = {} }
     }
 
-    fun render(page: Int, maxSide: Int = 1800, checkActive: () -> Unit = {}): Bitmap =
-        renderRegion(page, wholePage, maxSide, checkActive)
-
     @Synchronized
-    fun renderRegion(page: Int, region: PdfEditBounds, maxSide: Int = 1800,
-        checkActive: () -> Unit = {}): Bitmap = pageOperation(page, checkActive) { pdfPage ->
+    override fun renderRegion(page: Int, region: PdfEditBounds, maxSide: Int,
+        checkActive: () -> Unit): Bitmap = pageOperation(page, checkActive) { pdfPage ->
         pdfPage.renderPdfRegion(region, maxSide, checkActive)
     }
 
     @Synchronized
-    fun renderPreview(page: Int, maxSide: Int = 1800,
-        removeAnnotations: Set<PdfEditItemKey> = emptySet(), annotationText: Map<PdfEditItemKey, String> = emptyMap(),
-        fields: Map<PdfEditItemKey, String> = emptyMap(), region: PdfEditBounds? = null,
-        replacedText: List<PdfEditAnnotation> = emptyList(),
-        annotationProperties: Map<PdfEditItemKey, PdfEditMarkChanges> = emptyMap(),
-        checkActive: () -> Unit = {}): Bitmap {
+    override fun renderPreview(page: Int, maxSide: Int,
+        removeAnnotations: Set<PdfEditItemKey>, annotationText: Map<PdfEditItemKey, String>,
+        fields: Map<PdfEditItemKey, String>, region: PdfEditBounds?, replacedText: List<PdfEditAnnotation>,
+        annotationProperties: Map<PdfEditItemKey, PdfEditMarkChanges>, checkActive: () -> Unit): Bitmap {
         val removed = removeAnnotations.filter { it.page == page }
         val text = annotationText.entries.filter { it.key.page == page }
         val properties = annotationProperties.entries.filter { it.key.page == page && !it.value.isEmpty }
@@ -141,9 +137,8 @@ internal class PdfEditFile(private val source: ParcelFileDescriptor, private val
     }
 
     @Synchronized
-    fun selectMarkupText(page: Int, start: PdfEditPoint, end: PdfEditPoint, word: Boolean,
-        replacement: Boolean = false,
-        checkActive: () -> Unit = {}): PdfEditTextSelection? {
+    override fun selectMarkupText(page: Int, start: PdfEditPoint, end: PdfEditPoint, word: Boolean,
+        replacement: Boolean, checkActive: () -> Unit): PdfEditTextSelection? {
         check(!closed) { "The PDF has been closed." }
         checkActive()
         val current = markupText?.takeIf { it.page == page } ?: pageOperation(page, checkActive) { native ->
@@ -174,6 +169,13 @@ internal class PdfEditFile(private val source: ParcelFileDescriptor, private val
         } else null
         return if (quads.isEmpty()) null else PdfEditTextSelection(bounds.normalize(from), bounds.normalize(to),
             bounds.normalize(Point(handles.ll_x, handles.ll_y)), bounds.normalize(Point(handles.lr_x, handles.lr_y)), quads, replacementText)
+    }
+
+    @Synchronized
+    fun writeTo(output: PdfEditOutput, plan: PdfEditPlan, checkActive: () -> Unit) {
+        check(!closed) { "The PDF has been closed." }
+        checkActive()
+        writeEditedPdf(ParcelFileDescriptor.dup(source.fileDescriptor), output, plan, password, checkActive)
     }
 
     private fun <T> pageOperation(index: Int, checkActive: () -> Unit, action: (PDFPage) -> T): T {
@@ -467,7 +469,7 @@ internal class PdfEditInput(descriptor: ParcelFileDescriptor, var checkActive: (
 }
 
 @Keep
-internal class PdfEditOutput(descriptor: ParcelFileDescriptor, private val maxBytes: Long = Long.MAX_VALUE) :
+internal class PdfEditOutput(val descriptor: ParcelFileDescriptor, val maxBytes: Long = Long.MAX_VALUE) :
     SeekableInputOutputStream {
     private val file = PdfEditCursor(descriptor)
     internal var checkActive: () -> Unit = {}

@@ -10,6 +10,8 @@ Install NDK 30.0.16248370 and CMake 3.22.1 through the SDK manager for the termi
 
 Install Rust 1.87 or later and put `cargo` on PATH for LunaCrypt. Install the Android targets with `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android`.
 
+Put GNU Make (`make` or `gmake`) and a POSIX `sh` on PATH for FFmpeg and LAME. CMake downloads and verifies the pinned source archives in `app/build/media-sources` on the first build. For an offline build, place the archives there as `ffmpeg-8.1.4.tar.xz` and `lame-3.100.tar.gz`. The source links are in [Third-party notices](THIRD_PARTY_NOTICES.md#third-party-notices).
+
 The app targets Java 17 bytecode. The `app` module uses Android Gradle Plugin's built-in Kotlin support; the `core` module uses the Kotlin JVM plugin.
 
 ## Code changes

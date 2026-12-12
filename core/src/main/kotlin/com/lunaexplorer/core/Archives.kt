@@ -5,6 +5,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
 import java.nio.file.StandardOpenOption
@@ -135,6 +137,8 @@ data class ArchiveProgress(
     val target: NodeRef? = null,
 )
 
+internal class ZipFolderCollision(val folder: String) : Exception()
+
 class ArchiveEngine(
     private val registry: ProviderRegistry,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -261,12 +265,14 @@ class ArchiveEngine(
         keepBoth: Boolean = false,
         onStage: (suspend (String, NodeRef?) -> Unit)? = null,
         checkSource: (suspend (Entry) -> Unit)? = null,
+        checkZipFolders: Boolean = false,
+        onRetained: RetainedObjects? = null,
+        overwriteStage: Boolean = false,
     ): Flow<ArchiveProgress> = flow {
         val source = registry.provider(archive)
         val item = source.stat(archive)
         checkSource?.invoke(item)
-        val verifiedSource = sourceDigest?.let { stageVerifiedSource(source, archive, it) }
-        try {
+        val result = withVerifiedSource(source, archive, sourceDigest, overwriteStage) { verifiedSource ->
             val target = registry.provider(parent)
             registry.protectVaultBacking(parent)
             val destination = if (into == null) parent else {
@@ -274,36 +280,39 @@ class ArchiveEngine(
                 val name = if (keepBoth) extractionName(target, parent, into, directory = true) else into
                 target.create(parent, name, directory = true).ref
             }
-            emit(ArchiveProgress(target = destination))
-            checkSource?.invoke(item)
             val format = formatOf(item.name)
+            val checkFolders = checkZipFolders && into == null && format == ArchiveFormat.ZIP
+            if (!checkFolders) emit(ArchiveProgress(target = destination))
+            checkSource?.invoke(item)
             var done = 0
             var bytes = 0L
             val verification = if (verify) ExtractionVerification() else null
-            val names = ExtractionNames(archive, keepBoth, onStage)
+            val names = ExtractionNames(archive, keepBoth, onStage, onRetained)
             val onMember: suspend (String, Boolean, InputStream) -> Unit = { name, directory, stream ->
                 bytes += unpack(target, destination, name, directory, stream, verification, names)
                 done++
                 emit(ArchiveProgress(name, done, 0, bytes))
             }
             when (format) {
-                ArchiveFormat.ZIP -> (verifiedSource?.let { FileChannel.open(it.toPath(), StandardOpenOption.READ) }
-                    ?: indexedSource(source, archive, format)).use { channel ->
-                    extractZip(channel, password, verify, onMember)
+                ArchiveFormat.ZIP -> (verifiedSource ?: indexedSource(source, archive, format)).use { channel ->
+                    extractZip(channel, password, verify, onMember) { zip ->
+                        if (checkFolders) {
+                            checkZipFolderCollisions(zip, target, destination)
+                            emit(ArchiveProgress(target = destination))
+                        }
+                    }
                 }
-                ArchiveFormat.SEVEN_Z -> (verifiedSource?.let { FileChannel.open(it.toPath(), StandardOpenOption.READ) }
-                    ?: indexedSource(source, archive, format)).use { channel ->
+                ArchiveFormat.SEVEN_Z -> (verifiedSource ?: indexedSource(source, archive, format)).use { channel ->
                     extractSevenZ(channel, item.name, password, verify, onMember)
                 }
-                ArchiveFormat.RAR -> (verifiedSource?.let { FileChannel.open(it.toPath(), StandardOpenOption.READ) }
-                    ?: indexedSource(source, archive, format)).use { channel ->
+                ArchiveFormat.RAR -> (verifiedSource ?: indexedSource(source, archive, format)).use { channel ->
                     extractRar(channel, password, target, destination, verification, names) { name, written ->
                         bytes += written
                         done++
                         emit(ArchiveProgress(name, done, 0, bytes))
                     }
                 }
-                else -> (verifiedSource?.inputStream() ?: source.openRead(archive)).use { raw ->
+                else -> (verifiedSource?.let(Channels::newInputStream) ?: source.openRead(archive)).use { raw ->
                     val buffered = raw.buffered(128 * 1024)
                     when (format) {
                         ArchiveFormat.TAR -> readTar(buffered, verify, onMember)
@@ -337,10 +346,9 @@ class ArchiveEngine(
                 verifyOutput()
                 onVerification?.invoke(verifyOutput)
             }
-            emit(ArchiveProgress(item.name, done, done, bytes, complete = true, produced = destination))
-        } finally {
-            verifiedSource?.delete()
+            ArchiveProgress(item.name, done, done, bytes, complete = true, produced = destination)
         }
+        emit(result)
     }.flowOn(dispatcher)
 
     fun formatOf(name: String): ArchiveFormat = archiveFormatOf(name) ?: ArchiveFormat.ZIP
@@ -492,17 +500,39 @@ class ArchiveEngine(
         }
     }
 
-    private suspend fun stageVerifiedSource(provider: StorageProvider, ref: NodeRef, digest: ByteArray): File {
+    private suspend fun withVerifiedSource(provider: StorageProvider, ref: NodeRef, digest: ByteArray?, overwrite: Boolean,
+        read: suspend (SeekableByteChannel?) -> ArchiveProgress): ArchiveProgress {
+        if (digest == null) return read(null)
         if (ref.isVaultEntry) throw StorageException(StorageError.UNSUPPORTED, "Extract without deleting the vault archive")
-        val staged = File.createTempFile("luna-extract", ".verified", stagingDirectory)
-        try {
-            staged.outputStream().use { output -> copy(provider, ref, output) }
-            staged.inputStream().use { input -> verifyBytes(input, digest) }
-            return staged
-        } catch (failure: Throwable) {
-            staged.delete()
-            throw failure
+        val folder = stagingDirectory ?: File(System.getProperty("java.io.tmpdir"))
+        val path = File(folder, "luna-extract-${UUID.randomUUID()}.verified").toPath()
+        return FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.READ,
+            StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE).use { staged ->
+            // A conflict or failed verification can also leave a complete copy in the temporary file.
+            val cleanup = if (overwrite) AutoCloseable { overwriteVerifiedStage(staged) } else null
+            cleanup.use {
+                val channel = NonClosingChannel(staged)
+                Channels.newOutputStream(channel).use { output -> copy(provider, ref, output) }
+                staged.position(0)
+                Channels.newInputStream(channel).use { input -> verifyBytes(input, digest) }
+                staged.position(0)
+                read(channel)
+            }
         }
+    }
+
+    private fun overwriteVerifiedStage(stage: FileChannel) {
+        val zeros = ByteBuffer.allocate(128 * 1024)
+        var remaining = stage.size()
+        stage.position(0)
+        while (remaining > 0) {
+            zeros.clear()
+            zeros.limit(minOf(zeros.capacity().toLong(), remaining).toInt())
+            val count = stage.write(zeros)
+            if (count == 0) throw StorageException(StorageError.IO, "Could not overwrite the temporary archive")
+            remaining -= count
+        }
+        stage.force(true)
     }
 
     /** The provider's channel, or a temporary local copy that is deleted on close. */
@@ -535,29 +565,49 @@ class ArchiveEngine(
         }
     }
 
+    private suspend fun checkZipFolderCollisions(zip: SeekableZip, target: StorageProvider, destination: NodeRef) {
+        // Check implicit folders in the central directory before the first member can be written.
+        val folders = mutableSetOf<String>()
+        val entries = zip.entries
+        while (entries.hasMoreElements()) {
+            currentCoroutineContext().ensureActive()
+            val entry = entries.nextElement()
+            val path = archivePathSegments(zipMemberName(entry))
+            if (path.size > 1 || path.isNotEmpty() && entry.isDirectory) folders.add(path.first())
+        }
+        if (folders.isEmpty()) return
+        target.list(destination, complete = true).collect { batch ->
+            val existing = batch.firstOrNull { it.directory && !it.link && it.name in folders }
+            if (existing != null) throw ZipFolderCollision(existing.name)
+        }
+    }
+
     private suspend fun extractZip(
         channel: SeekableByteChannel,
         password: String,
         verify: Boolean,
         onMember: suspend (String, Boolean, InputStream) -> Unit,
+        beforeMembers: suspend (SeekableZip) -> Unit,
     ) {
         val job = currentCoroutineContext().job
         val watched = JobChannel(NonClosingChannel(channel), job)
         try {
-            SeekableZip.builder().setSeekableByteChannel(watched).setCharset("CP437")
+            SeekableZip.builder().setSeekableByteChannel(watched).setCharset(ZIP_LEGACY_CHARSET)
                 .setIgnoreLocalFileHeader(true).get().use { zip ->
+                beforeMembers(zip)
                 val entries = zip.entriesInPhysicalOrder
                 val end = channel.size()
                 while (entries.hasMoreElements()) {
                     job.ensureActive()
                     val entry = entries.nextElement()
+                    val name = zipMemberName(entry)
                     if (verify && entry.isUnixSymlink) {
-                        throw StorageException(StorageError.UNSUPPORTED, "Archive contains a symbolic link: ${entry.name}")
+                        throw StorageException(StorageError.UNSUPPORTED, "Archive contains a symbolic link: $name")
                     }
                     val stream = ChannelSlice(watched, entry.localHeaderOffset, end).buffered(128 * 1024)
                     // Stored members with data descriptors may have no sizes in their local headers.
                     decryptZipMember(stream, entry, null, password).use {
-                        onMember(entry.name, entry.isDirectory, it)
+                        onMember(name, entry.isDirectory, it)
                     }
                 }
             }
@@ -703,16 +753,18 @@ class ArchiveEngine(
         if (!names.keepBoth && existing?.ref == names.archive) {
             throw StorageException(StorageError.CONFLICT, "Extraction would replace the source archive")
         }
-        val replace = existing?.takeIf { !names.keepBoth && (it.ref.isVaultEntry || names.archive.isVaultEntry) }
-        if (!names.keepBoth && existing != null) {
-            registry.protectVaultBacking(existing.ref)
-            if (existing.directory || existing.name != name || existing.ref in names.files) {
-                throw StorageException(StorageError.CONFLICT, "Name collision: $rawName and ${existing.name}")
+        val replace = existing?.takeUnless { names.keepBoth }
+        if (replace != null) {
+            registry.protectVaultBacking(replace.ref)
+            if (replace.directory || replace.name != name || replace.ref in names.files) {
+                throw StorageException(StorageError.CONFLICT, "Name collision: $rawName and ${replace.name}")
             }
-            if (replace == null) target.delete(existing.ref)
-            else if (Capability.ATOMIC_REPLACE !in target.stat(parent).capabilities || Feature.UNGUARDED_REPLACE in target.features) {
+            val folder = target.stat(parent)
+            if ((replace.ref.isVaultEntry || names.archive.isVaultEntry) &&
+                (Capability.ATOMIC_REPLACE !in folder.capabilities || Feature.UNGUARDED_REPLACE in target.features)) {
                 throw StorageException(StorageError.UNSUPPORTED, "This storage cannot safely replace $name; rename conflicting files")
             }
+            requireSafeReplacement(folder, replace, sourceDirectory = false)
         }
         val outputName = if (names.keepBoth && existing != null) extractionName(target, parent, name, directory = false) else name
         val stagedName = if (replace != null) archiveStagingName() else outputName
@@ -739,7 +791,7 @@ class ArchiveEngine(
                 registry.protectVaultBacking(parent)
                 registry.protectVaultBacking(replace.ref)
                 commitStarted = true
-                target.commit(created.ref, parent, outputName, replace)
+                target.commit(created.ref, parent, outputName, replace, names.onRetained)
             }
             if (replace != null) names.onStage?.invoke(stagedName, null)
             names.files += result.ref
@@ -758,7 +810,8 @@ class ArchiveEngine(
         val directories = mutableSetOf<NodeRef>()
     }
 
-    private class ExtractionNames(val archive: NodeRef, val keepBoth: Boolean, val onStage: (suspend (String, NodeRef?) -> Unit)?) {
+    private class ExtractionNames(val archive: NodeRef, val keepBoth: Boolean,
+        val onStage: (suspend (String, NodeRef?) -> Unit)?, val onRetained: RetainedObjects?) {
         val folders = mutableMapOf<String, NodeRef>()
         val files = mutableSetOf<NodeRef>()
         val filePaths = mutableSetOf<String>()

@@ -193,6 +193,20 @@ class PdfViewportTest {
         }
     }
 
+    @Test fun `a wide section can pan at normal zoom without shrinking other pages`() {
+        val state = state(PdfDirection.VERTICAL, PdfPageLayout.CONTINUOUS)
+        state.updateViewport(IntSize(300, 400))
+        state.showPageOverflow(0, 620)
+
+        assertEquals(Rect(0f, 0f, 620f, 400f), state.bounds(0))
+        state.panBy(Offset(-320f, 0f), true)
+        assertEquals(Rect(-320f, 0f, 300f, 400f), state.bounds(0))
+        assertEquals(1f, state.zoom, .01f)
+
+        state.panBy(Offset(0f, -408f), true)
+        assertEquals(Rect(0f, 0f, 300f, 400f), state.bounds(1))
+    }
+
     @Test fun `disabling page swipes still permits zoomed panning within the current page`() {
         val state = state(PdfDirection.VERTICAL, PdfPageLayout.CONTINUOUS)
         state.updateViewport(IntSize(300, 400))

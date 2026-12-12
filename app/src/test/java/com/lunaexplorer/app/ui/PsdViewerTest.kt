@@ -1,8 +1,11 @@
 package com.lunaexplorer.app.ui
 
 import android.graphics.BitmapFactory
+import androidx.activity.OnBackPressedDispatcherOwner
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
+import androidx.compose.ui.unit.height
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.core.PsdBlendMode
@@ -10,11 +13,14 @@ import com.lunaexplorer.core.PsdDocument
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -73,6 +79,25 @@ class PsdViewerTest : RobolectricBrowserUiTest() {
         assertArrayEquals(original, source.readBytes())
         compose.onNode(hasContentDescription("Close") and inDialog).performClick()
         compose.onNodeWithText("Discard changes?").assertDoesNotExist()
+    }
+
+    @Test fun overwritesALayeredPsdAfterConfirmation() {
+        val original = singleLayerPsd()
+        openPsd(original)
+        val source = fixture.directory.resolve("art.psd")
+        val inDialog = hasAnyAncestor(isDialog())
+        compose.onNodeWithContentDescription("Hide Paint").performClick()
+        compose.onNodeWithContentDescription("Save a copy").performClick()
+        awaitText("Overwrite original")
+        compose.onNode(hasText("Overwrite original") and hasClickAction() and inDialog).performClick()
+        compose.onNodeWithText("Overwrite original?").assertIsDisplayed()
+        assertArrayEquals(original, source.readBytes())
+        compose.onNode(hasText("Overwrite") and hasClickAction() and inDialog).performClick()
+
+        awaitCondition("The edited PSD replaced its original", 30_000) {
+            fixture.graph.database.queue.value.any { it.title == "Save art.psd" && it.status == "SUCCEEDED" }
+        }
+        assertFalse(PsdDocument.read(source.readBytes()).layers.single().visible)
     }
 
     @Test fun editsNamesAndPreviewsVisibilityIndependently() {
@@ -141,6 +166,56 @@ class PsdViewerTest : RobolectricBrowserUiTest() {
         compose.onNodeWithContentDescription("Hide transparency grid").performClick()
         compose.onNodeWithContentDescription("Show transparency grid").performClick()
         compose.onNodeWithContentDescription("Hide transparency grid").assertExists()
+    }
+
+    @Test fun fullScreenKeepsTheEditedPreviewAndBackRestoresTheLayerInspector() {
+        openPsd(singleLayerPsd())
+        val dialog = ShadowDialog.getLatestDialog() as OnBackPressedDispatcherOwner
+        val image = compose.onNode(hasContentDescription("art.psd") and hasAnyAncestor(isDialog()))
+        fun awaitPreview() = awaitCondition("Layer preview rendered", 10_000) {
+            compose.onAllNodes(hasContentDescription("Export PNG") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        fun sample() = image.captureToImage().asAndroidBitmap().let { it.getPixel(it.width / 4, it.height / 2) }
+        awaitPreview()
+        compose.onNodeWithContentDescription("Hide transparency grid").performClick()
+        val original = sample()
+        compose.onNode(hasText("Paint") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
+        compose.onNodeWithContentDescription("Hide Paint").performClick()
+        awaitPreview()
+        val hidden = sample()
+        assertNotEquals(original, hidden)
+        val height = image.getUnclippedBoundsInRoot().height
+
+        compose.onNodeWithContentDescription("Full screen").performClick()
+        compose.onNodeWithContentDescription("Exit full screen").assertIsDisplayed()
+        compose.onNodeWithTag("psdLayers").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Undo").assertDoesNotExist()
+        assertTrue(image.getUnclippedBoundsInRoot().height > height)
+        assertEquals(hidden, sample())
+        image.performTouchInput { click() }
+        awaitCondition("Preview controls hidden", 5_000) {
+            compose.onAllNodesWithContentDescription("Exit full screen").fetchSemanticsNodes().isEmpty()
+        }
+        image.performTouchInput { click() }
+        awaitText("1:1")
+        compose.onNodeWithText("1:1").performClick()
+        compose.onNodeWithText("100%").assertIsDisplayed()
+        compose.runOnUiThread { dialog.onBackPressedDispatcher.onBackPressed() }
+        compose.onNodeWithText("Discard changes?").assertDoesNotExist()
+        compose.onNodeWithTag("psdLayerName").assertExists()
+        compose.onNodeWithContentDescription("Show Paint").assertExists()
+        compose.onNodeWithContentDescription("Show transparency grid").assertExists()
+        compose.onNodeWithText("100%").assertIsDisplayed()
+        compose.onNodeWithText("Fit").performClick()
+
+        compose.onNodeWithContentDescription("Compare with original").performClick()
+        awaitPreview()
+        compose.onNodeWithContentDescription("Full screen").performClick()
+        assertNotEquals(hidden, sample())
+        compose.onNodeWithContentDescription("Exit full screen").performClick()
+        compose.onNodeWithContentDescription("Show current preview").performClick()
+        compose.onNodeWithContentDescription("Undo").performClick()
+        compose.onNodeWithContentDescription("Hide Paint").assertExists()
     }
 
     @Test fun identifiesAReconstructedLayerPreviewWithoutVisibilityOverrides() {

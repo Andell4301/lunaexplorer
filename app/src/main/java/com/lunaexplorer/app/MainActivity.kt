@@ -37,6 +37,7 @@ import com.lunaexplorer.app.storage.fileShareChooser
 import com.lunaexplorer.app.storage.storageUri
 import com.lunaexplorer.app.ui.ActivityPictureInPicture
 import com.lunaexplorer.app.ui.BrowserViewModel
+import com.lunaexplorer.app.ui.FilePickerActions
 import com.lunaexplorer.app.ui.LocalAppScreenLock
 import com.lunaexplorer.app.ui.LocalPictureInPicture
 import com.lunaexplorer.app.ui.LocalVaultOverview
@@ -53,19 +54,23 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
 import java.util.UUID
 
-class MainActivity : FragmentActivity() {
+open class MainActivity : FragmentActivity() {
     private val graph get() = (application as LunaApplication).graph
     private lateinit var vm: BrowserViewModel
     private val requestedFolder = mutableStateOf<String?>(null)
     private val requestedFile = mutableStateOf<ViewerAdvertising.FileRequest?>(null)
     private val requestedQueue = mutableStateOf(false)
     private val requestedTerminal = mutableStateOf(false)
+    private var filePicker: FilePickerRequest? = null
+    private var returningFiles by mutableStateOf(false)
     private lateinit var pictureInPicture: ActivityPictureInPicture
     private lateinit var authentication: DeviceAuthentication
     private lateinit var screenLock: AppScreenLock
@@ -85,6 +90,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onUserLeaveHint() {
+        if (::pictureInPicture.isInitialized) pictureInPicture.leaving()
         vaultOverview.leaving(true)
         vaultThumbnailForeground(false)
         if (::screenLock.isInitialized) screenLock.leaving()
@@ -108,6 +114,7 @@ class MainActivity : FragmentActivity() {
     @androidx.annotation.RequiresApi(29)
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
         topResumed = isTopResumedActivity
+        if (!topResumed && ::pictureInPicture.isInitialized) pictureInPicture.leaving()
         vaultThumbnailForeground(resumed && topResumed)
         vaultOverview.leaving(!isTopResumedActivity)
         if (::screenLock.isInitialized) screenLock.topResumed(isTopResumedActivity)
@@ -137,12 +144,12 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStart() {
-        graph.fileVaults.foreground()
+        if (::vm.isInitialized && ++startedBrowsers == 1) graph.fileVaults.foreground()
         super.onStart()
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations) {
+        if (::vm.isInitialized && --startedBrowsers == 0 && !isChangingConfigurations) {
             graph.fileVaults.background(vm.state.value.preferences.vaultLockTimeoutMinutes)
         }
         super.onStop()
@@ -150,8 +157,14 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (this is FilePickerActivity) {
+            filePicker = runCatching { FilePickerRequest.from(intent) }.getOrNull()
+            if (filePicker == null) { finish(); return }
+        }
+        val request = filePicker
+        val appGraph = graph
         vm = ViewModelProvider(this, viewModelFactory {
-            initializer { BrowserViewModel(application, graph) }
+            initializer { BrowserViewModel(application, appGraph, request?.let { { ref -> it.allowsLocation(ref, appGraph.providers) } }) }
         })[BrowserViewModel::class.java]
         authentication = DeviceAuthentication(this)
         requestedFolder.value = Shortcuts.folderFrom(intent)
@@ -160,14 +173,20 @@ class MainActivity : FragmentActivity() {
         if (savedInstanceState == null) requestedQueue.value = intent.action == ProcedureNotifications.ACTION
         if (savedInstanceState == null) requestedTerminal.value = intent.action == TerminalService.ACTION_OPEN
         pictureInPicture = ActivityPictureInPicture(this)
-        screenLock = AppScreenLock(this, vaultOverview)
+        screenLock = AppScreenLock(this, vaultOverview, appGraph.appScreenLockGrace)
+        lifecycleScope.launch {
+            combine(vm.state, appGraph.appScreenLockSettings) { state, liveLock ->
+                if (!state.ready) null
+                else if (request != null && liveLock != null) liveLock
+                else state.preferences.appScreenLockSettings
+            }.filterNotNull().collect(screenLock::configure)
+        }
         enableEdgeToEdge()
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()
             val canAccess = screenLock.canAccess
             val showVaultThumbnails = vaultThumbnailsForeground && canAccess
             SideEffect {
-                if (state.ready) screenLock.configure(state.preferences.appScreenLock)
                 graph.thumbnails.setVaultThumbnailsForeground(vaultThumbnailsForeground && screenLock.canAccess)
             }
             val volumes = graph.fileVaults
@@ -246,9 +265,12 @@ class MainActivity : FragmentActivity() {
             }
             val working = state.operations.any { it.status == "QUEUED" || it.status == "RUNNING" }
             val unlockedVaults by volumes.unlocked.collectAsStateWithLifecycle()
-            val needsNotifications = working || unlockedVaults.isNotEmpty()
+            val playbackAlerts = state.preferences.run {
+                appScreenLock && (!playbackWhileAppLocked || !pipWhileAppLocked)
+            }
+            val needsNotifications = working || unlockedVaults.isNotEmpty() || playbackAlerts
             LaunchedEffect(needsNotifications, canAccess) {
-                if (!notificationRequested && canAccess && needsNotifications && Build.VERSION.SDK_INT >= 33 &&
+                if (request == null && !notificationRequested && canAccess && needsNotifications && Build.VERSION.SDK_INT >= 33 &&
                     ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                     notificationRequested = true
                     notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -256,10 +278,13 @@ class MainActivity : FragmentActivity() {
             }
 
             if (!screenLock.hasOpened) return@setContent
-            val pip = pictureInPicture.takeUnless { state.preferences.appScreenLock }
+            val pip = pictureInPicture.takeUnless { request != null }
             CompositionLocalProvider(LocalPictureInPicture provides pip, LocalVaultOverview provides vaultOverview,
                 LocalVaultThumbnailsVisible provides showVaultThumbnails, LocalAppScreenLock provides screenLock) {
                 LunaApp(vm, LunaActions(
+                    filePicker = request?.let {
+                        FilePickerActions(it.allowMultiple, { entry -> it.accepts(entry, graph.providers) }, returningFiles, ::finish)
+                    },
                     grantFolder = { path ->
                         try {
                             folderPicker.launch(DeviceStorage.pickerIntent(path))
@@ -319,7 +344,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onDestroy() {
         vaultOverview.close()
-        authentication.close()
+        if (::authentication.isInitialized) authentication.close()
         super.onDestroy()
     }
 
@@ -361,6 +386,14 @@ class MainActivity : FragmentActivity() {
 
     private suspend fun shareFiles(entries: List<Entry>): String? {
         if (entries.isEmpty()) return null
+        val request = filePicker
+        if (request != null) {
+            if (returningFiles || !screenLock.canAccess) return null
+            if ((!request.allowMultiple && entries.size != 1) || entries.any { !request.accepts(it, graph.providers) }) {
+                return "Choose a file that matches the request"
+            }
+            returningFiles = true
+        }
         val vaultFiles = entries.filter { it.ref.isVaultEntry }
         var vaultUris = emptyList<Uri>()
         var handoff: Closeable? = null
@@ -369,6 +402,7 @@ class MainActivity : FragmentActivity() {
                 entries.filterNot { it.ref.isVaultEntry }.associate { entry ->
                     val current = graph.providers.provider(entry.ref).stat(entry.ref)
                     require(!current.directory && Capability.READ in current.capabilities) { "Choose a readable file to open or share" }
+                    require(request == null || request.accepts(current, graph.providers)) { "File type or location changed" }
                     entry.ref to ShareStream(current, storageUri(this@MainActivity, graph.providers, entry.ref))
                 }
             }
@@ -385,7 +419,13 @@ class MainActivity : FragmentActivity() {
                     ShareStream(graph.vaultShares.entry(uri), uri)
                 } else ordinary.getValue(entry.ref)
             }
-            startActivity(fileShareChooser(files))
+            if (request == null) startActivity(fileShareChooser(files))
+            else {
+                if (!screenLock.canAccess || isFinishing) return null
+                require(files.all { request.accepts(it.entry, graph.providers) }) { "File type or location changed" }
+                setResult(RESULT_OK, filePickerResult(files))
+                finish()
+            }
             vaultUris = emptyList()
             handoff = null
             null
@@ -393,6 +433,7 @@ class MainActivity : FragmentActivity() {
         catch (_: ActivityNotFoundException) { "No installed app can share this file type" }
         catch (error: Exception) {
             when {
+                request != null && vaultFiles.isEmpty() -> "Could not return the selected files: ${error.message}"
                 vaultFiles.isEmpty() && entries.size == 1 -> "Could not share the file: ${error.message}"
                 vaultFiles.isEmpty() -> "Could not share the files: ${error.message}"
                 error is java.io.FileNotFoundException -> "Vault file unavailable. Select it again."
@@ -402,6 +443,7 @@ class MainActivity : FragmentActivity() {
         } finally {
             vaultUris.forEach(graph.vaultShares::revoke)
             handoff?.close()
+            if (request != null) returningFiles = false
         }
     }
 
@@ -429,4 +471,6 @@ class MainActivity : FragmentActivity() {
             finally { handoff?.close() }
         }
     }
+
+    private companion object { var startedBrowsers = 0 }
 }

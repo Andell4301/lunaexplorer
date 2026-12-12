@@ -11,13 +11,11 @@ import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
 import java.nio.file.StandardOpenOption
 import java.util.UUID
-import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
-import java.util.zip.ZipInputStream
 import org.apache.commons.compress.archivers.tar.TarFile
-import org.apache.commons.compress.archivers.zip.UnicodePathExtraField
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
 import org.apache.commons.compress.archivers.zip.ZipFile as SeekableZip
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -266,15 +264,7 @@ class ArchiveProvider(
     private fun archiveOf(handle: String): Opened = synchronized(opened) { opened[handle] }
         ?: throw StorageException(StorageError.DISCONNECTED, "This archive is no longer open")
 
-    // The Unicode Path extra field is valid only when its CRC matches the raw non-UTF-8 name.
-    private fun pathOf(entry: ZipArchiveEntry): String {
-        val unicode = if (entry.generalPurposeBit.usesUTF8ForNames()) null else entry.rawName?.let { raw ->
-            (entry.getExtraField(UnicodePathExtraField.UPATH_ID) as? UnicodePathExtraField)
-                ?.takeIf { field -> CRC32().apply { update(raw) }.value == field.nameCRC32 }
-                ?.unicodeName?.let { String(it, Charsets.UTF_8) }
-        }
-        return normalizedMemberPath(unicode ?: entry.name)
-    }
+    private fun pathOf(entry: ZipArchiveEntry): String = normalizedMemberPath(zipMemberName(entry))
 
     private fun memberOf(path: String, entry: ZipEntry, encrypted: Boolean) = ArchiveMember(
         path = path,
@@ -349,7 +339,7 @@ class ArchiveProvider(
      * Reads the central directory through a seekable channel, skipping per-member local headers,
      * and keeps the channel open for member reads.
      *
-     * Stream-only sources and files without a usable ZIP directory fall back to [ZipInputStream],
+     * Stream-only sources and files without a usable ZIP directory fall back to [ZipArchiveInputStream],
      * which inflates preceding members to locate each header. That walk cannot pass an encrypted
      * member, so such archives are staged to a local copy whose directory is then read.
      * Cancellation and channel failures propagate without fallback.
@@ -369,7 +359,7 @@ class ArchiveProvider(
             val total = runCatching { channel.size() }.getOrNull()
             val watched = WatchedChannel(channel, job) { report(ArchiveReading(it, total, fromStart = false)) }
             val zip = runCatching {
-                SeekableZip.builder().setSeekableByteChannel(watched).setIgnoreLocalFileHeader(true).get()
+                SeekableZip.builder().setSeekableByteChannel(watched).setCharset(ZIP_LEGACY_CHARSET).setIgnoreLocalFileHeader(true).get()
             }.getOrNull()
             if (zip == null) {
                 runCatching { channel.close() }
@@ -390,19 +380,22 @@ class ArchiveProvider(
         try {
             raw.use {
                 val watched = WatchedStream(raw, job) { report(ArchiveReading(it, total, fromStart = true)) }
-                ZipInputStream(watched.buffered(128 * 1024)).use { zip ->
+                ZipArchiveInputStream(watched.buffered(128 * 1024), ZIP_LEGACY_CHARSET).use { zip ->
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val entry = try {
-                            zip.nextEntry
+                            zip.nextMember()
                         } catch (refused: ZipException) {
                             // Encrypted members, and stored members with data descriptors, need the
                             // central directory; a local copy provides it.
                             refusedByWalk = true
                             null
                         } ?: break
-                        index.add(memberOf(normalizedMemberPath(entry.name), entry, encrypted = false))
-                        zip.closeEntry()
+                        if (!zip.canReadEntryData(entry)) {
+                            refusedByWalk = true
+                            break
+                        }
+                        index.add(memberOf(pathOf(entry), entry, encrypted = false))
                     }
                 }
                 report(ArchiveReading(watched.bytes, total, fromStart = true), closing = true)
@@ -418,7 +411,7 @@ class ArchiveProvider(
         val staged = stage(provider, archive, ".zip", job, report, total)
         val local = FileChannel.open(staged.toPath(), StandardOpenOption.READ)
         val zip = try {
-            SeekableZip.builder().setSeekableByteChannel(local).setIgnoreLocalFileHeader(true).get()
+            SeekableZip.builder().setSeekableByteChannel(local).setCharset(ZIP_LEGACY_CHARSET).setIgnoreLocalFileHeader(true).get()
         } catch (failure: Throwable) {
             runCatching { local.close() }
             staged.delete()
@@ -838,7 +831,7 @@ class ArchiveProvider(
      */
     private fun zipMember(channel: SeekableByteChannel, path: String, password: String?, budget: ReadBudget?): InputStream? =
         runCatching {
-            val zip = SeekableZip.builder().setSeekableByteChannel(channel).setIgnoreLocalFileHeader(true).get()
+            val zip = SeekableZip.builder().setSeekableByteChannel(channel).setCharset(ZIP_LEGACY_CHARSET).setIgnoreLocalFileHeader(true).get()
             try {
                 val entry = zip.entries.asSequence().lastOrNull { pathOf(it) == path }
                 when {
@@ -864,13 +857,12 @@ class ArchiveProvider(
 
     /** Walks a zip stream to [path]; the caller owns the stream and closing it closes the source. */
     private fun walkZip(raw: InputStream, path: String, check: () -> Unit): InputStream {
-        val zip = ZipInputStream(raw.buffered(128 * 1024))
+        val zip = ZipArchiveInputStream(raw.buffered(128 * 1024), ZIP_LEGACY_CHARSET)
         try {
             while (true) {
                 check()
-                val entry = zip.nextEntry ?: break
-                if (normalizedMemberPath(entry.name) == path) return zip
-                zip.closeEntry()
+                val entry = zip.nextMember() ?: break
+                if (pathOf(entry) == path) return zip
             }
             throw StorageException(StorageError.NOT_FOUND, "That item is not in this archive")
         } catch (failure: Throwable) {

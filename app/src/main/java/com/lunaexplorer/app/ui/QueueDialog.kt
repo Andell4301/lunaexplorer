@@ -5,6 +5,7 @@ package com.lunaexplorer.app.ui
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -26,14 +27,32 @@ import com.lunaexplorer.core.*
 @Composable
 internal fun QueueDialog(
     operations: List<QueueItem>,
+    focusId: String?,
+    moreHistory: Boolean,
+    onFocusHandled: (String) -> Unit,
     includeExtension: Boolean,
     onRemember: (Boolean) -> Unit,
     onCancel: (String) -> Unit,
     onConflict: (String, ConflictPolicy, String?) -> Unit,
     onInspect: (String) -> Unit,
     onReport: (String) -> Unit,
+    onSaveReport: (String) -> Unit,
+    onRemoveHistory: (String) -> Unit,
+    onClearHistory: () -> Unit,
+    onShowOlder: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val listState = rememberLazyListState()
+    val hasHistory = moreHistory || operations.any { it.isHistoryEntry }
+    var clearHistory by rememberSaveable { mutableStateOf(false) }
+    var removeId by rememberSaveable { mutableStateOf<String?>(null) }
+    val focusIndex = if (focusId == null) -1 else operations.indexOfFirst { it.id == focusId }
+    LaunchedEffect(focusId, focusIndex) {
+        if (focusId != null && focusIndex >= 0) {
+            listState.requestScrollToItem(focusIndex)
+            onFocusHandled(focusId)
+        }
+    }
     Dialog(onDismissRequest = onDismiss, properties = vaultDialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.widthIn(max = 620.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 32.dp).heightIn(max = 680.dp),
             shape = RoundedCornerShape(20.dp), tonalElevation = 4.dp) {
@@ -43,18 +62,49 @@ internal fun QueueDialog(
                     ToolIcon(Icons.Outlined.Close, "Close", onClick = onDismiss)
                 }
                 HorizontalDivider()
-                if (operations.isEmpty()) {
+                if (hasHistory) {
+                    Row(Modifier.fillMaxWidth().padding(end = 12.dp), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = { clearHistory = true }) { Text("Clear history") }
+                    }
+                    HorizontalDivider()
+                }
+                if (operations.isEmpty() && !moreHistory) {
                     Column(Modifier.padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(Icons.Outlined.TaskAlt, null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.height(10.dp))
                         Text("Nothing running", style = MaterialTheme.typography.titleMedium)
                     }
-                } else FastLazyColumn(Modifier.weight(1f, fill = false), contentPadding = PaddingValues(vertical = 4.dp)) {
+                } else FastLazyColumn(Modifier.weight(1f, fill = false), state = listState, contentPadding = PaddingValues(vertical = 4.dp)) {
                     items(operations, key = { it.id }) { operation ->
-                        OperationRow(operation, includeExtension, onRemember, onCancel, onConflict, onInspect, onReport)
+                        OperationRow(operation, includeExtension, onRemember, onCancel, onConflict, onInspect, onReport,
+                            onSaveReport, onRemoveHistory = { removeId = it })
+                    }
+                    if (moreHistory) item {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = onShowOlder) { Text("Show older") }
+                        }
                     }
                 }
             }
+        }
+        if (clearHistory && hasHistory) {
+            AlertDialog(
+                properties = vaultDialogProperties(),
+                onDismissRequest = { clearHistory = false },
+                title = { Text("Clear operation history?") },
+                confirmButton = { TextButton(onClick = { clearHistory = false; onClearHistory() }) { Text("Clear") } },
+                dismissButton = { TextButton(onClick = { clearHistory = false }) { Text("Cancel") } },
+            )
+        }
+        removeId?.let { id -> operations.firstOrNull { it.id == id && it.isHistoryEntry } }?.let { operation ->
+            AlertDialog(
+                properties = vaultDialogProperties(),
+                onDismissRequest = { removeId = null },
+                title = { Text("Remove from history?") },
+                text = { Text(operation.title) },
+                confirmButton = { TextButton(onClick = { removeId = null; onRemoveHistory(operation.id) }) { Text("Remove") } },
+                dismissButton = { TextButton(onClick = { removeId = null }) { Text("Cancel") } },
+            )
         }
     }
 }
@@ -68,6 +118,8 @@ private fun OperationRow(
     onConflict: (String, ConflictPolicy, String?) -> Unit,
     onInspect: (String) -> Unit,
     onReport: (String) -> Unit,
+    onSaveReport: (String) -> Unit,
+    onRemoveHistory: (String) -> Unit,
 ) {
     var expanded by rememberSaveable(operation.id) { mutableStateOf(false) }
     val status = operation.status.uppercase()
@@ -113,7 +165,7 @@ private fun OperationRow(
                 if (operation.conflictFolders) {
                     TextButton(onClick = { onConflict(operation.id, ConflictPolicy.MERGE, null) }) { Text("Merge") }
                 }
-                if (operation.conflictFiles || !operation.conflictFolders) {
+                if (operation.conflictFiles || operation.conflicts.isEmpty()) {
                     TextButton(onClick = { onConflict(operation.id, ConflictPolicy.REPLACE, null) }) { Text("Overwrite") }
                 }
                 TextButton(onClick = { onConflict(operation.id, ConflictPolicy.KEEP_BOTH, null) }) { Text("Keep both") }
@@ -152,9 +204,13 @@ private fun OperationRow(
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().fastHorizontalScroll(rememberScrollState())) {
+            FlowRow(Modifier.fillMaxWidth()) {
                 TextButton(onClick = { onInspect(operation.id) }) { Text("Inspect destination") }
                 TextButton(onClick = { onReport(operation.id) }) { Text("Share report") }
+                TextButton(onClick = { onSaveReport(operation.id) }) { Text("Save report") }
+                if (operation.isHistoryEntry) {
+                    TextButton(onClick = { onRemoveHistory(operation.id) }) { Text("Remove from history") }
+                }
             }
         }
     }

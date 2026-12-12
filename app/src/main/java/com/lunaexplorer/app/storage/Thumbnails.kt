@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -14,7 +13,6 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
-import android.graphics.pdf.PdfRenderer
 import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -26,6 +24,7 @@ import android.util.LruCache
 import androidx.core.graphics.createBitmap
 import androidx.exifinterface.media.ExifInterface
 import com.lunaexplorer.app.debug.DebugLog
+import com.lunaexplorer.app.ui.renderWorkerPdfThumbnail
 import com.lunaexplorer.core.ArchiveProvider
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Capability
@@ -267,7 +266,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
             val descriptor = runBlocking {
                 ViewerFiles.vaultPdf(provider, current, minOf(limit, ReadingDocument.MAX_FILE_BYTES), budget, signal::throwIfCanceled)
             }
-            return firstPdfPage(descriptor, sizePx)
+            return firstPdfPage(descriptor, sizePx, signal)
         }
         val made = if (previewableImage(entry)) {
             previewChannel(provider, entry.ref, budget)?.use { channel ->
@@ -311,7 +310,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
             entry.mimeType == "application/vnd.android.package-archive" -> path?.let(::apkIcon)
             entry.name.substringAfterLast('.', "").lowercase() in BUNDLE_EXTENSIONS ->
                 path?.let(::bundleIcon)
-            entry.mimeType == "application/pdf" -> firstPdfPage(entry.ref, path, sizePx)
+            entry.mimeType == "application/pdf" -> firstPdfPage(entry.ref, path, sizePx, signal)
             entry.mimeType.startsWith("video/") -> videoFrame(path, uri, sizePx)
             entry.mimeType.startsWith("audio/") -> albumArt(path, uri, sizePx)
             else -> image(entry.ref, path, uri, sizePx, budget, signal)
@@ -325,7 +324,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
             entry.mimeType == "application/vnd.android.package-archive" -> staged(entry, provider, signal, budget) { apkIcon(it.absolutePath) }
             extension in BUNDLE_EXTENSIONS -> staged(entry, provider, signal, budget) { bundleIcon(it.absolutePath, keep = false) }
             entry.mimeType == "application/pdf" -> staged(entry, provider, signal, budget) {
-                firstPdfPage(entry.ref, it.absolutePath, sizePx)
+                firstPdfPage(entry.ref, it.absolutePath, sizePx, signal)
             }
             entry.mimeType.startsWith("image/") -> image(entry.ref, null, null, sizePx, budget, signal)
             entry.mimeType.startsWith("video/") || entry.mimeType.startsWith("audio/") ->
@@ -551,37 +550,25 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         }
     }
 
-    private fun firstPdfPage(ref: NodeRef, path: String?, sizePx: Int): Bitmap? {
+    private fun firstPdfPage(ref: NodeRef, path: String?, sizePx: Int, signal: CancellationSignal): Bitmap? {
         val descriptor = runCatching {
             when {
                 path != null -> ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
                 else -> (registry.provider(ref) as? ContentAddressable)?.contentUri(ref)?.let { resolver.openFileDescriptor(it, "r") }
             }
         }.getOrNull() ?: return null
-        return firstPdfPage(descriptor, sizePx)
+        return firstPdfPage(descriptor, sizePx, signal)
     }
 
     /** Closes [descriptor]. */
-    private fun firstPdfPage(descriptor: ParcelFileDescriptor, sizePx: Int): Bitmap? {
-        return descriptor.use { file ->
-            runCatching {
-                PdfRenderer(file).use { renderer ->
-                    if (renderer.pageCount == 0) return@runCatching null
-                    renderer.openPage(0).use { page ->
-                        val scale = (sizePx.toFloat() / maxOf(page.width, page.height, 1)).coerceAtMost(1f)
-                        val bitmap = Bitmap.createBitmap(
-                            (page.width * scale).toInt().coerceAtLeast(1),
-                            (page.height * scale).toInt().coerceAtLeast(1),
-                            Bitmap.Config.ARGB_8888,
-                        )
-                        Canvas(bitmap).drawColor(Color.WHITE)
-                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        bitmap
-                    }
-                }
-            }.getOrNull()
+    private fun firstPdfPage(descriptor: ParcelFileDescriptor, sizePx: Int, signal: CancellationSignal): Bitmap? =
+        try {
+            runBlocking { renderWorkerPdfThumbnail(context, descriptor, sizePx, signal::throwIfCanceled) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
-    }
 
     private fun apkIcon(path: String): Bitmap? = runCatching {
         val packages = context.packageManager

@@ -39,7 +39,8 @@ internal fun PdfMergeDialog(entries: List<Entry>, viewModel: BrowserViewModel, o
     if (chooseDestination) {
         val browser by viewModel.state.collectAsState()
         SaveToFolderDialog(viewModel, "Merged.pdf", browser.preferences.showHidden, browser.session.skipVaultTransferWarning,
-            onDismiss = onDismiss, failureMessage = "The PDFs could not be merged", sourceVault = vault) { folder, name, confirmed ->
+            onDismiss = onDismiss, failureMessage = "The PDFs could not be merged", sourceVault = vault,
+            sourceRefs = entries.map { it.ref }) { folder, name, confirmed ->
             viewModel.files.saveMergedPdf(order, folder, name, confirmed)
         }
         return

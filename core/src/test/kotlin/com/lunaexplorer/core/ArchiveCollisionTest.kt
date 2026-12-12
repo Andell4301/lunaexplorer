@@ -89,6 +89,48 @@ class ArchiveCollisionTest {
         assertEquals("item", text(storage, requireNotNull(storage.childRef(destination, "folder (1)")), "item"))
     }
 
+    @Test fun `implicit zip folders prompt before loose extraction writes even the first member`() = runBlocking {
+        val storage = MemoryStorageProvider("disk")
+        val archive = zip(storage, linkedMapOf("loose.txt" to "first", "folder/item" to "new"))
+        val destination = storage.folder(storage.root, "destination")
+        val folder = storage.folder(destination, "folder")
+        val old = storage.file(folder, "item", "old")
+        val retained = storage.file(folder, "spare", "untouched")
+        val engine = OperationEngine(ProviderRegistry(listOf(storage)))
+        val request = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = destination, deleteAfterArchive = true)
+        val waiting = engine.run(request).outcomes.single()
+        assertEquals(ItemStatus.CONFLICT, waiting.status)
+        assertTrue(waiting.sourceDirectory)
+        assertTrue(waiting.conflictName.isNullOrEmpty())
+        assertNull(storage.childRef(destination, "loose.txt"))
+        assertEquals("old", storage.text(old))
+        assertTrue(storage.exists(archive))
+        assertEquals(ItemStatus.SKIPPED, engine.run(request.copy(conflictPolicy = ConflictPolicy.SKIP)).outcomes.single().status)
+        assertTrue(storage.exists(archive))
+
+        assertTrue(engine.run(request.copy(conflictPolicy = ConflictPolicy.MERGE)).successful)
+        assertEquals("new", text(storage, folder, "item"))
+        assertEquals("untouched", storage.text(retained))
+        assertEquals("first", text(storage, destination, "loose.txt"))
+        assertFalse(storage.exists(archive))
+    }
+
+    @Test fun `a failed merge write retains both the original file and the archive`() = runBlocking {
+        val storage = MemoryStorageProvider("disk")
+        val archive = zip(storage, mapOf("item" to "new"))
+        val folder = storage.folder(storage.root, "bundle")
+        val old = storage.file(folder, "item", "old")
+        val engine = OperationEngine(ProviderRegistry(listOf(storage)))
+        storage.writeFailure = StorageError.NO_SPACE
+        val request = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = storage.root, name = "bundle", deleteAfterArchive = true, conflictPolicy = ConflictPolicy.MERGE)
+        assertFalse(engine.run(request).successful)
+        assertEquals("old", storage.text(old))
+        assertTrue(storage.exists(archive))
+        assertFalse(storage.hasStages())
+    }
+
     @Test fun `keep both chooses a new containing folder when the requested folder exists`() = runBlocking {
         val storage = MemoryStorageProvider("disk")
         val archive = zip(storage, linkedMapOf("item" to "contents"))

@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.lunaexplorer.app.AppGraph
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.appScreenLockSettings
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.model.*
 import com.lunaexplorer.app.storage.ShellAddressable
@@ -31,6 +32,7 @@ import com.lunaexplorer.app.storage.cryptomator.KEY_FILE
 import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
 import com.lunaexplorer.app.storage.cryptomator.VAULT_FILE
 import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
+import com.lunaexplorer.app.storage.webdav.WebDavTlsFailure
 import com.lunaexplorer.app.storage.cryptomator.cryptomatorSettingsId
 import com.lunaexplorer.app.storage.gocryptfs.gocryptfsConfigDigest
 import com.lunaexplorer.app.storage.gocryptfs.gocryptfsSettingsId
@@ -47,7 +49,8 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
-class BrowserViewModel(application: Application, private val graph: AppGraph) : AndroidViewModel(application) {
+class BrowserViewModel(application: Application, private val graph: AppGraph,
+    private val pickerLocationAllowed: ((NodeRef) -> Boolean)? = null) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(BrowserState())
     val state = _state.asStateFlow()
     private val saves = Channel<BrowserState>(Channel.CONFLATED)
@@ -67,6 +70,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     val smb = SmbAccounts(_state, graph, vault, ::persist) { refreshAccess() }
     val b2 = B2Accounts(_state, graph, vault, viewModelScope, ::persist) { refreshAccess() }
     val servers = TransferAccounts(_state, graph, vault, viewModelScope, ::persist) { refreshAccess() }
+    internal val webDav = WebDavAccounts(_state, graph, vault, ::persist) { refreshAccess() }
     val openWith = OpenWith(graph, viewModelScope)
     val packages = Packages(application, graph, viewModelScope, resolver, ::showMessage) { loadDirectory(force = true) }
     val files = BrowserFiles(application, graph, viewModelScope, _state, resolver,
@@ -116,6 +120,29 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         verifyContents: Boolean): FolderComparisonResult = if (left.isVaultEntry || right.isVaultEntry) {
         DebugLog.duringVaultOperation { folderComparison.compare(left, right, includeHidden, verifyContents) }
     } else folderComparison.compare(left, right, includeHidden, verifyContents)
+
+    internal fun supportsVersionHistory(entry: Entry): Boolean =
+        versionHistoryProvider(entry.ref)?.supportsVersionHistory(entry.ref, entry.directory) == true
+
+    internal fun versionHistoryProvider(ref: NodeRef): StorageVersionHistory? =
+        graph.providers.all.firstOrNull { it.id == ref.provider } as? StorageVersionHistory
+
+    internal suspend fun restoreVersion(history: FileVersionHistory, version: StoredFileVersion) {
+        val provider = requireNotNull(versionHistoryProvider(history.file)) { "Version history is unavailable" }
+        val request = provider.restoreVersion(history, version)
+        graph.queue.enqueue(request, "Restore ${version.entry.name}")
+    }
+
+    internal suspend fun downloadVersion(version: StoredFileVersion, destination: NodeRef, name: String, confirmed: Boolean): String {
+        validateName(name)
+        require(!destination.isVaultEntry || confirmed) { "Confirm the transfer into the vault" }
+        requireNotNull(files.folderForSaving(destination)) { "This folder is read-only" }
+        val entry = version.entry
+        val request = OperationRequest(type = OperationType.COPY, sources = listOf(entry.ref), destination = destination,
+            name = name, expectedSources = listOf(ExpectedOperationSource(entry)), vaultConfirmed = confirmed)
+        graph.queue.enqueue(request, "Download $name")
+        return request.id
+    }
 
     private var resortToken = 0L
 
@@ -402,7 +429,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         graph.providers.roots()
     }.let { roots ->
         val mounts = graph.providers.all.filterIsInstance<MountedFileVault>().associateBy { it.id }
-        roots.map { root -> mounts[root.ref.provider]?.let { root.copy(title = it.vaultTitle) } ?: root }
+        roots.filter { pickerLocationAllowed?.invoke(it.ref) != false }
+            .map { root -> mounts[root.ref.provider]?.let { root.copy(title = it.vaultTitle) } ?: root }
     }
 
     /** 0 as root, 2000 as the adb shell; null until the helper is up. */
@@ -598,7 +626,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         }
     }
 
-    private fun persist() { saves.trySend(_state.value) }
+    private fun persist() { if (pickerLocationAllowed == null) saves.trySend(_state.value) }
     private fun rootLocation(root: StorageRoot) = Location(listOf(Crumb(root.ref, root.title)))
 
     fun isLocalFolder(ref: NodeRef) = ref.provider == graph.local.id
@@ -636,7 +664,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             check(saved == null || saved == certificate.base64Der) { "A different WebDAV certificate is remembered for this server" }
             current.copy(webDavCertificates = current.webDavCertificates + (certificate.origin to certificate.base64Der))
         }
-        persist()
+        applyWebDavTrust()
     }
 
     internal fun forgetWebDavApproval(certificate: WebDavCertificate) {
@@ -644,6 +672,12 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             if (current.webDavCertificates[certificate.origin] != certificate.base64Der) current
             else current.copy(webDavCertificates = current.webDavCertificates - certificate.origin)
         }
+        applyWebDavTrust()
+    }
+
+    private fun applyWebDavTrust() {
+        graph.applyWebDavCertificates(_state.value.webDavCertificates)
+        synchronized(listings) { listings.keys.removeAll { it.provider == graph.webDav.id } }
         persist()
     }
 
@@ -668,6 +702,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         VaultThumbnailTarget(id, backing.name.ifEmpty { backing.path })
     }
     internal fun fileVaultConfigName(id: String) = graph.fileVaults.configName(id)
+    internal fun hasLunaCryptDetails(id: String) = graph.fileVaults.hasLunaCryptDetails(id)
+    internal suspend fun lunaCryptDetails(id: String) = graph.fileVaults.lunaCryptDetails(id)
     internal suspend fun fileVaultPasswordConfig(id: String) = graph.fileVaults.passwordConfig(id)
     internal suspend fun fileVaultConfig(id: String) = graph.fileVaults.configContents(id)
 
@@ -897,6 +933,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             is Overlay.CompareFolders -> closed(overlay.left) || overlay.right?.let(::closed) == true
             is Overlay.Viewer -> closed(overlay.entry.ref)
             is Overlay.Properties -> overlay.entries.any { closed(it.ref) }
+            is Overlay.EditMediaMetadata -> overlay.entries.any { closed(it.ref) }
+            is Overlay.ShareWithoutMetadata -> overlay.entries.any { closed(it.ref) }
+            is Overlay.FileConversion -> closed(overlay.entry.ref)
             is Overlay.Opening -> closed(overlay.entry.ref)
             is Overlay.Manifest -> closed(overlay.entry.ref)
             is Overlay.Package -> closed(overlay.entry.ref)
@@ -950,6 +989,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     fun navigateRoot(root: StorageRoot) = navigate(rootLocation(root))
 
     internal val virtualIndexRevision get() = graph.virtualIndex.revision
+    internal val fileAnnotations get() = graph.annotations
 
     internal suspend fun virtualSourceStatuses() = graph.virtualIndex.statuses(_state.value.virtualFolders.sources)
 
@@ -1022,11 +1062,18 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         _state.update { it.copy(filter = "", extensions = emptySet()) }
         startFlat(View.VirtualFolder(id, initial.title)) { session ->
             val configuration = state.map { it.virtualFolders to it.preferences.showHidden }.distinctUntilChanged()
-            combine(configuration, graph.virtualIndex.revision) { config, _ -> config }.collect { (config, showHidden) ->
+            combine(configuration, graph.virtualIndex.revision, graph.annotations.revision) { config, indexing, annotations ->
+                val usesTags = config.first.folders.find { it.id == id }?.rule?.usesTags() == true
+                Triple(config, indexing, annotations.takeIf { usesTags })
+            }.distinctUntilChanged().collect { (settings, _, annotationRevision) ->
+                val (config, showHidden) = settings
                 val definition = config.folders.find { it.id == id } ?: return@collect
-                val result = graph.virtualIndex.query(config.sources, definition, includeHidden = showHidden)
+                val annotations = if (annotationRevision != null) graph.annotations.snapshot() else emptyMap()
+                val result = graph.virtualIndex.query(config.sources, definition, includeHidden = showHidden, annotations = annotations)
                 if (flats[session.tabId] !== session || _state.value.virtualFolders != config ||
-                    _state.value.preferences.showHidden != showHidden || definition.vaultRefs.any { it.provider !in unlockedFileVaults.value }) return@collect
+                    _state.value.preferences.showHidden != showHidden ||
+                    (annotationRevision != null && annotationRevision != graph.annotations.revision.value) ||
+                    definition.vaultRefs.any { it.provider !in unlockedFileVaults.value }) return@collect
                 val summary = "${result.matches.size} found" + if (result.limited) " · limit reached" else ""
                 val current = session.view as View.VirtualFolder
                 session.view = current.copy(title = definition.title, matches = result.matches.associateBy { it.entry.ref },
@@ -1037,6 +1084,10 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     fun navigate(location: Location) {
+        if (pickerLocationAllowed?.invoke(location.ref) == false) {
+            showMessage("Choose a file stored on this device")
+            return
+        }
         if (location.ref.isVaultEntry && graph.providers.all.none { it.id == location.ref.provider }) return
         clearCrossingVault(location.ref)
         cancelArchiveOpening()
@@ -1305,6 +1356,20 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     /** Opens what is on screen again as if for the first time, so a saved listing still serves. For after an unlock. */
     fun reopen() = reload()
 
+    internal suspend fun reviewWebDavFolder(ref: NodeRef, review: suspend (WebDavCertificate) -> WebDavCertificate?) {
+        val tab = _state.value.activeTabId
+        val token = generation
+        fun stillCurrent() = _state.value.let {
+            generation == token && it.activeTabId == tab && it.screen == Screen.BROWSER &&
+                it.view is View.Folder && it.location?.ref == ref && it.webDavReview == ref
+        }
+        if (!stillCurrent()) return
+        val connected = webDav.probe(ref) { certificate ->
+            if (stillCurrent()) review(certificate)?.takeIf { stillCurrent() } else null
+        }
+        if (connected && stillCurrent()) reopen()
+    }
+
     private fun reload(fresh: Boolean = false) {
         when (val view = _state.value.view) {
             is View.Search -> if (fresh) searchAfresh(view) else runSearch(view.root, view.filter.withHiddenSetting())
@@ -1368,7 +1433,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     private fun loadDirectory(preserveSelection: Boolean = false, force: Boolean = false, fresh: Boolean = false) {
         _state.update {
-            val state = it.withVirtualTab(null)
+            val state = it.withVirtualTab(null).copy(webDavReview = null)
             if (state.view is View.VirtualFolder) state.copy(view = null, entries = emptyList(), sections = emptyList(),
                 selected = emptySet(), filter = "", extensions = emptySet(), searching = false) else state
         }
@@ -1474,7 +1539,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                         view = folderView(it, ref).let { view -> view.copy(listingRef = ref, listingLocation = location,
                             path = view.path ?: shown, closedToApps = closed) },
                         error = readableError(error, network = ref.provider !in PLATFORM_PROVIDERS),
-                        errorReason = (error as? StorageException)?.reason)
+                        errorReason = (error as? StorageException)?.reason,
+                        webDavReview = ref.takeIf { it.provider == graph.webDav.id && error.cause is WebDavTlsFailure })
                 }
             }
         }
@@ -1603,7 +1669,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     }
 
     private fun applyToGraph(preferences: Preferences) {
-        graph.appScreenLockEnabled.value = preferences.appScreenLock
+        graph.appScreenLockSettings.value = preferences.appScreenLockSettings
         graph.thumbnails.setVaultThumbnailBudget(if (preferences.thumbnails) preferences.vaultThumbnailCacheBytes else 0)
         graph.media.ignoreDotFiles = preferences.ignoreDotFiles
         graph.media.includeNomedia = preferences.includeNomedia
@@ -1731,11 +1797,13 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             previous.networkThumbnails != preferences.networkThumbnails) graph.thumbnails.clearVaultThumbnails()
         _state.update { it.copy(preferences = preferences) }; persist()
         // Turning it on is the moment to ask Shizuku; afterwards the Storage access page has the button.
-        if (!previous.shizuku && preferences.shizuku && Build.VERSION.SDK_INT >= 30) graph.shizuku.setEnabled(true, ask = true)
+        if (pickerLocationAllowed == null) {
+            if (!previous.shizuku && preferences.shizuku && Build.VERSION.SDK_INT >= 30) graph.shizuku.setEnabled(true, ask = true)
+            applyToGraph(preferences)
+            if (previous.openWithLuna != preferences.openWithLuna || previous.offerSaveFiles != preferences.offerSaveFiles ||
+                previous.offerSoundPicker != preferences.offerSoundPicker) advertiseViewers(preferences)
+        }
         // Update the index before it builds the next query.
-        applyToGraph(preferences)
-        if (previous.openWithLuna != preferences.openWithLuna || previous.offerSaveFiles != preferences.offerSaveFiles ||
-            previous.offerSoundPicker != preferences.offerSoundPicker) advertiseViewers(preferences)
         if (previous.showDeviceRoot != preferences.showDeviceRoot ||
             previous.showAppData != preferences.showAppData) { refreshAccess(); return }
         // Only a category in view: startFlat brings the browser to the front, which a category parked
@@ -1982,6 +2050,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         regex: Boolean = false,
         caseSensitive: Boolean = false,
         text: String = "",
+        tag: String = "",
+        comment: String = "",
     ) {
         if (minBytes != null && minBytes < 0 || maxBytes != null && maxBytes < 0 || minBytes != null && maxBytes != null && minBytes > maxBytes) {
             showMessage("Use a nonnegative size range with minimum at or below maximum"); return
@@ -1993,7 +2063,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 type = when (type) { "FILE" -> SearchType.FILES; "FOLDER" -> SearchType.FOLDERS; else -> SearchType.ANY },
                 minSize = minBytes, maxSize = maxBytes, modifiedAfter = modifiedAfter,
                 includeHidden = _state.value.preferences.showHidden,
-                regex = regex, caseSensitive = caseSensitive, text = text,
+                regex = regex, caseSensitive = caseSensitive, text = text, tag = tag, comment = comment,
             )
         }.getOrElse { showMessage(it.message ?: "That search could not be built"); return }
         runSearch(root, filter)
@@ -2003,6 +2073,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
     fun searchesText(): Boolean = searchRoot()?.let { root ->
         runCatching { Feature.NETWORK !in graph.providers.provider(root).features }.getOrDefault(false)
     } ?: false
+
+    internal fun searchesAnnotations(): Boolean = searchRoot()?.let(graph.annotations::canAnnotate) == true
 
     private fun searchRoot(): NodeRef? = _state.value.let { state ->
         if (state.screen == Screen.BROWSER) state.location?.ref else state.defaultSearchRoot()?.ref
@@ -2018,8 +2090,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
 
     private fun runSearch(root: NodeRef, filter: SearchFilter, preferIndex: Boolean = true) {
         startFlat(View.Search(root, filter)) { session ->
+            val annotations = if (filter.usesAnnotations) graph.annotations.snapshot() else emptyMap()
             val indexed = if (preferIndex) try {
-                graph.virtualIndex.indexedSearch(_state.value.virtualFolders.sources, root, filter)
+                graph.virtualIndex.indexedSearch(_state.value.virtualFolders.sources, root, filter, annotations)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -2034,7 +2107,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             }
             val results = mutableListOf<Entry>()
             var issues = 0
-            graph.search.search(root, filter).collect { event ->
+            graph.search.search(root, filter, annotations).collect { event ->
                 ensureActive()
                 when (event) {
                     is SearchEvent.Batch -> {
@@ -2107,8 +2180,20 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             if (plan.isEmpty()) { showMessage("Nothing to rename"); return@launch }
 
             var renamed = 0
+            var annotationUpdateFailed = false
             val failures = mutableListOf<String>()
             withContext(Dispatchers.IO) {
+                suspend fun updateAnnotations(before: Entry, after: Entry) {
+                    try {
+                        graph.annotations.sourceChanged(before.ref, after.ref, subtree = before.directory && !before.link)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        ensureActive()
+                        annotationUpdateFailed = true
+                    }
+                }
+
                 // Rename inside one StorageRun so DeferredWrites providers (archives) apply everything in a
                 // single rewrite instead of one per rename.
                 val batched = graph.providers.all.filterIsInstance<DeferredWrites>()
@@ -2116,7 +2201,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 var settled = false
                 try {
                     withContext(run) {
-                        val staged = mutableListOf<Pair<NodeRef, String>>()
+                        val staged = mutableListOf<Pair<Entry, String>>()
                         for (action in plan) {
                             try {
                                 graph.providers.protectVaultBacking(action.entry.ref, includesChildren = action.entry.directory)
@@ -2124,21 +2209,25 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                                 if (action.viaTemporary) {
                                     val temporary = ".luna-rename-${UUID.randomUUID()}"
                                     val moved = provider.rename(action.entry.ref, temporary)
-                                    staged += moved.ref to action.target
+                                    staged += moved to action.target
+                                    updateAnnotations(action.entry, moved)
                                 } else {
-                                    provider.rename(action.entry.ref, action.target)
+                                    val moved = provider.rename(action.entry.ref, action.target)
                                     renamed++
+                                    updateAnnotations(action.entry, moved)
                                 }
                             } catch (error: Exception) {
                                 ensureActive()
                                 failures += if (action.entry.ref.isVaultEntry) "Vault rename failed" else "${action.entry.name}: ${error.message ?: "failed"}"
                             }
                         }
-                        for ((ref, target) in staged) {
+                        for ((stagedEntry, target) in staged) {
+                            val ref = stagedEntry.ref
                             try {
                                 graph.providers.protectVaultBacking(ref, includesChildren = true)
-                                graph.providers.provider(ref).rename(ref, target)
+                                val moved = graph.providers.provider(ref).rename(ref, target)
                                 renamed++
+                                updateAnnotations(stagedEntry, moved)
                             } catch (error: Exception) {
                                 ensureActive()
                                 failures += if (ref.isVaultEntry) "Vault rename failed" else "$target: ${error.message ?: "failed"}"
@@ -2166,13 +2255,12 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             }
             forgetListings()
             loadDirectory(force = true)
-            showMessage(
-                when {
-                    failures.isEmpty() -> "Renamed $renamed items"
-                    renamed == 0 -> "Nothing renamed. ${failures.first()}"
-                    else -> "Renamed $renamed, ${failures.size} failed. ${failures.first()}"
-                },
-            )
+            val report = when {
+                failures.isEmpty() -> "Renamed $renamed items"
+                renamed == 0 -> "Nothing renamed. ${failures.first()}"
+                else -> "Renamed $renamed, ${failures.size} failed. ${failures.first()}"
+            }
+            showMessage(if (annotationUpdateFailed) "$report · Could not update some tags or comments" else report)
         }
     }
 
@@ -2241,6 +2329,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
         // Overlay.Delete, so the second step keeps it.
         if (target !is Overlay.Delete) cancelDeleteCheck()
         _state.update { it.copy(overlay = target,
+            queueFocus = it.queueFocus.takeIf { target == Overlay.Queue },
             virtualFolderEditorId = it.virtualFolderEditorId.takeIf { target == Overlay.VirtualFolderSettings }) }
     }
 
@@ -2448,29 +2537,39 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
                 sessionError = "Saved navigation could not be restored: ${e.message}"; null
             }
             val initial = restored ?: BrowserState()
+            val picking = pickerLocationAllowed != null
             getApplication<LunaApplication>().configureStartupEmojiFont(initial.preferences.requestEmojiFontOnStartup)
             // Accounts must be in place before their roots are enumerated.
-            graph.restoreAccounts(initial)
+            if (!picking) graph.restoreAccounts(initial)
             val roots = try { loadRoots(initial.preferences) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
                 sessionError = "Storage could not be loaded: ${error.message}"
                 emptyList()
             }
-            val tabs = initial.tabs.ifEmpty {
-                roots.firstOrNull()?.let { listOf(BrowserTab(history = listOf(rootLocation(it)))) } ?: emptyList()
+            val tabs = (if (picking) emptyList() else initial.tabs).ifEmpty {
+                roots.firstOrNull { !picking || !it.hidden }?.let { listOf(BrowserTab(history = listOf(rootLocation(it)))) }.orEmpty()
             }
             _state.value = initial.copy(ready = false, roots = roots, tabs = tabs,
                 activeTabId = initial.activeTabId.takeIf { id -> tabs.any { it.id == id } } ?: tabs.firstOrNull()?.id.orEmpty(),
                 fullAccess = graph.hasFullAccess(), message = sessionError)
-                .showing(if (initial.preferences.startPath.isNotBlank()) Screen.BROWSER
-                    else initial.preferences.startScreen, emptyList())
+                .showing(when {
+                    picking -> Screen.HOME
+                    initial.preferences.startPath.isNotBlank() -> Screen.BROWSER
+                    else -> initial.preferences.startScreen
+                }, emptyList())
+            if (picking) {
+                _state.update { it.copy(ready = true) }
+                launch { graph.shizuku.state.collect { helper -> _state.update { it.copy(helper = helper) } } }
+                return@launch
+            }
             // Apply restored preferences before the index builds a query.
             applyToGraph(initial.preferences)
             advertiseViewers(initial.preferences)
             smb.apply()
             b2.apply()
             servers.apply()
+            webDav.apply()
             if (!initial.vaultLocked) withContext(Dispatchers.IO) { vault.open() }
             // Catch failures here so the refresh and the collectors below still run.
             try {
@@ -2488,6 +2587,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             launch { for (folders in graph.virtualFolderChanges) folders.forEach(virtualTasks::invalidate) }
             graph.providers.all.forEach { provider -> launch { provider.notices.collect { showMessage(it) } } }
             launch { graph.database.trash.collect { items -> _state.update { it.copy(trashCount = items.size) } } }
+            launch { graph.database.moreOperationHistory.collect { more -> _state.update { it.copy(moreOperationHistory = more) } } }
             launch {
                 graph.shizuku.state.collect { helper ->
                     val before = _state.value.helper
@@ -2503,8 +2603,12 @@ class BrowserViewModel(application: Application, private val graph: AppGraph) : 
             var queueObserved = false
             graph.database.queue.collect { operations ->
                 val old = _state.value.operations.associate { it.id to it.status }
-                val finished = operations.filter {
-                    it.status !in PENDING_STATUSES && old[it.id] != it.status && (old.containsKey(it.id) || queueObserved)
+                val firstKnownHistory = operations.indexOfFirst {
+                    it.isHistoryEntry && (it.status != "INTERRUPTED" || it.interruptionDismissed) && old[it.id] == it.status
+                }
+                val finished = operations.filterIndexed { index, item ->
+                    item.status !in PENDING_STATUSES && old[item.id] != item.status &&
+                        (old.containsKey(item.id) || queueObserved && (firstKnownHistory == -1 || index < firstKnownHistory))
                 }
                 _state.update { it.copy(operations = operations) }
                 finished.firstOrNull { it.status in ATTENTION_STATUSES }?.let(::revealOperation)

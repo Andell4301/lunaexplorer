@@ -59,7 +59,7 @@ internal class MediaPlayback(
     val subtitleDirectory: File,
     name: String,
     private val showAlbumArt: Boolean,
-    private val playbackAllowed: (backgroundRequested: Boolean) -> Boolean,
+    private val playbackAccess: (backgroundRequested: Boolean) -> PlaybackAccess,
 ) {
     private val privateSession = source.vaultId != null
     private val title = if (privateSession) "Vault" else name
@@ -224,8 +224,7 @@ internal class MediaPlayback(
             if (showAlbumArt && events.containsAny(Player.EVENT_MEDIA_METADATA_CHANGED, Player.EVENT_TRACKS_CHANGED)) {
                 artworkData = player.mediaMetadata.artworkData ?: trackArtwork(player.currentTracks)
             }
-            playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED &&
-                player.playbackState != Player.STATE_IDLE && player.playerError == null
+            playing = player.playingOrBuffering()
             buffering = player.playbackState == Player.STATE_BUFFERING
             // A remote play re-prepares an errored player, so the viewer must stop showing the error.
             if (player.playerError == null && player.playbackState == Player.STATE_READY) failure = null
@@ -410,12 +409,18 @@ internal class MediaPlayback(
         updatePlaybackAccess()
     }
 
+    private fun Player.playingOrBuffering(): Boolean = playWhenReady && playbackState != Player.STATE_ENDED &&
+        playbackState != Player.STATE_IDLE && playerError == null
+
     fun updatePlaybackAccess() {
         if (closed) return
-        val allowed = canPlay()
+        val access = playbackAccess(wantsBackground)
+        val allowed = access == PlaybackAccess.ALLOWED
         if (!allowed && (!started || player.playWhenReady)) {
+            val stopped = player.playingOrBuffering()
             started = true
             pause()
+            if (stopped) notifyPlaybackStopped(appContext, access)
         }
         val on = wantsBackground && allowed
         if (on == background) return
@@ -432,7 +437,7 @@ internal class MediaPlayback(
         applyService()
     }
 
-    private fun canPlay() = playbackAllowed(wantsBackground)
+    private fun canPlay() = playbackAccess(wantsBackground) == PlaybackAccess.ALLOWED
 
     fun onScreen(visible: Boolean) {
         if (closed || onScreen == visible) return

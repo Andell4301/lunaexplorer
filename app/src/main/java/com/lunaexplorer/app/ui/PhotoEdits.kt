@@ -41,6 +41,7 @@ internal data class PhotoEdits(
     val contrast: Float = 1f,
     val saturation: Float = 1f,
     val strokes: List<PhotoStroke> = emptyList(),
+    val texts: List<PhotoText> = emptyList(),
 ) {
     fun rotate(clockwise: Boolean = true): PhotoEdits {
         val step = if (clockwise != mirrored) 1 else 3
@@ -111,7 +112,7 @@ internal class PhotoSource internal constructor(
             drawPhotoWindow(preview, transform, region, pixels, edits.paint())
         }
         try {
-            drawRegionStrokes(result, size, edits, region, checkCancelled)
+            drawRegionMarkup(result, size, edits, region, checkCancelled)
             checkCancelled()
             return result
         } catch (failure: Throwable) {
@@ -134,7 +135,8 @@ internal class PhotoSource internal constructor(
         if (format == PhotoFormat.PNG && fullPng != null) {
             fullPng(edits, output, checkCancelled)
         } else {
-            val bitmap = renderPhoto(preview, edits, opaque = format == PhotoFormat.JPEG)
+            val bitmap = renderPhoto(preview, edits, opaque = format == PhotoFormat.JPEG, markupSize = size,
+                checkCancelled = checkCancelled)
             try {
                 if (!bitmap.compress(format.encoder, format.quality, output)) throw IOException("This image could not be encoded")
             } finally {
@@ -413,7 +415,7 @@ private fun writeRegionPhoto(file: File, rawSize: Size, orientation: PhotoOrient
         val region = Rect(0, firstRow, bounds.width(), firstRow + count)
         val band = decoder.render(transform, region, sample = 1, paint = paint)
         try {
-            drawRegionStrokes(band, orientedSource, edits, region, checkCancelled)
+            drawRegionMarkup(band, orientedSource, edits, region, checkCancelled)
             IntArray(band.width * band.height).also { band.getPixels(it, 0, band.width, 0, 0, band.width, band.height) }
         } finally {
             band.recycle()
@@ -421,16 +423,22 @@ private fun writeRegionPhoto(file: File, rawSize: Size, orientation: PhotoOrient
     }, checkCancelled = checkCancelled)
 }
 
-private fun drawRegionStrokes(bitmap: Bitmap, sourceSize: Size, edits: PhotoEdits, region: Rect, checkCancelled: () -> Unit) {
-    if (edits.strokes.isEmpty()) return
+private fun drawRegionMarkup(bitmap: Bitmap, sourceSize: Size, edits: PhotoEdits, region: Rect, checkCancelled: () -> Unit) {
+    if (edits.strokes.isEmpty() && edits.texts.isEmpty()) return
     val position = photoDrawingTransform(sourceSize, edits).apply {
         postTranslate(-region.left.toFloat(), -region.top.toFloat())
         postScale(bitmap.width.toFloat() / region.width(), bitmap.height.toFloat() / region.height())
     }
-    drawPhotoStrokes(Canvas(bitmap), sourceSize, position, edits.strokes, checkCancelled)
+    drawPhotoMarkup(Canvas(bitmap), sourceSize, position, edits, checkCancelled)
 }
 
-internal fun renderPhoto(source: Bitmap, edits: PhotoEdits, maxSide: Int = Int.MAX_VALUE, opaque: Boolean = false): Bitmap {
+private fun drawPhotoMarkup(canvas: Canvas, size: Size, position: Matrix, edits: PhotoEdits, checkCancelled: () -> Unit) {
+    drawPhotoStrokes(canvas, size, position, edits.strokes, checkCancelled)
+    drawPhotoText(canvas, size, position, edits.texts, checkCancelled)
+}
+
+internal fun renderPhoto(source: Bitmap, edits: PhotoEdits, maxSide: Int = Int.MAX_VALUE, opaque: Boolean = false,
+    markupSize: Size = Size(source.width, source.height), checkCancelled: () -> Unit = {}): Bitmap {
     val sourceSize = Size(source.width, source.height)
     val editedSize = editSize(sourceSize, edits.turns)
     val bounds = edits.crop.bounds(editedSize)
@@ -443,12 +451,22 @@ internal fun renderPhoto(source: Bitmap, edits: PhotoEdits, maxSide: Int = Int.M
         postScale(result.width.toFloat() / croppedWidth, result.height.toFloat() / croppedHeight)
     }
     val paint = edits.paint()
-    Canvas(result).apply {
-        if (opaque) drawColor(Color.WHITE)
-        drawBitmap(source, transform, paint)
-        drawPhotoStrokes(this, sourceSize, transform, edits.strokes)
+    try {
+        Canvas(result).apply {
+            if (opaque) drawColor(Color.WHITE)
+            drawBitmap(source, transform, paint)
+            if (edits.strokes.isNotEmpty() || edits.texts.isNotEmpty()) {
+                val markupPosition = Matrix(transform).apply {
+                    preScale(sourceSize.width.toFloat() / markupSize.width, sourceSize.height.toFloat() / markupSize.height)
+                }
+                drawPhotoMarkup(this, markupSize, markupPosition, edits, checkCancelled)
+            }
+        }
+        return result
+    } catch (failure: Throwable) {
+        result.recycle()
+        throw failure
     }
-    return result
 }
 
 private fun PhotoEdits.paint() = Paint(Paint.FILTER_BITMAP_FLAG).apply { colorFilter = this@paint.colorFilter() }

@@ -47,6 +47,12 @@ class ProcedureExecution(
         val names = ProcedureNames(now())
         val outcomes = mutableListOf<ItemOutcome>()
         val steps = mutableListOf<ProcedureStepResult>()
+        val referencedCopies = request.steps.mapNotNull { it.tagAction }.filter { it.copyStepId != null }
+            .groupBy({ it.copyStepId }, { it.target }).mapValues { (_, targets) -> targets.toSet() }
+        val copies = mutableMapOf<Pair<String, ProcedureTagTarget>, List<ProcedureCopyReference>>()
+        val changedSources = mutableMapOf<NodeRef, Int>()
+        val changedTrees = mutableMapOf<NodeRef, Int>()
+        val publications = mutableMapOf<NodeRef, Int>()
         var stoppedAt: Int? = null
         var stoppedByControl = false
         for ((index, step) in request.steps.withIndex()) {
@@ -70,22 +76,68 @@ class ProcedureExecution(
             var failed = false
             var outputCount = 0
             try {
-                val actions = planner.plan(step, names) { preparation ->
-                    onOperation(preparation)
-                    val result = engine.run(preparation.copy(id = request.id), onEvent = onEvent)
-                    outcomes += result.outcomes
-                    if (!result.successful) throw StepFailed()
-                    result
-                }
-                for (action in actions) {
-                    currentCoroutineContext().ensureActive()
-                    onOperation(action)
-                    val result = engine.run(action.copy(id = request.id), onEvent = onEvent)
-                    outcomes += result.outcomes
-                    outputCount += result.outcomes.count { it.status == ItemStatus.SUCCESS }
-                    if (result.outcomes.any { it.status != ItemStatus.SUCCESS && it.status != ItemStatus.SKIPPED }) {
-                        failed = true
-                        break
+                val tagAction = step.tagAction
+                if (tagAction != null) {
+                    val selection = tagAction.copyStepId?.let { copies[it to tagAction.target] }.orEmpty()
+                    if (selection.any { item ->
+                            (changedSources[item.ref] ?: 0) > item.step ||
+                                (item.expected?.directory == false && (publications[item.ref] ?: 0) > item.step) ||
+                                item.ancestors.any { (changedTrees[it] ?: 0) > item.step }
+                        }) changedProcedureCopy()
+                    val tagged = planner.changeTag(step, names, selection)
+                    outcomes += tagged
+                    outputCount = tagged.size
+                    for (item in tagged) onEvent(OperationEvent.ItemFinished(request.id, item))
+                } else {
+                    val emit: suspend (OperationEvent) -> Unit = { event ->
+                        onEvent(event)
+                        if (copies.isNotEmpty()) when (event) {
+                            is OperationEvent.SourceChanged -> {
+                                if (event.source != event.destination || event.relativePath.isNotEmpty()) changedSources[event.source] = number
+                                if (event.subtree) changedTrees[event.source] = number
+                            }
+                            is OperationEvent.Journal -> event.artifact?.takeIf { event.phase == JournalPhase.PUBLISHED }
+                                ?.let { publications[it] = number }
+                            else -> Unit
+                        }
+                    }
+                    val backupScope = if (step.copyChanges != null) {
+                        planner.copyChangesScope(step, names, request.procedureId ?: request.id)
+                    } else null
+                    val backup = backupScope?.let { planner.planCopyChanges(step, it) }
+                    val actions = if (backup != null) {
+                        listOfNotNull(backup.request)
+                    } else {
+                        planner.plan(step, names) { preparation ->
+                            onOperation(preparation)
+                            val result = engine.run(preparation.copy(id = request.id), onEvent = emit)
+                            outcomes += result.outcomes
+                            if (!result.successful) throw StepFailed()
+                            result
+                        }
+                    }
+                    val verifiedCopies = backup?.matches?.toMutableList()
+                    for (action in actions) {
+                        currentCoroutineContext().ensureActive()
+                        onOperation(action)
+                        val result = engine.run(action.copy(id = request.id), onEvent = emit)
+                        outcomes += result.outcomes
+                        val completed = result.outcomes.filter { it.status == ItemStatus.SUCCESS }
+                        outputCount += completed.size
+                        verifiedCopies?.addAll(completed.mapNotNull { it.comparedCopy })
+                        for (target in referencedCopies[step.id].orEmpty()) {
+                            copies[step.id to target] = planner.copyReferences(completed, target, number)
+                        }
+                        if (result.outcomes.any { it.status != ItemStatus.SUCCESS && it.status != ItemStatus.SKIPPED }) {
+                            failed = true
+                            break
+                        }
+                    }
+                    if (backupScope != null && backup != null) {
+                        planner.rememberCopies(backupScope, checkNotNull(verifiedCopies))
+                        outcomes += backup.conflicts
+                        for (conflict in backup.conflicts) onEvent(OperationEvent.ItemFinished(request.id, conflict))
+                        if (backup.conflicts.isNotEmpty()) failed = true
                     }
                 }
             } catch (cancelled: CancellationException) {

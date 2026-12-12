@@ -14,15 +14,17 @@ import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
 import com.lunaexplorer.app.storage.transfer.TransferAccount
 import com.lunaexplorer.app.storage.transfer.TransferProtocol
+import com.lunaexplorer.app.storage.webdav.WebDavAccount
+import com.lunaexplorer.app.storage.webdav.folder
 
-internal enum class NetworkCredentialType { SMB, B2, TRANSFER }
+internal enum class NetworkCredentialType { SMB, B2, TRANSFER, WEBDAV }
 
 @Composable
 internal fun CredentialVaultSettings(state: BrowserState, viewModel: BrowserViewModel, actions: LunaActions,
     manageNetwork: () -> Unit, discard: () -> Unit) {
     val open by viewModel.vault.secrets.collectAsState()
     SettingsSectionHeading("Network credentials", divider = false)
-    SettingsLink("Manage network credentials", "SMB and FTP passwords, B2 application keys, SFTP and SSH credentials") {
+    SettingsLink("Manage network credentials", "SMB, FTP and WebDAV passwords, B2 application keys, SFTP and SSH credentials") {
         withVault(viewModel, actions) { if (viewModel.vault.open()) manageNetwork() }
     }
     SwitchRow("Require device authentication for network credentials", state.vaultLocked) { on ->
@@ -47,7 +49,8 @@ private data class NetworkCredential(val type: NetworkCredentialType, val id: St
 
 @Composable
 internal fun NetworkCredentialEntries(state: BrowserState, viewModel: BrowserViewModel, actions: LunaActions,
-    editSmb: (SmbAccount) -> Unit, editB2: (B2Account) -> Unit, editTransfer: (TransferAccount) -> Unit) {
+    editSmb: (SmbAccount) -> Unit, editB2: (B2Account) -> Unit, editTransfer: (TransferAccount) -> Unit,
+    editWebDav: (WebDavAccount) -> Unit) {
     val stored by viewModel.vault.secrets.collectAsState()
     val secrets = stored
     if (secrets == null) {
@@ -55,7 +58,7 @@ internal fun NetworkCredentialEntries(state: BrowserState, viewModel: BrowserVie
         return
     }
     var forgetting by remember { mutableStateOf<NetworkCredential?>(null) }
-    if (secrets.smbPasswords.isEmpty() && secrets.b2Keys.isEmpty() && secrets.transferCredentials.isEmpty()) {
+    if (secrets.smbPasswords.isEmpty() && secrets.b2Keys.isEmpty() && secrets.transferCredentials.isEmpty() && secrets.webDavLogins.isEmpty()) {
         Text("No saved network credentials", style = MaterialTheme.typography.bodyMedium)
     }
     for (id in secrets.smbPasswords.keys) {
@@ -77,6 +80,12 @@ internal fun NetworkCredentialEntries(state: BrowserState, viewModel: BrowserVie
         }
         val entry = NetworkCredential(NetworkCredentialType.TRANSFER, id, account?.name?.ifEmpty { account.host } ?: id, provider)
         NetworkCredentialRow(entry, account?.let { { editTransfer(it) } }) { forgetting = entry }
+    }
+    for (id in secrets.webDavLogins.keys) {
+        val account = state.webDavAccounts.find { it.id == id }
+        val entry = NetworkCredential(NetworkCredentialType.WEBDAV, id, account?.name?.ifEmpty { account.folder()?.host ?: "WebDAV" }
+            ?: id, "WebDAV")
+        NetworkCredentialRow(entry, account?.let { { editWebDav(it) } }) { forgetting = entry }
     }
     forgetting?.let { entry ->
         ForgetCredentialConfirmation("${entry.title} · ${entry.provider}", dismiss = { forgetting = null }) {
@@ -110,6 +119,7 @@ internal fun VaultAccess.mayHaveCredential(type: NetworkCredentialType, id: Stri
         NetworkCredentialType.SMB -> id in known.smbPasswords
         NetworkCredentialType.B2 -> id in known.b2Keys
         NetworkCredentialType.TRANSFER -> id in known.transferCredentials
+        NetworkCredentialType.WEBDAV -> id in known.webDavLogins
     }
 }
 

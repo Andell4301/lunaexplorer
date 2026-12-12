@@ -117,12 +117,7 @@ class BrowserOperations internal constructor(
         val unpacking = clipboard.extract
         if (unpacking != null) {
             val archive = clipboard.entries.firstOrNull() ?: return
-            submit(
-                OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive.ref),
-                    destination = destination, name = unpacking.intoFolder,
-                    archive = ArchiveSpec(needsPassword = unpacking.password.isNotEmpty()),
-                    deleteAfterArchive = unpacking.deleteAfter, archiveKeepBoth = unpacking.keepBoth,
-                    expectedSources = clipboard.expectedSources),
+            submit(extractRequest(archive, unpacking, destination, clipboard.expectedSources),
                 "Extract ${archive.name} to ${_state.value.location?.title}", unpacking.password,
                 onQueued = { if (_state.value.clipboard === clipboard) clearClipboard() },
             )
@@ -225,16 +220,17 @@ class BrowserOperations internal constructor(
             "Create archive $name", options.password)
     }
 
-    /** [into] names a new folder; null extracts in place. */
-    fun extractArchive(archive: Entry, into: String?, password: String = "", deleteAfter: Boolean = false,
-        keepBoth: Boolean = false) {
+    private fun extractRequest(archive: Entry, plan: ExtractPlan, destination: NodeRef,
+        expectedSources: List<ExpectedOperationSource> = emptyList()) =
+        OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive.ref),
+            destination = destination, name = plan.intoFolder, archive = ArchiveSpec(needsPassword = plan.password.isNotEmpty()),
+            deleteAfterArchive = plan.deleteAfter, archiveKeepBoth = plan.keepBoth,
+            overwriteSource = plan.deleteAfter && plan.overwriteSource, expectedSources = expectedSources)
+
+    fun extractArchive(archive: Entry, plan: ExtractPlan) {
         if (_state.value.view is View.VirtualFolder) return
         val destination = _state.value.location?.ref ?: return
-        submit(OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive.ref),
-            destination = destination, name = into,
-            archive = ArchiveSpec(needsPassword = password.isNotEmpty()), deleteAfterArchive = deleteAfter,
-            archiveKeepBoth = keepBoth),
-            "Extract ${archive.name}", password)
+        submit(extractRequest(archive, plan, destination), "Extract ${archive.name}", plan.password)
     }
 
     fun renameSelection(name: String) {
@@ -414,6 +410,34 @@ class BrowserOperations internal constructor(
 
     fun cancelOperation(id: String) { scope.launch { graph.queue.cancel(id) } }
 
+    internal fun deleteHistoryEntry(id: String) {
+        scope.launch {
+            try { graph.database.deleteHistoryEntry(id) }
+            catch (_: Exception) { ensureActive(); showMessage("Could not remove the operation from history") }
+        }
+    }
+
+    internal fun clearHistory() {
+        scope.launch {
+            try { graph.database.clearHistory() }
+            catch (_: Exception) { ensureActive(); showMessage("Could not clear operation history") }
+        }
+    }
+
+    internal fun showOlderHistory() {
+        scope.launch {
+            try { graph.database.showOlderHistory() }
+            catch (_: Exception) { ensureActive(); showMessage("Could not load operation history") }
+        }
+    }
+
+    internal fun closeHistory() {
+        scope.launch {
+            try { graph.database.closeHistory() }
+            catch (_: Exception) { ensureActive() }
+        }
+    }
+
     internal fun dismissInterruption(id: String) {
         scope.launch {
             try { graph.database.dismissInterruption(id) }
@@ -423,6 +447,10 @@ class BrowserOperations internal constructor(
 
     fun resolveConflict(id: String, policy: ConflictPolicy, name: String? = null) {
         resolveConflict(id, policy, name, confirmed = false)
+    }
+
+    fun clearQueueFocus(id: String) {
+        _state.update { if (it.queueFocus == id) it.copy(queueFocus = null) else it }
     }
 
     fun confirmOverwrite(confirmation: Overlay.Overwrite) {
@@ -445,7 +473,10 @@ class BrowserOperations internal constructor(
                         return@launch
                     }
                 }
-                if (graph.database.resolveConflict(id, policy, name)) graph.queue.schedule()
+                val retry = graph.queue.resolveConflict(id, policy, name) ?: return@launch
+                if (overlay == Overlay.Queue) {
+                    _state.update { if (it.overlay == Overlay.Queue) it.copy(queueFocus = retry) else it }
+                }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { ensureActive(); showMessage("Could not resolve conflict: ${error.message}") }
         }

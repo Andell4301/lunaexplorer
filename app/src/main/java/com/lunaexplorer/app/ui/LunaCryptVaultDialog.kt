@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.ui
 
+import android.os.Process
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -44,7 +45,7 @@ import kotlinx.coroutines.withContext
 internal val Entry.isLunaCryptFile: Boolean get() =
     !directory && !link && Capability.READ in capabilities && name.endsWith(".luna", ignoreCase = true)
 
-private val LunaCryptCipher.title get() = when (this) {
+internal val LunaCryptCipher.title get() = when (this) {
     LunaCryptCipher.XCHACHA20_POLY1305 -> "XChaCha20-Poly1305"
     LunaCryptCipher.AES_256_GCM_SIV -> "AES-256-GCM-SIV"
     LunaCryptCipher.CASCADE -> "Cascade"
@@ -61,7 +62,7 @@ private enum class LunaCryptSizeUnit(val title: String, val bytes: Long) {
 }
 
 private val catalogUnits = LunaCryptSizeUnit.entries.filter { it.bytes <= LunaCryptCreation.catalogCapacityRange.last }
-private val argonMemoryUnits = listOf(LunaCryptSizeUnit.KIB, LunaCryptSizeUnit.MIB)
+private val argonMemoryUnits = listOf(LunaCryptSizeUnit.KIB, LunaCryptSizeUnit.MIB, LunaCryptSizeUnit.GIB)
 private val defaultArgon2id = LunaCryptArgon2id()
 
 @Composable
@@ -88,7 +89,7 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
     var rememberVault by remember(entry.ref, creating) { mutableStateOf(rememberedTitle != null) }
     var savePassword by remember(entry.ref, creating) { mutableStateOf(false) }
     var manualEntry by remember(entry.ref, creating) { mutableStateOf(false) }
-    var checkingLogin by remember(entry.ref, creating) { mutableStateOf(!creating) }
+    var checkingLogin by remember(entry.ref, creating, rememberedTitle) { mutableStateOf(!creating) }
     var vaultTitle by remember(entry.ref, creating) { mutableStateOf("") }
     var confirmLarge by remember(entry.ref, creating) { mutableStateOf(false) }
     var working by remember(entry.ref, creating) { mutableStateOf(false) }
@@ -118,8 +119,10 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
         } catch (error: Exception) {
             ensureActive()
             failure = error.message ?: "Could not read vault details"
-        } finally { checkingLogin = false }
+        }
+        checkingLogin = false
     }
+    if (checkingLogin) return
 
     suspend fun authenticateForVault(): Boolean {
         check(viewModel.vault.canLock()) { "Set a screen lock on this device first" }
@@ -131,15 +134,18 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
     val sizeBytes = lunaCryptBytes(size, unit)?.takeIf { it <= LunaCryptCreation.maximumCapacity(chunkSize) }
     val catalogBytes = lunaCryptBytes(catalogSize, catalogUnit)?.takeIf { it in LunaCryptCreation.catalogCapacityRange }
     val catalogError = catalogSize.isNotEmpty() && catalogBytes == null
-    val memoryKiB = lunaCryptMemoryKiB(argonMemory, argonMemoryUnit)
-    val passes = argonPasses.toIntOrNull()?.takeIf { it in LunaCryptArgon2id.passesRange }
+    val is64Bit = remember { Process.is64Bit() }
+    val memoryKiBRange = LunaCryptArgon2id.memoryKiBRange(is64Bit)
+    val passesRange = LunaCryptArgon2id.passesRange(is64Bit)
+    val memoryKiB = lunaCryptMemoryKiB(argonMemory, argonMemoryUnit, memoryKiBRange)
+    val passes = argonPasses.toIntOrNull()?.takeIf { it in passesRange }
     val lanes = argonLanes.toIntOrNull()?.takeIf { it in LunaCryptArgon2id.lanesRange }
     val argon2id = if (memoryKiB != null && passes != null && lanes != null) LunaCryptArgon2id(memoryKiB, passes, lanes) else null
     val nameError = remember(name) { lunaCryptNameError(name) }
     val passwordError = "Passwords do not match".takeIf { confirmation.isNotEmpty() && password != confirmation }
     val offerSaved = status.hasCredential && rememberVault && !creating
     val useSaved = offerSaved && !manualEntry
-    val ready = !working && !checkingLogin && (useSaved || password.isNotEmpty() && (!creating ||
+    val ready = !working && (useSaved || password.isNotEmpty() && (!creating ||
         nameError == null && sizeBytes != null && !catalogError && argon2id != null && password == confirmation))
     val warningShown = confirmLarge
 
@@ -268,7 +274,8 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
                 return@vaultDialogContent
             }
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.fillMaxWidth().weight(1f, fill = false).fastVerticalScroll(rememberScrollState()),
+                Column(Modifier.fillMaxWidth().weight(1f, fill = false).fastVerticalScroll(rememberScrollState())
+                    .padding(end = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (creating) {
                         OutlinedTextField(name, { name = it; failure = null }, label = { Text("File name") },
@@ -300,13 +307,13 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
                             LunaCryptSizeField("Memory", argonMemory, argonMemoryUnit, argonMemoryUnits, !working, memoryKiB == null,
                                 setValue = { argonMemory = it; failure = null }, setUnit = { argonMemoryUnit = it; failure = null })
                             if (memoryKiB == null) {
-                                val range = LunaCryptArgon2id.memoryKiBRange
+                                val range = memoryKiBRange
                                 val error = if (argonMemoryUnit == LunaCryptSizeUnit.KIB) "Use ${range.first}–${range.last} KiB"
                                     else "Use ${range.first / 1024}–${range.last / 1024} MiB in whole KiB"
                                 Text(error, color = MaterialTheme.colorScheme.error)
                             }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                LunaCryptArgonCountField("Passes", argonPasses, LunaCryptArgon2id.passesRange, passes == null,
+                                LunaCryptArgonCountField("Passes", argonPasses, passesRange, passes == null,
                                     !working, Modifier.weight(1f)) { argonPasses = it; failure = null }
                                 LunaCryptArgonCountField("Lanes", argonLanes, LunaCryptArgon2id.lanesRange, lanes == null,
                                     !working, Modifier.weight(1f)) { argonLanes = it; failure = null }
@@ -316,7 +323,7 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
                         if (!advanced && argon2id == null) Text("Check Argon2id settings", color = MaterialTheme.colorScheme.error)
                     }
                     if (!useSaved) OutlinedTextField(password, { password = it; failure = null }, label = { Text("Password") },
-                        modifier = Modifier.fillMaxWidth(), enabled = !working && !checkingLogin, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), enabled = !working, singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
                             imeAction = if (creating) ImeAction.Next else ImeAction.Done))
@@ -335,7 +342,7 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
                     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                             SwitchRow("Remember vault", rememberVault) {
-                                if (!working && !checkingLogin) { rememberVault = it; if (!it) savePassword = false }
+                                if (!working) { rememberVault = it; if (!it) savePassword = false }
                             }
                             if (rememberVault && !status.remembered) VaultNameField(vaultTitle, !working) { vaultTitle = it }
                             if (rememberVault && !useSaved && viewModel.vault.canLock()) {
@@ -347,7 +354,7 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
                     }
                     if (status.hasCredential) ForgetCredentialButton(!working, ::forgetPassword)
                 }
-                if (checkingLogin || working && !authenticating) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (working && !authenticating) LinearProgressIndicator(Modifier.fillMaxWidth())
                 failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
@@ -414,8 +421,8 @@ private fun lunaCryptBytes(value: String, unit: LunaCryptSizeUnit): Long? =
         ?.setScale(0, RoundingMode.CEILING)
         ?.toLong()
 
-private fun lunaCryptMemoryKiB(value: String, unit: LunaCryptSizeUnit): Int? {
+private fun lunaCryptMemoryKiB(value: String, unit: LunaCryptSizeUnit, range: IntRange): Int? {
     val kib = lunaCryptAmount(value, unit.bytes / 1024) ?: return null
-    return try { kib.intValueExact().takeIf { it in LunaCryptArgon2id.memoryKiBRange } }
+    return try { kib.intValueExact().takeIf { it in range } }
     catch (_: ArithmeticException) { null }
 }

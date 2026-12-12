@@ -10,6 +10,7 @@ import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.FolderView
 import com.lunaexplorer.app.model.SortOrder
 import com.lunaexplorer.app.model.ViewMode
+import com.lunaexplorer.app.model.saveFavorites
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.core.NodeRef
 import kotlinx.serialization.json.JsonArray
@@ -104,6 +105,20 @@ class BookmarkCodecTest {
         assertEquals(listOf("/storage/emulated/0/Music"), saved.bookmarks.map { it.place.path })
         assertEquals(listOf("/storage/emulated/0/DCIM", "/storage/emulated/0/Download"),
             saved.homeBookmarks.map { it.place.path })
+    }
+
+    @Test fun `pinned share destinations survive a session and bookmark settings transfer`() {
+        val receipts = Bookmark("Receipts", place("/storage/emulated/0/Receipts"), saveFavorite = true)
+        val other = Bookmark("Pictures", place("/storage/emulated/0/Pictures"))
+        val bookmarks = listOf(receipts, other)
+        val restored = SessionCodec.decode(SessionCodec.encode(state.copy(homeBookmarks = bookmarks)))
+        assertEquals(listOf(receipts), restored.saveFavorites())
+
+        val selected = setOf("bookmarks.home")
+        val exported = TransferCodec.export(TransferSource(homeBookmarks = bookmarks), selected, "test", 0)
+        val empty = TransferSource()
+        val imported = SettingsPreviewer.apply(SettingsPreviewer.of(exported, empty), empty, selected).source
+        assertEquals(listOf(receipts), state.copy(homeBookmarks = imported.homeBookmarks).saveFavorites())
     }
 
     @Test fun `vault bookmarks only travel when their export options are selected`() {

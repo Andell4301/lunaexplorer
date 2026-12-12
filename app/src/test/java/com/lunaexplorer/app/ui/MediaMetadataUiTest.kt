@@ -11,6 +11,8 @@ import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.ExplorerAction
 import com.lunaexplorer.app.model.ExplorerSurface
+import com.lunaexplorer.app.storage.MetadataMemoryChannel
+import com.lunaexplorer.core.PhotoMetadataChanges
 import com.lunaexplorer.core.PhotoMetadataDocument
 import com.lunaexplorer.core.PhotoMetadataField
 import com.lunaexplorer.core.PhotoMetadataFormat
@@ -34,11 +36,16 @@ import java.nio.file.Files
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class MediaMetadataUiTest : RobolectricBrowserUiTest() {
     @Test fun moreSharesOnlyTheCleanPhoto() {
-        val original = photoWithComment()
+        val original = photoWithComment(title = "Landscape")
         compose.onNodeWithContentDescription("Select camera.jpg").performClick()
         compose.onNodeWithText("More").performClick()
         awaitText("Share without metadata")
         compose.onNodeWithText("Share without metadata").performScrollTo().performClick()
+        val choice = hasAnyAncestor(isDialog())
+        val continueSharing = compose.onNode(hasText("Continue") and choice)
+        continueSharing.assertIsNotEnabled()
+        compose.onNode(hasText("Comments") and choice).performScrollTo().performClick()
+        continueSharing.performClick()
 
         val activity = shadowOf(compose.activity)
         awaitCondition("Clean share chooser", 15_000) { activity.peekNextStartedActivity()?.action == Intent.ACTION_CHOOSER }
@@ -47,6 +54,9 @@ class MediaMetadataUiTest : RobolectricBrowserUiTest() {
         val clean = compose.activity.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
         assertEquals("image/jpeg", send.type)
         assertFalse(clean.toString(Charsets.ISO_8859_1).contains(PRIVATE_COMMENT))
+        MetadataMemoryChannel(clean.copyOf()).use {
+            assertEquals("Landscape", PhotoMetadataDocument.read(PhotoMetadataFormat.JPEG, it).values[PhotoMetadataField.TITLE])
+        }
         assertEquals(decodePixel(original), decodePixel(clean))
         assertArrayEquals(original, fixture.directory.resolve("camera.jpg").readBytes())
     }
@@ -75,12 +85,12 @@ class MediaMetadataUiTest : RobolectricBrowserUiTest() {
         compose.onNodeWithText("Clear").performClick()
         compose.onNodeWithText("Comments").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Save a copy").performClick()
-        for (name in listOf("Test fixture", fixture.token, "alpha")) {
-            val row = hasText(name) and hasClickAction() and dialog
-            awaitCondition("Folder picker shows $name", 15_000) { compose.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
-            compose.onNode(hasScrollToIndexAction() and dialog and hasAnyDescendant(hasText(name))).performScrollToNode(hasText(name))
-            compose.onNode(row).performClick()
-        }
+        awaitText("Go to same folder")
+        compose.onNodeWithText("Go to same folder").performClick()
+        awaitText(fixture.directory.absolutePath)
+        compose.onNode(hasText("Choose this folder") and dialog).assertExists()
+        awaitText("alpha")
+        compose.onNode(hasText("alpha") and hasClickAction() and dialog).performClick()
         val output = fixture.directory.resolve("alpha/camera-metadata.jpg")
         awaitText(output.parentFile!!.absolutePath)
         compose.onNode(hasText("Choose this folder") and dialog and isEnabled()).performClick()
@@ -94,6 +104,61 @@ class MediaMetadataUiTest : RobolectricBrowserUiTest() {
             assertEquals("Landscape", PhotoMetadataDocument.read(PhotoMetadataFormat.JPEG, it).values[PhotoMetadataField.TITLE])
         }
         assertArrayEquals(original, fixture.directory.resolve("camera.jpg").readBytes())
+    }
+
+    @Test fun savesTheSameMetadataChangesToCopiesOfEachSelectedPhoto() {
+        val first = photoWithComment()
+        val second = photoWithComment(name = "second.jpg")
+        val dialog = hasAnyAncestor(isDialog())
+        compose.onNodeWithContentDescription("Select camera.jpg").performClick()
+        compose.onNodeWithContentDescription("Select second.jpg").performClick()
+        compose.onNodeWithText("More").performClick()
+        awaitText("Edit metadata")
+        compose.onNodeWithText("Edit metadata").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Save copies").assertIsNotEnabled()
+        compose.onNode(hasText("Title") and hasSetTextAction() and dialog).performTextReplacement("Landscape")
+        compose.onNode(hasText("Clear") and dialog).performClick()
+        compose.onNode(hasText("Comments") and dialog).performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Save copies").performClick()
+        awaitText("Go to same folder")
+        compose.onNodeWithText("Go to same folder").performClick()
+        awaitText("alpha")
+        compose.onNode(hasText("alpha") and hasClickAction() and dialog).performClick()
+        awaitText(fixture.directory.resolve("alpha").absolutePath)
+        compose.onNode(hasText("Choose this folder") and dialog and isEnabled()).performClick()
+        compose.onNode(hasText("Save") and dialog).performClick()
+        awaitText("Saved")
+
+        for ((name, original) in listOf("camera" to first, "second" to second)) {
+            val copy = fixture.directory.resolve("alpha/$name-metadata.jpg")
+            val bytes = copy.readBytes()
+            assertFalse(bytes.toString(Charsets.ISO_8859_1).contains(PRIVATE_COMMENT))
+            assertEquals(decodePixel(original), decodePixel(bytes))
+            Files.newByteChannel(copy.toPath()).use {
+                assertEquals("Landscape", PhotoMetadataDocument.read(PhotoMetadataFormat.JPEG, it).values[PhotoMetadataField.TITLE])
+            }
+            assertArrayEquals(original, fixture.directory.resolve("$name.jpg").readBytes())
+        }
+    }
+
+    @Test fun overwritesMetadataOnlyAfterConfirmation() {
+        val original = photoWithComment()
+        val file = fixture.directory.resolve("camera.jpg")
+        openMetadata()
+        awaitText("Title")
+        compose.onNodeWithText("Clear").performClick()
+        compose.onNodeWithText("Comments").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Save a copy").performClick()
+        awaitText("Overwrite original")
+        compose.onNodeWithText("Overwrite original").performClick()
+        awaitText("Overwrite original?")
+        assertArrayEquals(original, file.readBytes())
+        compose.onNodeWithText("Overwrite").performClick()
+        awaitText("Saved")
+        val updated = file.readBytes()
+        assertFalse(updated.toString(Charsets.ISO_8859_1).contains(PRIVATE_COMMENT))
+        assertEquals(decodePixel(original), decodePixel(updated))
+        assertFalse(fixture.directory.resolve("camera-metadata.jpg").exists())
     }
 
     @Test fun clearsAnOversizedTagWithoutOpeningItInATextField() {
@@ -115,6 +180,9 @@ class MediaMetadataUiTest : RobolectricBrowserUiTest() {
         compose.onNodeWithText("More").performClick()
         awaitText("Share without metadata")
         compose.onNodeWithText("Share without metadata").performScrollTo().performClick()
+        val choice = hasAnyAncestor(isDialog())
+        compose.onNode(hasText("All personal metadata") and choice).performScrollTo().performClick()
+        compose.onNode(hasText("Continue") and choice).performClick()
         awaitText("Close")
         assertNull(shadowOf(compose.activity).peekNextStartedActivity())
     }
@@ -128,19 +196,27 @@ class MediaMetadataUiTest : RobolectricBrowserUiTest() {
         compose.onNodeWithText("Edit metadata").performClick()
     }
 
-    private fun photoWithComment(commentText: String = PRIVATE_COMMENT): ByteArray {
+    private fun photoWithComment(commentText: String = PRIVATE_COMMENT, name: String = "camera.jpg", title: String? = null): ByteArray {
         val jpeg = ByteArrayOutputStream()
         val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GREEN) }
         try { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, jpeg) } finally { bitmap.recycle() }
         val source = jpeg.toByteArray()
         val comment = commentText.encodeToByteArray()
-        val file = File(fixture.directory, "camera.jpg")
+        val file = File(fixture.directory, name)
         DataOutputStream(file.outputStream()).use { output ->
             output.write(source, 0, 2)
             output.writeShort(0xfffe)
             output.writeShort(comment.size + 2)
             output.write(comment)
             output.write(source, 2, source.size - 2)
+        }
+        if (title != null) {
+            val titled = ByteArrayOutputStream()
+            Files.newByteChannel(file.toPath()).use {
+                PhotoMetadataDocument.read(PhotoMetadataFormat.JPEG, it).write(titled,
+                    PhotoMetadataChanges(fields = mapOf(PhotoMetadataField.TITLE to title)))
+            }
+            file.writeBytes(titled.toByteArray())
         }
         awaitListing()
         compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java].refresh() }

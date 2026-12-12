@@ -82,7 +82,7 @@ private fun DataOutputStream.chunk(type: ByteArray, bytes: ByteArray, length: In
     writeInt(crc.value.toInt())
 }
 
-private class PngChunks(private val png: DataOutputStream) : OutputStream() {
+internal class PngChunks(private val png: DataOutputStream) : OutputStream() {
     private val pending = ByteArray(64 * 1024)
     private var used = 0
 

@@ -14,6 +14,7 @@ for readability; release shrinking may remove unused code.
 | --- | --- | --- | --- |
 | AndroidX and Jetpack Compose, including Emoji2 and Material icons | Compose 1.12.0, Material 3 1.4.0, Emoji2 1.4.0, icons 1.7.8; other AndroidX module versions listed in the packaged inventory | Apache-2.0 | [AndroidX](https://android.googlesource.com/platform/frameworks/support/) |
 | AndroidX Media3 / ExoPlayer, including Session, Transformer and video effects | 1.11.0 | Apache-2.0 | [Media3](https://github.com/androidx/media) |
+| FFmpeg and LAME audio conversion libraries | 8.1.4 and 3.100 | LGPL-2.1-or-later and LGPL-2.0-or-later | [FFmpeg source archive](https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz), [LAME project](https://lame.sourceforge.io/), [LAME source archive](https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz) |
 | libass, FreeType, HarfBuzz, FriBidi | 0.17.5, 2.14.3, 14.4.0, 1.0.16 | ISC, FreeType License, Old MIT, LGPL-2.1-or-later | [libass](https://github.com/libass/libass/tree/0.17.5), [FreeType](https://freetype.org/), [HarfBuzz](https://github.com/harfbuzz/harfbuzz/tree/14.4.0), [FriBidi](https://github.com/fribidi/fribidi/tree/v1.0.16) |
 | MuPDF Fitz document renderer, Java bindings, fonts and hyphenation data | 1.28.5 | AGPL-3.0-or-later, with component and data licenses in the packaged notices | [MuPDF source release](https://mupdf.com/downloads/archive/mupdf-1.28.5-source.tar.gz), [Artifex Android artifact](https://maven.ghostscript.com/com/artifex/mupdf/fitz/1.28.5/fitz-1.28.5.aar) |
 | Tesseract4Android, Tesseract OCR, and tessdata_fast English model | 4.9.0, 5.5.1, 4.1.0 | Apache-2.0 | [Tesseract4Android](https://github.com/adaptech-cz/Tesseract4Android/tree/4.9.0), [Tesseract OCR](https://github.com/tesseract-ocr/tesseract/tree/5.5.1), [English model](https://github.com/tesseract-ocr/tessdata_fast/blob/4.1.0/eng.traineddata) |
@@ -44,7 +45,7 @@ for readability; release shrinking may remove unused code.
 | Java annotations: JSR-305, Error Prone, J2ObjC, JetBrains and JSpecify | 3.0.2; 2.28.0; 3.0.0; 23.0.0; 1.0.0 | Apache-2.0 | [JSR-305](https://code.google.com/archive/p/jsr-305/), [Error Prone](https://github.com/google/error-prone), [J2ObjC](https://github.com/google/j2objc), [JetBrains](https://github.com/JetBrains/java-annotations), [JSpecify](https://github.com/jspecify/jspecify) |
 | Checker Framework qualifiers | 3.43.0 | MIT | [Checker Framework](https://github.com/typetools/checker-framework) |
 | gocryptfs native backend and desktop test fixtures | libgocryptfs 6c9b64d5; fixtures from gocryptfs v2.6.1 | MIT | [libgocryptfs](https://github.com/hardcore-sushi/libgocryptfs/tree/6c9b64d5e36919ffcad05c9287a19e4911257e4c), [gocryptfs](https://github.com/rfjakob/gocryptfs/tree/v2.6.1/tests/example_filesystems) |
-| LunaCrypt library | 0.4.0 (`c65958ac`) without CLI | GPL-3.0-only | [LunaCrypt](https://github.com/Andell4301/lunacrypt/tree/c65958aca3d1e59891fa5162550c5bb345d61d5e) |
+| LunaCrypt library | 0.5.1 (`5ca851db`) without CLI | GPL-3.0-only | [LunaCrypt](https://github.com/Andell4301/lunacrypt/tree/5ca851dbd51ebbcd62631d2aea7baaa22994333d) |
 | LunaCrypt Android file locking and build support | nix 0.31.4 (64-bit Android), cfg_aliases 0.2.2 (build-time) | MIT | [nix](https://crates.io/crates/nix/0.31.4), [cfg_aliases](https://crates.io/crates/cfg_aliases/0.2.2) |
 | Rust runtime and LunaCrypt Android dependencies, including RustCrypto, Bytecode Alliance and Unicode crates | Rust toolchain and versions in the [native Cargo.lock](app/src/main/cpp/lunacrypt/Cargo.lock) | MIT, Apache-2.0, Apache-2.0 with LLVM exception, Unicode-3.0 and Zlib | [Rust](https://www.rust-lang.org/), [RustCrypto](https://github.com/RustCrypto), [Bytecode Alliance](https://github.com/bytecodealliance) |
 | Cryptomator cryptolib and siv-mode | 2.2.0 and 1.5.2 | AGPL-3.0 and MIT, with bundled Bouncy Castle code | [cryptolib](https://github.com/cryptomator/cryptolib/tree/2.2.0), [siv-mode](https://github.com/cryptomator/siv-mode/tree/1.5.2) |
@@ -66,6 +67,7 @@ and nix crates for file locking and SHA-2 for the encrypted header fingerprint.
 Commons Net supplies FTP and FTPS. SSHJ supplies SFTP and SSH authentication,
 with Bouncy Castle's PKIX and utility modules for private-key parsing.
 Media3 Transformer and effects supply clip export and subtitle burn-in.
+FFmpeg and LAME supply offline audio conversion. The Android NDK builds their shared libraries from the source archives linked above. [MediaSources.cmake](app/src/main/cpp/MediaSources.cmake) disables LAME’s default diagnostic callbacks and builds FFmpeg without GPL and nonfree components, network protocols, or hardware codecs.
 Libass renders authored ASS and SSA subtitles using FreeType, HarfBuzz, and
 FriBidi. The Android NDK builds them from pinned source releases. FriBidi is
 linked as a separate shared library.

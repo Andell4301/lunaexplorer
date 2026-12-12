@@ -66,6 +66,16 @@
                 <data android:scheme="luna" />
             </intent-filter>
         </activity>
+        <activity android:name=".FilePickerActivity" android:exported="true" android:label="@string/pick_with_luna"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.GET_CONTENT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
         <!-- Viewer aliases start disabled so Luna appears in Open with only when enabled. -->
         <activity android:name=".AppUnlockActivity" android:exported="false" />
         <activity-alias android:name=".open.ImagesAlias" android:targetActivity=".MainActivity"
@@ -97,6 +107,7 @@
                 <data android:scheme="content" />
                 <data android:scheme="file" />
                 <data android:mimeType="text/*" />
+                <data android:mimeType="application/markdown" />
                 <data android:mimeType="application/json" />
                 <data android:mimeType="application/xml" />
                 <data android:mimeType="application/javascript" />
@@ -111,6 +122,8 @@
                 <data android:scheme="content" />
                 <data android:scheme="file" />
                 <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/rtf" />
+                <data android:mimeType="application/x-rtf" />
                 <data android:mimeType="application/epub+zip" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation" />
@@ -194,6 +207,8 @@
             </intent-filter>
         </provider>
         <receiver android:name=".work.VaultTimeoutReceiver" android:exported="false" />
+        <service android:name=".storage.pdfworker.PdfWorkerService" android:process=":pdf"
+            android:exported="false" android:isolatedProcess="true" />
         <service android:name=".storage.ExternalStreamService" android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
         <!-- No external session connections; Media3 registers media buttons at runtime. -->

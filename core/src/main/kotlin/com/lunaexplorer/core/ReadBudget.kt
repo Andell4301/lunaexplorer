@@ -4,7 +4,13 @@ import java.io.IOException
 import java.io.InterruptedIOException
 
 // Network handles share payload reservations; short reads refund unused bytes, failed reads retain their reservation.
-class ReadBudget(val max: Long, private val cancellationCheck: () -> Unit = {}) {
+class ReadBudget private constructor(val max: Long, val wholeFile: Boolean, private val cancellationCheck: () -> Unit) {
+    constructor(max: Long, cancellationCheck: () -> Unit = {}) : this(max, false, cancellationCheck)
+
+    companion object {
+        fun wholeFile(max: Long, cancellationCheck: () -> Unit = {}) = ReadBudget(max, true, cancellationCheck)
+    }
+
     init { require(max >= 0) }
 
     private var charged = 0L

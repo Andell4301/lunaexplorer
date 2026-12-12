@@ -22,6 +22,10 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 internal data class PipRequest(
     val aspect: Pair<Int, Int>,
@@ -34,6 +38,8 @@ internal data class PipRequest(
 internal interface PipHost {
     val supported: Boolean
     val active: Boolean
+    val entering: Boolean get() = false
+    val autoEnterSuppressed: Boolean get() = false
     val phase: PipPhase
     fun arm(request: PipRequest?, onAction: (PipAction) -> Unit = {}, onClosed: () -> Unit = {})
     fun enter(): Boolean
@@ -74,9 +80,12 @@ internal open class ActivityPictureInPicture(private val activity: ComponentActi
     private var armedOnce = false
     private var allowed by mutableStateOf(pictureInPictureSupported(activity))
     private var inPip by mutableStateOf(activity.isInPictureInPictureMode)
+    private var pendingEntry by mutableStateOf<Job?>(null)
 
     override val supported: Boolean get() = allowed
     override val active: Boolean get() = inPip
+    override val entering: Boolean get() = pendingEntry != null
+    override val autoEnterSuppressed: Boolean get() = launching || movingToBackground
     override val phase: PipPhase get() = exit.phase
 
     private val receiver = object : BroadcastReceiver() {
@@ -89,6 +98,7 @@ internal open class ActivityPictureInPicture(private val activity: ComponentActi
     init {
         activity.addOnPictureInPictureModeChangedListener { info ->
             inPip = info.isInPictureInPictureMode
+            endEntry()
             val state = activity.lifecycle.currentState
             val closed = exit.modeChanged(info.isInPictureInPictureMode,
                 state.isAtLeast(Lifecycle.State.STARTED), state.isAtLeast(Lifecycle.State.RESUMED))
@@ -100,12 +110,14 @@ internal open class ActivityPictureInPicture(private val activity: ComponentActi
         activity.lifecycle.addObserver(LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
+                    endEntry()
                     launching = false
                     movingToBackground = false
                     exit.resumed()
                     allowed = pictureInPictureSupported(activity)
                     apply()
                 }
+                Lifecycle.Event.ON_STOP -> endEntry()
                 Lifecycle.Event.ON_DESTROY -> unregister()
                 else -> Unit
             }
@@ -116,17 +128,38 @@ internal open class ActivityPictureInPicture(private val activity: ComponentActi
         this.request = request
         this.onAction = onAction
         this.onClosed = onClosed
-        if (request == null) unregister() else { armedOnce = true; register() }
+        if (request == null) { endEntry(); unregister() } else { armedOnce = true; register() }
         apply()
     }
 
     override fun enter(): Boolean {
         val armed = request ?: return false
-        return try {
+        beginEntry()
+        val accepted = try {
             enterMode(params(armed))
         } catch (_: RuntimeException) {
             false
         }
+        if (!accepted) endEntry()
+        return accepted
+    }
+
+    fun leaving() {
+        if (allowed && automaticEntry()) beginEntry()
+    }
+
+    private fun beginEntry() {
+        if (inPip || entering || exit.phase == PipPhase.LEAVING) return
+        // App lock can fire before Android reports PiP. A refused transition may never report a mode change.
+        pendingEntry = activity.lifecycleScope.launch {
+            delay(1_000)
+            pendingEntry = null
+        }
+    }
+
+    private fun endEntry() {
+        pendingEntry?.cancel()
+        pendingEntry = null
     }
 
     override fun moveToBackground(): Boolean {
@@ -158,7 +191,7 @@ internal open class ActivityPictureInPicture(private val activity: ComponentActi
     private fun automaticEntry(): Boolean = autoEnterPip(
         armed = request != null,
         playing = request?.playing == true,
-        launching = launching || movingToBackground,
+        launching = autoEnterSuppressed,
         autoEnter = request?.autoEnter == true,
     )
 

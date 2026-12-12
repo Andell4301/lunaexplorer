@@ -9,15 +9,18 @@ internal class LunaCryptSizeConfirmation : Exception()
 
 internal data class LunaCryptArgon2id(val memoryKiB: Int = 64 * 1024, val passes: Int = 3, val lanes: Int = 4) {
     init {
-        require(memoryKiB in memoryKiBRange) { "Argon2id memory must be 8–128 MiB" }
-        require(passes in passesRange) { "Argon2id passes must be 1–6" }
-        require(lanes in lanesRange) { "Argon2id lanes must be 1–8" }
+        require(memoryKiB in memoryKiBRange) { "Argon2id memory must be 8–${memoryKiBRange.last / 1024} MiB" }
+        require(passes in passesRange) { "Argon2id passes must be 1–${passesRange.last}" }
+        require(lanes in lanesRange) { "Argon2id lanes must be 1–${lanesRange.last}" }
     }
 
     companion object {
-        val memoryKiBRange = 8 * 1024..128 * 1024
-        val passesRange = 1..6
-        val lanesRange = 1..8
+        private val memoryKiBRange = memoryKiBRange(is64Bit = true)
+        private val passesRange = passesRange(is64Bit = true)
+        val lanesRange = 1..32
+
+        fun memoryKiBRange(is64Bit: Boolean) = 8 * 1024..((if (is64Bit) 4 else 1) * 1024 * 1024)
+        fun passesRange(is64Bit: Boolean) = 1..(if (is64Bit) 128 else 32)
     }
 }
 

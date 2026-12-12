@@ -30,10 +30,11 @@ class Procedures internal constructor(
 ) {
     val saved = graph.procedures.procedures
     val runs = graph.database.procedureRuns
-    private val previewer = ProcedurePreview(graph.providers)
+    val pausedSchedules = graph.database.pausedProcedureSchedules
+    private val previewer = ProcedurePreview(graph.providers, graph.annotations, graph.procedures)
 
-    suspend fun preview(steps: List<ProcedureStep>): List<ProcedureStepPreview> =
-        withContext(Dispatchers.IO) { previewer.inspect(steps) }
+    suspend fun preview(steps: List<ProcedureStep>, procedureId: String = ""): List<ProcedureStepPreview> =
+        withContext(Dispatchers.IO) { previewer.inspect(steps, procedureId = procedureId) }
 
     internal fun previewPath(match: ProcedureMatch): String =
         previewPath(ProcedureLocation(match.entry.ref), match.parentNames + match.entry.name)

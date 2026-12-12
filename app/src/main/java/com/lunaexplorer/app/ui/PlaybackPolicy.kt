@@ -1,5 +1,18 @@
 package com.lunaexplorer.app.ui
 
+import com.lunaexplorer.app.model.Preferences
+
+internal enum class PlaybackAccess { ALLOWED, BLOCKED, BACKGROUND_DISABLED, PIP_DISABLED }
+
+internal fun lockedPlaybackAccess(preferences: Preferences, background: Boolean, picture: PipPhase,
+    automaticPicture: Boolean): PlaybackAccess = when {
+    picture == PipPhase.LEAVING -> PlaybackAccess.BLOCKED
+    picture == PipPhase.ACTIVE -> if (preferences.pipWhileAppLocked) PlaybackAccess.ALLOWED else PlaybackAccess.PIP_DISABLED
+    background -> if (preferences.playbackWhileAppLocked) PlaybackAccess.ALLOWED else PlaybackAccess.BACKGROUND_DISABLED
+    automaticPicture && !preferences.pipWhileAppLocked -> PlaybackAccess.PIP_DISABLED
+    else -> PlaybackAccess.BLOCKED
+}
+
 internal enum class PipPhase { NONE, ACTIVE, LEAVING }
 
 internal enum class PipAction { BACK, TOGGLE, FORWARD }
@@ -9,8 +22,10 @@ internal enum class PipAction { BACK, TOGGLE, FORWARD }
  * into existence still pauses. [interactive] is PowerManager.isInteractive: a pinned activity stops
  * only when its window is closed or the screen goes off.
  */
-internal fun pauseOnStop(published: Boolean, pip: PipPhase, interactive: Boolean, closing: Boolean): Boolean = when {
+internal fun pauseOnStop(published: Boolean, pip: PipPhase, interactive: Boolean, closing: Boolean,
+    unlockingPip: Boolean = false): Boolean = when {
     closing -> true
+    unlockingPip -> false
     pip == PipPhase.LEAVING -> true
     pip == PipPhase.ACTIVE && interactive -> true
     else -> !published

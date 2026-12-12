@@ -151,12 +151,19 @@ internal fun storedProcedures() = TransferUnit(
     id = "procedures.saved", page = "Stored procedures", label = "Stored procedures",
     claims = setOf("procedures"),
     read = { source ->
-        source.procedures.takeIf { it.isNotEmpty() }?.let {
-            codec.encodeToJsonElement(ListSerializer(StoredProcedure.serializer()), it)
+        source.procedures.takeIf { it.isNotEmpty() }?.let { procedures ->
+            val encoded = codec.encodeToJsonElement(ListSerializer(StoredProcedure.serializer()), procedures)
+            val steps = procedures.flatMap { it.steps }
+            // Older readers would silently drop new actions and filters from a plain procedure array.
+            when {
+                steps.any { it.copyChanges != null } -> JsonObject(mapOf("copyChanges" to encoded))
+                steps.any { it.tagAction != null || it.sources.any { source -> source.tag != null } } -> JsonObject(mapOf("tagAware" to encoded))
+                else -> encoded
+            }
         }
     },
     items = { json, _ ->
-        decode(json, StoredProcedure.serializer()).map { procedure ->
+        decode(procedureRows(json), StoredProcedure.serializer()).map { procedure ->
             TransferItem(procedure.id, procedure.name,
                 detail = if (procedure.schedule?.enabled == true) "Schedule disabled on import" else "",
                 probe = "")
@@ -164,7 +171,7 @@ internal fun storedProcedures() = TransferUnit(
     },
     write = { value, source ->
         try {
-            val incoming = codec.decodeFromJsonElement(ListSerializer(StoredProcedure.serializer()), value.json)
+            val incoming = codec.decodeFromJsonElement(ListSerializer(StoredProcedure.serializer()), procedureRows(value.json))
                 .filter { value.keeps(it.id) }
                 .onEach { it.validate() }
                 .map { it.copy(schedule = it.schedule?.copy(enabled = false)) }
@@ -178,6 +185,9 @@ internal fun storedProcedures() = TransferUnit(
         }
     },
 )
+
+private fun procedureRows(json: JsonElement): JsonElement =
+    if (json is JsonObject) json["copyChanges"] ?: json["tagAware"] ?: json else json
 
 private val Bookmark.isVaultRoot get() = destination is Destination.Vault || destination is Destination.RemoteVault
 

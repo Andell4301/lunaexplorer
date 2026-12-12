@@ -19,8 +19,8 @@ class VaultFolderMenuTest : RobolectricBrowserUiTest() {
         compose.runOnUiThread { vm.goTo(directory.path) }
         awaitCondition("Empty folder loaded", 10_000) { vm.state.value.directoryPath == directory.path && !vm.state.value.loading }
         openFolderActions()
-        awaitText("Cryptomator vault…")
-        compose.onNodeWithText("Cryptomator vault…").performScrollTo().performClick()
+        awaitText("Cryptomator vault")
+        compose.onNodeWithText("Cryptomator vault").performScrollTo().performClick()
         awaitText("Password")
         compose.onNodeWithText("Password").performTextInput("vault draft")
 
@@ -35,7 +35,7 @@ class VaultFolderMenuTest : RobolectricBrowserUiTest() {
         awaitListing()
         val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
         val directory = fixture.directory.resolve("vault menu").apply { mkdir() }
-        val action = "gocryptfs vault…"
+        val action = "gocryptfs vault"
         openFolderActions()
         compose.onNodeWithText(action).assertDoesNotExist()
         compose.onNodeWithText("Refresh").performScrollTo().performClick()
@@ -49,8 +49,8 @@ class VaultFolderMenuTest : RobolectricBrowserUiTest() {
             awaitText("Password")
         }
         openFolderActions()
-        awaitText("Cryptomator vault…")
-        compose.onNodeWithText("Cryptomator vault…").performScrollTo().performClick()
+        awaitText("Cryptomator vault")
+        compose.onNodeWithText("Cryptomator vault").performScrollTo().performClick()
         awaitText("Password")
         compose.onNodeWithText("Create Cryptomator vault").assertExists()
         compose.onNodeWithText("Confirm password").assertExists()
@@ -71,9 +71,9 @@ class VaultFolderMenuTest : RobolectricBrowserUiTest() {
         directory.resolve("vault.cryptomator").writeText("test config")
         directory.resolve("masterkey.cryptomator").writeText("test key")
         openFolderActions()
-        awaitText("Cryptomator vault…")
+        awaitText("Cryptomator vault")
         compose.onNodeWithText(action).assertDoesNotExist()
-        compose.onNodeWithText("Cryptomator vault…").performScrollTo().performClick()
+        compose.onNodeWithText("Cryptomator vault").performScrollTo().performClick()
         awaitText("Unlock")
         compose.onNodeWithText("Open Cryptomator vault").assertExists()
         compose.onNodeWithText("Confirm password").assertDoesNotExist()

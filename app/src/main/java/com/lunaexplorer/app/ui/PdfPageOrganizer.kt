@@ -44,7 +44,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.storage.PdfBlankPageSize
-import com.lunaexplorer.app.storage.PdfEditFile
+import com.lunaexplorer.app.storage.PdfEditReader
 import com.lunaexplorer.app.storage.PdfEditPage
 import com.lunaexplorer.app.storage.PdfEditPlan
 import com.lunaexplorer.app.storage.editPageInfo
@@ -68,7 +68,7 @@ private class PdfPageGridCoordinates {
 
 @Composable
 internal fun PdfPageOrganizer(
-    file: PdfEditFile,
+    file: PdfEditReader,
     plan: PdfEditPlan,
     current: Int,
     editable: Boolean,
@@ -299,7 +299,7 @@ internal fun PdfPageOrganizer(
 }
 
 @Composable
-private fun PdfPageTile(file: PdfEditFile, page: PdfEditPage, index: Int, current: Boolean, checked: Boolean,
+private fun PdfPageTile(file: PdfEditReader, page: PdfEditPage, index: Int, current: Boolean, checked: Boolean,
     selecting: Boolean, editable: Boolean, canDrag: Boolean, modifier: Modifier, onOpen: () -> Unit,
     onToggle: () -> Unit, onHandle: (LayoutCoordinates) -> Unit, onMove: () -> Unit,
 ) {

@@ -24,10 +24,11 @@ internal fun HomeScreen(
     viewModel: BrowserViewModel,
     onRenameBookmark: (Bookmark, BookmarkList) -> Unit,
     onAddBookmark: () -> Unit,
+    pickingFiles: Boolean = false,
 ) {
     val screenshots = LocalVaultScreenshots.current
     val categories = state.preferences.homeCategories
-    val tools = state.preferences.homeTools
+    val tools = state.preferences.homeTools.takeUnless { pickingFiles }.orEmpty()
     FastLazyColumn(Modifier.fillMaxSize().testTag("home-screen"), contentPadding = PaddingValues(vertical = 12.dp)) {
         item { HomeHeading("STORAGE") }
         items(state.roots.filter { !it.hidden }, key = { "root:${it.ref.provider}:${it.ref.key}" }) { root ->
@@ -53,21 +54,27 @@ internal fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("BOOKMARKS", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary)
-                TextButton(onClick = onAddBookmark, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Add") }
+                if (!pickingFiles) TextButton(onClick = onAddBookmark, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Add") }
             }
         }
-        itemsIndexed(state.homeBookmarks, key = { _, it -> "home:${it.id}" }) { index, bookmark ->
-            BookmarkRow(
-                bookmark = bookmark,
-                title = screenshots.concealedTitle((bookmark.destination as? Destination.Place)?.location, state.roots) ?: bookmark.title,
-                index = index,
-                count = state.homeBookmarks.size,
-                list = BookmarkList.HOME,
-                selected = false,
-                viewModel = viewModel,
-                onOpen = {},
-                onRename = { onRenameBookmark(bookmark, BookmarkList.HOME) },
-            )
+        if (pickingFiles) {
+            items(state.homeBookmarks.filter(Bookmark::isFilePickerLocation), key = { "home:${it.id}" }) { bookmark ->
+                FilePickerBookmarkRow(bookmark, state, viewModel)
+            }
+        } else {
+            itemsIndexed(state.homeBookmarks, key = { _, it -> "home:${it.id}" }) { index, bookmark ->
+                BookmarkRow(
+                    bookmark = bookmark,
+                    title = screenshots.concealedTitle((bookmark.destination as? Destination.Place)?.location, state.roots) ?: bookmark.title,
+                    index = index,
+                    count = state.homeBookmarks.size,
+                    list = BookmarkList.HOME,
+                    selected = false,
+                    viewModel = viewModel,
+                    onOpen = {},
+                    onRename = { onRenameBookmark(bookmark, BookmarkList.HOME) },
+                )
+            }
         }
 
         val pinned = state.virtualFolders.folders.filter { it.pinHome }
@@ -75,10 +82,11 @@ internal fun HomeScreen(
         items(pinned, key = { "virtual:${it.id}" }) { folder ->
             VirtualFolderRow(folder, viewModel)
         }
-        item { ManageVirtualFoldersRow { viewModel.openVirtualFolderSettings() } }
-
-        item { HomeHeading("STORAGE USED") }
-        item { HomeStorageSnapshot(state, viewModel) }
+        if (!pickingFiles) {
+            item { ManageVirtualFoldersRow { viewModel.openVirtualFolderSettings() } }
+            item { HomeHeading("STORAGE USED") }
+            item { HomeStorageSnapshot(state, viewModel) }
+        }
 
         if (tools.isNotEmpty()) {
             item { HomeHeading("TOOLS") }

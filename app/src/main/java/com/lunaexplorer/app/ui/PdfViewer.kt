@@ -57,13 +57,23 @@ internal data class PdfPageFrame(
     val textChunks: List<String>,
 )
 
-internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, checkActive: () -> Unit = {}) : Closeable {
+internal interface PdfReader : Closeable {
+    val pageSizes: List<IntSize>
+    val pageCount: Int get() = pageSizes.size
+    val canFindText: Boolean
+    fun findOnPage(index: Int, query: String, checkActive: () -> Unit = {}): List<PdfFindMatch>
+    fun render(index: Int, checkActive: () -> Unit = {}): PdfPageFrame
+    fun renderTile(index: Int, source: IntSize, region: IntRect, sample: Int, checkActive: () -> Unit): ImageBitmap
+    fun select(index: Int, request: PdfSelectionRequest, checkActive: () -> Unit = {}): PdfTextSelection?
+}
+
+internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, checkActive: () -> Unit = {}) : PdfReader {
     constructor(file: File, checkActive: () -> Unit = {}) :
         this(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), checkActive)
     private val renderer: PdfRenderer
     private var findBackport: PdfFindBackport? = null
     private var closed = false
-    val pageSizes: List<IntSize>
+    override val pageSizes: List<IntSize>
     init {
         renderer = try { PdfRenderer(descriptor) } catch (error: Throwable) { descriptor.close(); throw error }
         pageSizes = try {
@@ -73,24 +83,25 @@ internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, chec
             }.also { require(it.isNotEmpty()) { "This PDF has no pages." } }
         } catch (error: Throwable) { renderer.close(); throw error }
     }
-    val pageCount: Int get() = pageSizes.size
-    val canFindText: Boolean get() = Build.VERSION.SDK_INT >= 35 || hasPdfFindBackport
+    override val canFindText: Boolean get() = Build.VERSION.SDK_INT >= 35 || hasPdfFindBackport
 
     @Synchronized
-    fun findOnPage(index: Int, query: String): List<PdfFindMatch> {
+    override fun findOnPage(index: Int, query: String, checkActive: () -> Unit): List<PdfFindMatch> {
         check(!closed) { "The PDF has been closed." }
+        checkActive()
         if (query.isBlank()) return emptyList()
         if (Build.VERSION.SDK_INT >= 35) {
-            return renderer.openPage(index).use { findPdfText(it, index, query) }
+            return renderer.openPage(index).use { findPdfText(it, index, query) }.also { checkActive() }
         }
         if (!hasPdfFindBackport) return emptyList()
         val backport = findBackport ?: openPdfFindBackport(descriptor).also { findBackport = it }
-        return backport.find(index, query)
+        return backport.find(index, query).also { checkActive() }
     }
 
     @Synchronized
-    fun render(index: Int): PdfPageFrame {
+    override fun render(index: Int, checkActive: () -> Unit): PdfPageFrame {
         check(!closed) { "The PDF has been closed." }
+        checkActive()
         return renderer.openPage(index).use { page ->
             val scale = minOf(2800.0 / maxOf(page.width, page.height),
                 sqrt(7_000_000.0 / (page.width.toDouble() * page.height)))
@@ -104,6 +115,7 @@ internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, chec
                     try { PdfTextApi.pageText(page) }
                     catch (error: Exception) { textFailure = error.message ?: "Text on this page could not be read."; null }
                 } else null
+                checkActive()
                 PdfPageFrame(bitmap.asImageBitmap(), page.width, page.height, text, textFailure,
                     text?.let(::pdfTextChunks).orEmpty())
             } catch (error: Throwable) { bitmap.recycle(); throw error }
@@ -111,7 +123,7 @@ internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, chec
     }
 
     @Synchronized
-    fun renderTile(index: Int, source: IntSize, region: IntRect, sample: Int, checkActive: () -> Unit): ImageBitmap {
+    override fun renderTile(index: Int, source: IntSize, region: IntRect, sample: Int, checkActive: () -> Unit): ImageBitmap {
         check(!closed) { "The PDF has been closed." }
         checkActive()
         return renderer.openPage(index).use { page ->
@@ -136,10 +148,11 @@ internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, chec
     }
 
     @Synchronized
-    fun select(index: Int, request: PdfSelectionRequest): PdfTextSelection? {
+    override fun select(index: Int, request: PdfSelectionRequest, checkActive: () -> Unit): PdfTextSelection? {
         check(!closed) { "The PDF has been closed." }
+        checkActive()
         if (Build.VERSION.SDK_INT < 35) return null
-        return renderer.openPage(index).use { page -> PdfTextApi.select(page, request) }
+        return renderer.openPage(index).use { page -> PdfTextApi.select(page, request) }.also { checkActive() }
     }
 
     @Synchronized override fun close() {
@@ -152,7 +165,7 @@ internal class PdfReadingFile(private val descriptor: ParcelFileDescriptor, chec
 
 @Composable
 internal fun PdfPages(
-    pdf: PdfReadingFile,
+    pdf: PdfReader,
     preferences: Preferences,
     onPreferences: (Preferences) -> Unit,
     modifier: Modifier,
@@ -213,7 +226,7 @@ internal fun PdfPages(
             repeat(pdf.pageCount) { offset ->
                 val index = (start + offset) % pdf.pageCount
                 val matches = withContext(Dispatchers.IO) {
-                    renderLock.withLock { ensureActive(); pdf.findOnPage(index, term) }
+                    renderLock.withLock { pdf.findOnPage(index, term) { ensureActive() } }
                 }
                 if (query != term) return@LaunchedEffect
                 val first = find.current == null
@@ -254,7 +267,7 @@ internal fun PdfPages(
     LaunchedEffect(pdf, selectionRequests) {
         selectionRequests.collect(
             select = { index, range -> withContext(Dispatchers.IO) {
-                renderLock.withLock { ensureActive(); pdf.select(index, range) }
+                renderLock.withLock { pdf.select(index, range) { ensureActive() } }
             } },
             publish = { result, settled ->
                 result.getOrNull()?.let { selection = it }
@@ -327,7 +340,7 @@ internal fun PdfPages(
             LaunchedEffect(pdf, index) {
                 try {
                     frames[index] = withContext(Dispatchers.IO) {
-                        renderLock.withLock { ensureActive(); pdf.render(index) }
+                        renderLock.withLock { pdf.render(index) { ensureActive() } }
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {

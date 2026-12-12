@@ -24,11 +24,13 @@ internal enum class NetworkKind(val id: String, val title: String) {
     B2("b2", "Backblaze B2"),
     FTP("ftp", "FTP"),
     SFTP("sftp", "SFTP"),
-    SSH("ssh", "SSH");
+    SSH("ssh", "SSH"),
+    WEBDAV("webdav", "WebDAV");
 
     fun summary(state: BrowserState): String = when (this) {
         SMB -> when (val servers = state.smbAccounts.size) { 0 -> "No servers"; 1 -> "One server"; else -> "$servers servers" }
         B2 -> when (val accounts = state.b2Accounts.size) { 0 -> "No accounts"; 1 -> "One account"; else -> "$accounts accounts" }
+        WEBDAV -> when (val servers = state.webDavAccounts.size) { 0 -> "No servers"; 1 -> "One server"; else -> "$servers servers" }
         FTP, SFTP, SSH -> when (val servers = state.transferAccounts.count {
             it.protocol == if (this == FTP) TransferProtocol.FTP else TransferProtocol.SFTP
         }) { 0 -> "No servers"; 1 -> "One server"; else -> "$servers servers" }

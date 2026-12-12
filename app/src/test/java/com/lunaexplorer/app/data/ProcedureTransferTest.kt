@@ -5,6 +5,8 @@ import com.lunaexplorer.app.model.StoredProcedure
 import com.lunaexplorer.core.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.ListSerializer
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -83,5 +85,38 @@ class ProcedureTransferTest {
         val preview = SettingsPreviewer.of(decoded, before)
 
         assertEquals(listOf(updated), SettingsPreviewer.apply(preview, before, setOf(unitId)).source.procedures)
+    }
+
+    @Test fun `tag aware procedures round trip and older readers cannot silently discard their filters`() {
+        val copy = step.copy(sources = step.sources.map { it.copy(tag = "To archive") })
+        val clear = ProcedureStep(tagAction = ProcedureTagAction(ProcedureTagChange.REMOVE, "To archive", copy.id))
+        val updated = procedure.copy(steps = listOf(copy, clear), schedule = null)
+        val document = TransferCodec.export(TransferSource(procedures = listOf(updated)), setOf(unitId), "test", 0)
+        val decoded = requireNotNull(TransferCodec.decode(TransferCodec.encode(document)))
+        val before = TransferSource()
+        val preview = SettingsPreviewer.of(decoded, before)
+
+        assertEquals(listOf(updated), SettingsPreviewer.apply(preview, before, setOf(unitId)).source.procedures)
+        assertThrows(SerializationException::class.java) {
+            TransferCodec.json.decodeFromJsonElement(ListSerializer(StoredProcedure.serializer()), decoded.values.getValue(unitId))
+        }
+    }
+
+    @Test fun `copy changes procedures round trip and older readers cannot turn them into regular copies`() {
+        val backup = ProcedureStep(
+            sources = listOf(ProcedureSource(ProcedureLocation(NodeRef("local", "source")))),
+            destination = ProcedureLocation(NodeRef("b2", "destination")),
+            copyChanges = ProcedureCopyChanges(listOf(" *.tmp ", "cache/files"), verifyContents = true),
+        )
+        val updated = procedure.copy(steps = listOf(backup), schedule = null)
+        val document = TransferCodec.export(TransferSource(procedures = listOf(updated)), setOf(unitId), "test", 0)
+        val decoded = requireNotNull(TransferCodec.decode(TransferCodec.encode(document)))
+        val before = TransferSource()
+        val preview = SettingsPreviewer.of(decoded, before)
+
+        assertEquals(listOf(updated), SettingsPreviewer.apply(preview, before, setOf(unitId)).source.procedures)
+        assertThrows(SerializationException::class.java) {
+            TransferCodec.json.decodeFromJsonElement(ListSerializer(StoredProcedure.serializer()), decoded.values.getValue(unitId))
+        }
     }
 }

@@ -27,16 +27,92 @@ import org.robolectric.shadows.ShadowDialog
 @Config(sdk = [35], application = LunaApplication::class)
 class BrowserSettingsUiTest : RobolectricBrowserUiTest() {
 
+    @Test fun advancedSettingsChangePlaybackAndOverwriteIndependently() {
+        awaitListing()
+        val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        openSettingsPage("Advanced")
+        val background = compose.onNodeWithContentDescription("Allow background playback while Luna is locked")
+        val pip = compose.onNodeWithContentDescription("Allow picture in picture while Luna is locked")
+        background.performScrollTo().performClick().assertIsOff()
+        pip.performScrollTo().assertIsOn().performClick().assertIsOff()
+        background.performScrollTo().performClick().assertIsOn()
+        compose.onNodeWithContentDescription("Overwrite before deleting by default").performScrollTo().performClick()
+        compose.onNodeWithText("Everywhere").performScrollTo().performClick()
+        compose.runOnIdle {
+            val preferences = vm.state.value.preferences
+            assertTrue(preferences.playbackWhileAppLocked)
+            assertTrue(!preferences.pipWhileAppLocked)
+            assertTrue(preferences.overwriteBeforeDelete)
+        }
+    }
+
+    @Test fun vaultSettingsAllowMoveAsTheInitialImportChoice() {
+        awaitListing()
+        val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        openSettingsPage("Vaults")
+        compose.onNodeWithContentDescription("Move by default when importing").performScrollTo().performClick()
+        compose.runOnIdle { assertTrue(vm.state.value.preferences.moveOnVaultImport) }
+    }
+
     @Test
     fun startupEmojiRequestsCanBeEnabledAndDisabledFromAdvancedSettings() {
         awaitListing()
         openSettingsPage("Advanced")
         val viewModel = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
         val toggle = compose.onNodeWithText("Request updated emoji font on startup")
-        toggle.performClick()
+        toggle.performScrollTo().performClick()
         awaitCondition("Emoji font request enabled", 10_000) { viewModel.state.value.preferences.requestEmojiFontOnStartup }
         toggle.performClick()
         awaitCondition("Emoji font request disabled", 10_000) { !viewModel.state.value.preferences.requestEmojiFontOnStartup }
+    }
+
+    @Test
+    fun appLockTimeoutCombinesHoursMinutesAndSeconds() {
+        awaitListing()
+        val viewModel = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        compose.runOnUiThread {
+            viewModel.setPreferences(viewModel.state.value.preferences.copy(appScreenLockTimeoutSeconds = 90))
+        }
+        openSettingsPage("Advanced")
+        val hours = compose.onNodeWithText("Hours")
+        val minutes = compose.onNodeWithText("Minutes")
+        val seconds = compose.onNodeWithText("Seconds")
+        hours.performScrollTo().performTextReplacement("2")
+        assertEquals(7_290, viewModel.state.value.preferences.appScreenLockTimeoutSeconds)
+        minutes.performTextReplacement("15")
+        seconds.performTextReplacement("42")
+        assertEquals(8_142, viewModel.state.value.preferences.appScreenLockTimeoutSeconds)
+        hours.performTextReplacement("99999999")
+        assertEquals(8_142, viewModel.state.value.preferences.appScreenLockTimeoutSeconds)
+        hours.performTextClearance()
+        minutes.performTextClearance()
+        seconds.performTextClearance()
+        assertEquals(0, viewModel.state.value.preferences.appScreenLockTimeoutSeconds)
+        compose.onNodeWithText("Immediate").assertExists()
+    }
+
+    @Test
+    fun customHistoryLimitOnlyTakesEffectWhenApplied() {
+        awaitListing()
+        val viewModel = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        openSettingsPage("Advanced")
+        val menu = compose.onNodeWithContentDescription("Operation history limit")
+        menu.performScrollTo().performClick()
+        compose.onNodeWithText("Keep latest 250").performScrollTo().performClick()
+        menu.performClick()
+        compose.onNodeWithText("Custom…").performScrollTo().performClick()
+        val entries = compose.onNodeWithText("Entries")
+        val apply = compose.onNodeWithText("Apply")
+        entries.performScrollTo().performTextReplacement("10001")
+        apply.assertIsNotEnabled()
+        entries.performTextReplacement("3")
+        assertEquals(250, viewModel.state.value.preferences.operationHistoryLimit)
+        entries.performTextReplacement("347")
+        apply.performScrollTo().performClick()
+        assertEquals(347, viewModel.state.value.preferences.operationHistoryLimit)
+        menu.performScrollTo().performClick()
+        compose.onNodeWithText("Keep all").performScrollTo().performClick()
+        assertEquals(null, viewModel.state.value.preferences.operationHistoryLimit)
     }
 
     private fun cryptomatorStorage(storage: String) {

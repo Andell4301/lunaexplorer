@@ -45,6 +45,7 @@ class PhotoMetadataDocument private constructor(
     private val extendedXmp: Boolean,
     private val xmp: PhotoPart?,
     private val exif: PhotoPart?,
+    private val ultraHdr: UltraHdrJpeg? = null,
 ) {
     val values: Map<PhotoMetadataField, String> by lazy {
         val exifValues = exif?.let { readPhotoExif(body(it)) }.orEmpty()
@@ -66,7 +67,30 @@ class PhotoMetadataDocument private constructor(
     }
 
     fun write(output: OutputStream, changes: PhotoMetadataChanges, checkCancelled: () -> Unit = {}) {
-        if (extendedXmp && !changes.clearAll && !changes.clearXmp && changes.fields.isNotEmpty()) {
+        if (ultraHdr != null) {
+            writeUltraHdr(output, changes, ultraHdr, checkCancelled)
+            return
+        }
+        val metadata = prepareMetadata(changes)
+        checkCancelled()
+        when (format) {
+            PhotoMetadataFormat.JPEG -> writeJpeg(output, jpegPlan(metadata, changes, checkCancelled), checkCancelled)
+            PhotoMetadataFormat.PNG -> writePng(output, metadata.kept, metadata.exif, metadata.xmp, checkCancelled)
+            PhotoMetadataFormat.WEBP -> writeWebp(output, metadata.kept, metadata.exif, metadata.xmp, changes, checkCancelled)
+        }
+        if (!changes.clearAll && end < source.size) source.copy(output, end, source.size, checkCancelled)
+    }
+
+    private fun prepareMetadata(
+        changes: PhotoMetadataChanges,
+        hdrXmp: UltraHdrXmp? = null,
+        gainMapLength: Int? = null,
+        hdr: Boolean = false,
+    ): PhotoRewrite {
+        val clearXmp = changes.clearAll || changes.clearXmp
+        val dropExtended = clearXmp || changes.clearLocation || changes.clearComments
+        if (extendedXmp && !clearXmp && changes.fields.isNotEmpty() &&
+            (!hdr || !dropExtended && extendedXmpContains(hdrXmp?.extendedId, changes.fields.keys))) {
             throw IOException("Clear extended XMP before editing these fields")
         }
         val orientation = exif?.let { photoOrientation(body(it)) } ?: if (changes.clearAll || changes.clearXmp) {
@@ -80,17 +104,22 @@ class PhotoMetadataDocument private constructor(
         val newExif = if (!replaceExif) null else editPhotoExif(
             exif?.takeUnless { changes.clearAll || changes.clearExif }?.let(::body), orientation, changes,
         )
-        val replaceXmp = changes.clearAll || changes.clearXmp || changes.clearLocation || changes.clearComments || changes.fields.isNotEmpty()
-        val newXmp = if (!replaceXmp) null else editPhotoXmp(
-            xmp?.takeUnless { changes.clearAll || changes.clearXmp || extendedXmp && (changes.clearLocation || changes.clearComments) }
-                ?.let(::xmpBody), changes,
-        )
+        val replaceXmp = dropExtended || changes.fields.isNotEmpty() || gainMapLength != null
+        val newXmp = if (replaceXmp) {
+            val existingXmp = if (hdrXmp != null && (dropExtended || gainMapLength != null)) {
+                hdrXmp.update(clearXmp, dropExtended, gainMapLength, dropPadding = changes.clearAll)
+            } else {
+                xmp?.takeUnless { clearXmp || !hdr && extendedXmp && dropExtended }?.let(::xmpBody)
+            }
+            editPhotoXmp(existingXmp, changes)
+        } else null
         val kept = parts.filter { part ->
             when (part.kind) {
-                PhotoKind.IMAGE, PhotoKind.DENSITY, PhotoKind.TRANSFORM -> true
+                PhotoKind.IMAGE, PhotoKind.DENSITY, PhotoKind.TRANSFORM, PhotoKind.MPF -> true
+                PhotoKind.ISO_GAIN_MAP -> hdr || !changes.clearAll
                 PhotoKind.COLOR -> !changes.clearColorProfile
                 PhotoKind.EXIF -> !replaceExif
-                PhotoKind.EXTENDED_XMP -> !replaceXmp
+                PhotoKind.EXTENDED_XMP -> !dropExtended
                 PhotoKind.XMP -> !replaceXmp
                 PhotoKind.IPTC -> !changes.clearAll && !changes.clearIptc
                 PhotoKind.COMMENT -> !changes.clearAll && !changes.clearComments && when (format) {
@@ -104,13 +133,66 @@ class PhotoMetadataDocument private constructor(
                 PhotoKind.OTHER -> !changes.clearAll
             }
         }
-        checkCancelled()
-        when (format) {
-            PhotoMetadataFormat.JPEG -> writeJpeg(output, kept, newExif, newXmp, changes, checkCancelled)
-            PhotoMetadataFormat.PNG -> writePng(output, kept, newExif, newXmp, checkCancelled)
-            PhotoMetadataFormat.WEBP -> writeWebp(output, kept, newExif, newXmp, changes, checkCancelled)
+        return PhotoRewrite(kept, newExif, newXmp)
+    }
+
+    private fun extendedXmpContains(identifier: String?, fields: Set<PhotoMetadataField>): Boolean {
+        if (identifier?.length != 32) return true
+        val id = identifier.encodeToByteArray()
+        var size = 0
+        val chunks = parts.filter { it.kind == PhotoKind.EXTENDED_XMP }.map { part ->
+            val header = part.dataStart + part.prefix
+            val payload = header + 40
+            if (payload >= part.dataEnd || !source.starts(header, id)) return true
+            val length = source.bigInt(header + 32)
+            val offset = source.bigInt(header + 36)
+            if (length !in 1..MAX_PACKET || size != 0 && size != length || offset !in 0..(length - (part.dataEnd - payload))) {
+                return true
+            }
+            size = length
+            offset to part
+        }.sortedBy { it.first }
+        val xmp = ByteArray(size)
+        var cursor = 0
+        for ((offset, part) in chunks) {
+            if (offset != cursor) return true
+            val payload = part.dataStart + part.prefix + 40
+            val length = part.dataEnd - payload
+            source.read(payload, length).copyInto(xmp, offset)
+            cursor += length
         }
-        if (!changes.clearAll && end < source.size) source.copy(output, end, source.size, checkCancelled)
+        return cursor != size || try {
+            UltraHdrXmp.read(xmp).contains(fields)
+        } catch (_: IOException) {
+            true
+        }
+    }
+
+    private fun writeUltraHdr(
+        output: OutputStream,
+        changes: PhotoMetadataChanges,
+        hdr: UltraHdrJpeg,
+        checkCancelled: () -> Unit,
+    ) {
+        val gainMap = hdr.gainMap
+        val gainMapChanges = changes.copy(fields = emptyMap())
+        val secondary = gainMap.jpegPlan(gainMap.prepareMetadata(gainMapChanges, hdr.gainMapXmp, hdr = true),
+            gainMapChanges, checkCancelled)
+        val gainMapLength = secondary.sumOf { it.length.toLong() }
+        if (gainMapLength > Int.MAX_VALUE) throw IOException("Photo is too large")
+        val primary = jpegPlan(prepareMetadata(changes, hdr.primaryXmp,
+            gainMapLength.toInt().takeIf { hdr.hasContainer }, hdr = true), changes, checkCancelled)
+        val primaryPadding = if (changes.clearAll) 0 else hdr.index.gainMapStart - end
+        val gainMapPadding = if (changes.clearAll) 0 else source.size - gainMap.end
+        val primaryLength = primary.sumOf { it.length.toLong() }
+        if (primaryLength + primaryPadding + gainMapLength + gainMapPadding > Int.MAX_VALUE) throw IOException("Photo is too large")
+        val beforeIndex = primary.asSequence().takeWhile { it !is JpegPiece.Index }.sumOf { it.length }
+        val tiffStart = beforeIndex + 4 + JPEG_MPF.size
+        val index = hdr.index.encode(primaryLength.toInt(), gainMapLength.toInt(), primaryLength.toInt() + primaryPadding - tiffStart)
+        writeJpeg(output, primary, checkCancelled, index)
+        if (primaryPadding > 0) source.copy(output, end, hdr.index.gainMapStart, checkCancelled)
+        writeJpeg(output, secondary, checkCancelled)
+        if (gainMapPadding > 0) source.copy(output, gainMap.end, source.size, checkCancelled)
     }
 
     private fun body(part: PhotoPart): ByteArray {
@@ -172,26 +254,38 @@ class PhotoMetadataDocument private constructor(
         return if (part.type == "iTXt" || part.kind == PhotoKind.XMP) text else text.toString(Charsets.ISO_8859_1).encodeToByteArray()
     }
 
-    private fun writeJpeg(output: OutputStream, kept: List<PhotoPart>, exif: ByteArray?, xmp: ByteArray?,
-        changes: PhotoMetadataChanges, checkCancelled: () -> Unit) {
-        output.write(JPEG_SIGNATURE)
+    private fun jpegPlan(metadata: PhotoRewrite, changes: PhotoMetadataChanges, checkCancelled: () -> Unit): List<JpegPiece> = buildList {
+        add(JpegPiece.Packet(JPEG_SIGNATURE))
         var wroteMetadata = false
-        for (part in kept) {
+        for (part in metadata.kept) {
             checkCancelled()
             if (!wroteMetadata && part.kind != PhotoKind.DENSITY) {
-                if (exif != null) jpegPacket(output, 0xe1, JPEG_EXIF, exif)
-                if (xmp != null) jpegPacket(output, 0xe1, JPEG_XMP, xmp)
+                metadata.exif?.let { add(JpegPiece.Packet(jpegPacket(0xe1, JPEG_EXIF, it))) }
+                metadata.xmp?.let { add(JpegPiece.Packet(jpegPacket(0xe1, JPEG_XMP, it))) }
                 wroteMetadata = true
             }
             if (changes.clearAll && part.kind == PhotoKind.DENSITY) {
                 val body = source.read(part.dataStart, 14)
                 body[12] = 0
                 body[13] = 0
-                jpegPacket(output, 0xe0, byteArrayOf(), body)
+                add(JpegPiece.Packet(jpegPacket(0xe0, byteArrayOf(), body)))
             } else if (part.kind == PhotoKind.IPTC && (changes.clearLocation || changes.fields.keys.any { it in IPTC_FIELDS })) {
-                editPhotoIptc(body(part), changes)?.let { jpegPacket(output, 0xed, byteArrayOf(), it) }
+                editPhotoIptc(body(part), changes)?.let { add(JpegPiece.Packet(jpegPacket(0xed, byteArrayOf(), it))) }
+            } else if (part.kind == PhotoKind.MPF) {
+                add(JpegPiece.Index)
             } else {
-                source.copy(output, part.start, part.end, checkCancelled)
+                add(JpegPiece.Source(part))
+            }
+        }
+    }
+
+    private fun writeJpeg(output: OutputStream, pieces: List<JpegPiece>, checkCancelled: () -> Unit, index: ByteArray? = null) {
+        for (piece in pieces) {
+            checkCancelled()
+            when (piece) {
+                is JpegPiece.Packet -> output.write(piece.bytes)
+                is JpegPiece.Source -> source.copy(output, piece.part.start, piece.part.end, checkCancelled)
+                JpegPiece.Index -> output.write(jpegPacket(0xe2, JPEG_MPF, index ?: invalidPhoto()))
             }
         }
     }
@@ -293,44 +387,109 @@ class PhotoMetadataDocument private constructor(
                 PhotoMetadataFormat.PNG -> parsePng(source, checkCancelled)
                 PhotoMetadataFormat.WEBP -> parseWebp(source, checkCancelled)
             }
-            return PhotoMetadataDocument(format, source, parts, parts.lastOrNull()?.end ?: invalidPhoto(),
+            val indexes = parts.filter { it.kind == PhotoKind.MPF }
+            if (indexes.size > 1) unsupportedMultiImage()
+            val hdr = indexes.singleOrNull()?.let { readUltraHdr(source, parts, it, checkCancelled) }
+            return document(format, source, parts, hdr)
+        }
+
+        private fun document(
+            format: PhotoMetadataFormat, source: PhotoInput, parts: List<PhotoPart>, hdr: UltraHdrJpeg? = null,
+        ): PhotoMetadataDocument =
+            PhotoMetadataDocument(format, source, parts, parts.lastOrNull()?.end ?: invalidPhoto(),
                 parts.any { it.kind == PhotoKind.EXTENDED_XMP }, parts.firstOrNull { it.kind == PhotoKind.XMP },
-                parts.firstOrNull { it.kind == PhotoKind.EXIF })
+                parts.firstOrNull { it.kind == PhotoKind.EXIF }, hdr)
+
+        private fun readUltraHdr(
+            source: PhotoInput, primary: List<PhotoPart>, indexPart: PhotoPart, checkCancelled: () -> Unit,
+        ): UltraHdrJpeg {
+            val primaryEnd = primary.last().end
+            val tiffStart = indexPart.dataStart + indexPart.prefix
+            val index = JpegMpf.read(source.read(tiffStart, indexPart.dataEnd - tiffStart), tiffStart, primaryEnd, source.size)
+            val gainMapEnd = index.gainMapStart + index.gainMapLength
+            val gainMap = parseJpeg(source, checkCancelled, index.gainMapStart, gainMapEnd)
+            if (gainMap.last().end != gainMapEnd || gainMap.any { it.kind == PhotoKind.MPF }) unsupportedMultiImage()
+            fun xmp(parts: List<PhotoPart>): UltraHdrXmp? {
+                val packets = parts.filter { it.kind == PhotoKind.XMP }
+                if (packets.size > 1) unsupportedMultiImage()
+                return packets.singleOrNull()?.let { UltraHdrXmp.read(source.read(it.dataStart + it.prefix, it.dataEnd - it.dataStart - it.prefix)) }
+            }
+            val primaryXmp = xmp(primary)
+            val gainMapXmp = xmp(gainMap)
+            val primaryIso = primary.filter { it.kind == PhotoKind.ISO_GAIN_MAP }
+            val gainMapIso = gainMap.filter { it.kind == PhotoKind.ISO_GAIN_MAP }
+            val iso = primaryIso.isNotEmpty() || gainMapIso.isNotEmpty()
+            if (iso) {
+                val main = primaryIso.singleOrNull() ?: unsupportedMultiImage()
+                val secondary = gainMapIso.singleOrNull() ?: unsupportedMultiImage()
+                checkIsoGainMap(
+                    source.read(main.dataStart + main.prefix, main.dataEnd - main.dataStart - main.prefix),
+                    source.read(secondary.dataStart + secondary.prefix, secondary.dataEnd - secondary.dataStart - secondary.prefix),
+                )
+            }
+            if (!iso && (primaryXmp?.hasVersion != true || gainMapXmp?.hasGainMapParameters != true)) unsupportedMultiImage()
+            val hasContainer = primaryXmp?.container(index.gainMapLength, index.gainMapStart - primaryEnd, source.size - gainMapEnd) == true
+            return UltraHdrJpeg(index, document(PhotoMetadataFormat.JPEG, source, gainMap), primaryXmp, gainMapXmp, hasContainer)
         }
     }
 }
 
-private enum class PhotoKind { IMAGE, DENSITY, TRANSFORM, COLOR, EXIF, XMP, EXTENDED_XMP, IPTC, COMMENT, OTHER }
+private data class UltraHdrJpeg(
+    val index: JpegMpf, val gainMap: PhotoMetadataDocument, val primaryXmp: UltraHdrXmp?, val gainMapXmp: UltraHdrXmp?,
+    val hasContainer: Boolean,
+)
+
+private data class PhotoRewrite(val kept: List<PhotoPart>, val exif: ByteArray?, val xmp: ByteArray?)
+
+private sealed interface JpegPiece {
+    val length: Int
+
+    data class Packet(val bytes: ByteArray) : JpegPiece {
+        override val length: Int get() = bytes.size
+    }
+
+    data class Source(val part: PhotoPart) : JpegPiece {
+        override val length: Int get() = part.end - part.start
+    }
+
+    data object Index : JpegPiece {
+        override val length: Int get() = 4 + JPEG_MPF.size + JpegMpf.TIFF_LENGTH
+    }
+}
+
+private enum class PhotoKind { IMAGE, DENSITY, TRANSFORM, COLOR, EXIF, XMP, EXTENDED_XMP, IPTC, COMMENT, MPF, ISO_GAIN_MAP, OTHER }
 private data class PhotoPart(val type: String, val start: Int, val end: Int, val dataStart: Int, val dataEnd: Int,
     val kind: PhotoKind, val prefix: Int = 0)
 
-private fun parseJpeg(input: PhotoInput, checkCancelled: () -> Unit): List<PhotoPart> = buildList {
-    if (!input.starts(0, JPEG_SIGNATURE)) invalidPhoto()
-    var at = 2
+private fun parseJpeg(input: PhotoInput, checkCancelled: () -> Unit, first: Int = 0, limit: Int = input.size): List<PhotoPart> = buildList {
+    if (limit - first < JPEG_SIGNATURE.size || !input.starts(first, JPEG_SIGNATURE)) invalidPhoto()
+    var at = first + JPEG_SIGNATURE.size
     var scans = 0
-    while (at < input.size) {
+    while (at < limit) {
         checkCancelled()
         if (size == MAX_PARTS || input.u8(at) != 0xff) invalidPhoto()
         val start = at++
-        while (input.u8(at) == 0xff) at++
+        while (at < limit && input.u8(at) == 0xff) at++
+        if (at == limit) invalidPhoto()
         val marker = input.u8(at++)
         if (marker == 0xd9) {
             if (scans == 0) invalidPhoto()
             add(PhotoPart("", start, at, at, at, PhotoKind.IMAGE))
             return@buildList
         }
-        if (marker < 0xc0 || marker in 0xd0..0xd8) invalidPhoto()
+        if (marker < 0xc0 || marker in 0xd0..0xd8 || limit - at < 2) invalidPhoto()
         val length = (input.u8(at) shl 8) or input.u8(at + 1)
-        if (length < 2 || length > input.size - at) invalidPhoto()
+        if (length < 2 || length > limit - at) invalidPhoto()
         val data = at + 2
         at += length
         fun has(prefix: ByteArray): Boolean = prefix.size <= at - data && input.starts(data, prefix)
-        if (marker == 0xe2 && has(JPEG_MPF)) throw IOException("Multi-image JPEG metadata cannot be rewritten")
         val (kind, skip) = when {
             marker == 0xe0 && at - data >= 14 && has(JPEG_JFIF) -> PhotoKind.DENSITY to 0
             marker == 0xe1 && has(JPEG_EXIF) -> PhotoKind.EXIF to JPEG_EXIF.size
             marker == 0xe1 && has(JPEG_XMP) -> PhotoKind.XMP to JPEG_XMP.size
             marker == 0xe1 && has(JPEG_EXTENDED_XMP) -> PhotoKind.EXTENDED_XMP to JPEG_EXTENDED_XMP.size
+            marker == 0xe2 && has(JPEG_MPF) -> PhotoKind.MPF to JPEG_MPF.size
+            marker == 0xe2 && has(JPEG_ISO_GAIN_MAP) -> PhotoKind.ISO_GAIN_MAP to JPEG_ISO_GAIN_MAP.size
             marker == 0xe2 && has(JPEG_ICC) -> PhotoKind.COLOR to 0
             marker == 0xed && has(JPEG_PHOTOSHOP) -> PhotoKind.IPTC to 0
             marker == 0xee && at - data == 12 && has(JPEG_ADOBE) -> PhotoKind.TRANSFORM to 0
@@ -342,7 +501,7 @@ private fun parseJpeg(input: PhotoInput, checkCancelled: () -> Unit): List<Photo
         if (marker == 0xda) {
             scans++
             val entropy = at
-            at = input.jpegMarkerAfter(at)
+            at = input.jpegMarkerAfter(at, limit)
             if (at > entropy) add(PhotoPart("", entropy, at, entropy, at, PhotoKind.IMAGE))
         }
     }
@@ -463,12 +622,13 @@ private class PhotoInput(val size: Int, private val checkCancelled: () -> Unit,
         }
     }
 
-    fun jpegMarkerAfter(start: Int): Int {
+    fun jpegMarkerAfter(start: Int, limit: Int): Int {
         var at = start
-        while (at < size) {
+        while (at < limit) {
             if (u8(at++) != 0xff) continue
             val markerStart = at - 1
-            while (u8(at) == 0xff) at++
+            while (at < limit && u8(at) == 0xff) at++
+            if (at == limit) invalidPhoto()
             val code = u8(at++)
             if (code != 0 && code !in 0xd0..0xd7) return markerStart
         }
@@ -476,12 +636,10 @@ private class PhotoInput(val size: Int, private val checkCancelled: () -> Unit,
     }
 }
 
-private fun jpegPacket(output: OutputStream, marker: Int, prefix: ByteArray, bytes: ByteArray) {
+private fun jpegPacket(marker: Int, prefix: ByteArray, bytes: ByteArray): ByteArray {
     val length = prefix.size + bytes.size + 2
     if (length > 65535) throw IOException("JPEG metadata is too large")
-    output.write(byteArrayOf(-1, marker.toByte(), (length ushr 8).toByte(), length.toByte()))
-    output.write(prefix)
-    output.write(bytes)
+    return byteArrayOf(-1, marker.toByte(), (length ushr 8).toByte(), length.toByte()) + prefix + bytes
 }
 
 private fun pngPacket(output: OutputStream, name: String, bytes: ByteArray) {
@@ -515,6 +673,7 @@ private val JPEG_JFIF = "JFIF\u0000".encodeToByteArray()
 private val JPEG_ICC = "ICC_PROFILE\u0000".encodeToByteArray()
 private val JPEG_ADOBE = "Adobe".encodeToByteArray()
 private val JPEG_MPF = "MPF\u0000".encodeToByteArray()
+private val JPEG_ISO_GAIN_MAP = "urn:iso:std:iso:ts:21496:-1\u0000".encodeToByteArray()
 private val JPEG_PHOTOSHOP = "Photoshop 3.0\u0000".encodeToByteArray()
 private val PNG_XMP = "XML:com.adobe.xmp\u0000\u0000\u0000\u0000\u0000".encodeToByteArray()
 private val PNG_XMP_KEY = "XML:com.adobe.xmp\u0000".encodeToByteArray()

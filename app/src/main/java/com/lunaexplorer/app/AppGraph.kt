@@ -2,6 +2,7 @@ package com.lunaexplorer.app
 
 import android.app.Application
 import android.os.Build
+import com.lunaexplorer.app.data.FileAnnotations
 import com.lunaexplorer.app.data.LunaDatabase
 import com.lunaexplorer.app.data.ProcedureStore
 import com.lunaexplorer.app.debug.DebugLog
@@ -41,6 +42,7 @@ import com.lunaexplorer.app.storage.b2.B2Connector
 import com.lunaexplorer.app.storage.b2.B2ListingCache
 import com.lunaexplorer.app.storage.b2.B2SdkConnector
 import com.lunaexplorer.app.storage.b2.B2StorageProvider
+import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
 import com.lunaexplorer.app.storage.shizuku.AssistedLocalProvider
 import com.lunaexplorer.app.storage.shizuku.ShizukuGateway
 import com.lunaexplorer.app.storage.shizuku.ShizukuLink
@@ -57,6 +59,8 @@ import com.lunaexplorer.app.storage.transfer.TransferCredentials
 import com.lunaexplorer.app.storage.transfer.TransferStorageProvider
 import com.lunaexplorer.app.storage.transfer.TransferProtocol
 import com.lunaexplorer.app.storage.storageUri
+import com.lunaexplorer.app.storage.webdav.WebDavAccount
+import com.lunaexplorer.app.storage.webdav.WebDavStorageProvider
 import com.lunaexplorer.app.work.OperationQueue
 import com.lunaexplorer.app.work.VaultNotifications
 import com.lunaexplorer.app.work.VaultTimeoutAlarm
@@ -132,6 +136,13 @@ class AppGraph(
     }
     val ftp = TransferStorageProvider("ftp", { transferAccounts }, ::transferCredentials, ftpConnector)
     val sftp = TransferStorageProvider("sftp", { transferAccounts }, ::transferCredentials, sftpConnector)
+    @Volatile var webDavAccounts: List<WebDavAccount> = emptyList()
+    private val webDavTrustLock = Any()
+    private var webDavTrustRestored = false
+    private var rememberedWebDavCertificates: Map<String, String> = emptyMap()
+    private val sessionWebDavCertificates = mutableMapOf<String, WebDavCertificate>()
+    internal val webDav = WebDavStorageProvider({ webDavAccounts },
+        { account -> vault.secrets.value?.webDavLogins?.get(account.id) }, certificateFor = ::webDavCertificate)
     val incoming = IncomingStorageProvider(application)
     val shizuku = ShizukuLink(shizukuGateway, CoroutineScope(SupervisorJob() + Dispatchers.Default), roots = { local.definitions() })
     // [local] stays the plain provider for callers that only map paths; everything that opens files goes through the registry.
@@ -143,7 +154,7 @@ class AppGraph(
         it in fileVaults.unlocked.value
     }
     internal val settingsExportInputs = MemoryOperationInputs("settings-export-inputs", "Settings")
-    val providers: ProviderRegistry = ProviderRegistry(listOf(assistedLocal, saf, insideArchives, smb, b2, ftp, sftp, incoming,
+    val providers: ProviderRegistry = ProviderRegistry(listOf(assistedLocal, saf, insideArchives, smb, b2, b2.versionFiles, ftp, sftp, webDav, incoming,
         clipFiles.provider, vaultSubtitleInputs, vaultImageInputs, vaultChecksumInputs, settingsExportInputs))
     internal val virtualIndex = VirtualFolderIndex(application, providers)
     @Volatile internal var virtualSourceProviders = emptySet<String>()
@@ -152,6 +163,7 @@ class AppGraph(
     /** Whether Android closes [ref] to file managers (Android/data and Android/obb since Android 11). */
     fun closedToApps(ref: NodeRef): Boolean = assistedLocal.closes(ref)
     val database = LunaDatabase(application)
+    internal val annotations = FileAnnotations(database, providers, clipFiles.provider.id)
     val procedures = ProcedureStore(application)
     val procedureScheduler = ProcedureScheduler(application, procedures)
     val queue = OperationQueue(application, database) {
@@ -196,7 +208,8 @@ class AppGraph(
     @Volatile var appDataVisible = false
         set(value) { field = value; refreshRoots(deviceRootVisible) }
 
-    internal val appScreenLockEnabled = MutableStateFlow<Boolean?>(null)
+    internal val appScreenLockSettings = MutableStateFlow<AppScreenLockSettings?>(null)
+    internal val appScreenLockGrace = AppScreenLockGrace()
 
     // Must stay below the properties refreshRoots reads; initializers run in declaration order.
     init { runCatching { refreshRoots(includeDeviceRoot = true) } }
@@ -217,6 +230,40 @@ class AppGraph(
         smbAccounts = session.smbAccounts
         b2Accounts = session.b2Accounts
         transferAccounts = session.transferAccounts
+        webDavAccounts = session.webDavAccounts
+        applyWebDavCertificates(session.webDavCertificates, restore = true)
+    }
+
+    internal fun applyWebDavCertificates(certificates: Map<String, String>, restore: Boolean = false) {
+        val changed = synchronized(webDavTrustLock) {
+            if (restore && webDavTrustRestored) return
+            webDavTrustRestored = true
+            val previous = rememberedWebDavCertificates
+            (previous.keys + certificates.keys).forEach { origin ->
+                if (previous[origin] != certificates[origin]) sessionWebDavCertificates.remove(origin)
+            }
+            rememberedWebDavCertificates = certificates
+            previous != certificates
+        }
+        if (changed) webDav.invalidateApprovals()
+    }
+
+    internal fun trustWebDavForSession(certificate: WebDavCertificate) {
+        synchronized(webDavTrustLock) {
+            val origin = certificate.origin
+            val existing = rememberedWebDavCertificates[origin] ?: sessionWebDavCertificates[origin]?.base64Der
+            check(existing == null || existing == certificate.base64Der) { "WebDAV server certificate changed" }
+            if (existing != null) return
+            sessionWebDavCertificates[origin] = certificate
+        }
+        webDav.invalidateApprovals()
+    }
+
+    private fun webDavCertificate(origin: String): WebDavCertificate? {
+        val der = synchronized(webDavTrustLock) {
+            rememberedWebDavCertificates[origin] ?: return sessionWebDavCertificates[origin]
+        }
+        return checkNotNull(WebDavCertificate.fromSaved(origin, der)) { "Invalid remembered WebDAV certificate" }
     }
 
     private val storageInitialization = Mutex()

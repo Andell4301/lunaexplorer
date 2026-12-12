@@ -33,12 +33,16 @@ class PhotoRegionInstrumentedTest {
 
                 val crop = PhotoCrop(0f, 0f, 256f / width, 128f / height)
                 val stroke = PhotoStroke(listOf(Offset(64f / width, 64f / height)), 24f / height, Color.RED)
+                val eraser = PhotoStroke(listOf(Offset(71f / width, 64f / height)), 8f / height, Color.WHITE, erase = true)
+                val text = PhotoText(1, "Luna", Offset(150f / width, 64f / height), PhotoTextStyle(Color.MAGENTA, 30f / height))
                 val buffer = ByteArrayOutputStream()
-                source.encode(PhotoEdits(crop = crop, strokes = listOf(stroke)), PhotoFormat.PNG, buffer) {}
+                source.encode(PhotoEdits(crop = crop, strokes = listOf(stroke, eraser), texts = listOf(text)), PhotoFormat.PNG, buffer) {}
                 val exported = buffer.toByteArray().let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                 assertEquals(256, exported.width)
                 assertEquals(128, exported.height)
                 assertEquals(Color.RED, exported.getPixel(64, 64))
+                assertEquals(color, exported.getPixel(71, 64))
+                assertTrue((35 until 93).any { y -> (95 until 200).any { x -> exported.getPixel(x, y) == Color.MAGENTA } })
                 assertEquals(color, exported.getPixel(255, 127))
                 val detail = source.renderRegion(PhotoEdits(), Rect(19_928, 240, width, 260), sample = 1) {}
                 assertEquals(72, detail.width)

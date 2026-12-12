@@ -76,8 +76,10 @@ class PathResolver(
         val provider = providers.provider(ref)
         val roots = roots().filter { it.ref.provider == ref.provider }
         val chain = ArrayList<Crumb>()
+        val seen = mutableSetOf(ref)
         var current = provider.parentOf(ref) ?: return null
         while (true) {
+            if (!seen.add(current)) return null
             val root = roots.firstOrNull { it.ref == current }
             if (root != null) { chain.add(Crumb(root.ref, root.title)); break }
             val name = try {

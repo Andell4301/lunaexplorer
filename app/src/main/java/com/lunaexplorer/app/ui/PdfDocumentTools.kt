@@ -45,7 +45,7 @@ import com.lunaexplorer.app.storage.PdfBookmarkRow
 import com.lunaexplorer.app.storage.PdfDocumentBookmark
 import com.lunaexplorer.app.storage.PdfDocumentDetails
 import com.lunaexplorer.app.storage.PdfDocumentEdits
-import com.lunaexplorer.app.storage.PdfEditFile
+import com.lunaexplorer.app.storage.PdfEditReader
 import com.lunaexplorer.app.storage.PdfEditPlan
 import com.lunaexplorer.app.storage.PdfInfoField
 import com.lunaexplorer.app.storage.bookmarkRows
@@ -59,7 +59,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun PdfDocumentTools(source: PdfEditFile, plan: PdfEditPlan, activePage: Int, enabled: Boolean,
+internal fun PdfDocumentTools(source: PdfEditReader, plan: PdfEditPlan, activePage: Int, enabled: Boolean,
     modifier: Modifier, onOpenPage: (Int) -> Unit, onChange: (PdfDocumentEdits) -> Unit) {
     var details by remember(source) { mutableStateOf<PdfDocumentDetails?>(null) }
     var failure by remember(source) { mutableStateOf<String?>(null) }

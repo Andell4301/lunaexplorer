@@ -1,11 +1,29 @@
 package com.lunaexplorer.app.ui
 
+import com.lunaexplorer.app.model.Preferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackPolicyTest {
+
+    @Test fun `the pinned video and audio in the background have independent lock permissions`() {
+        val pipOnly = Preferences(appScreenLock = true, playbackWhileAppLocked = false, pipWhileAppLocked = true)
+        assertEquals(PlaybackAccess.ALLOWED, lockedPlaybackAccess(pipOnly, background = true,
+            picture = PipPhase.ACTIVE, automaticPicture = false))
+        assertEquals(PlaybackAccess.BLOCKED, lockedPlaybackAccess(pipOnly, background = true,
+            picture = PipPhase.LEAVING, automaticPicture = false))
+        assertEquals(PlaybackAccess.BACKGROUND_DISABLED, lockedPlaybackAccess(pipOnly, background = true,
+            picture = PipPhase.NONE, automaticPicture = false))
+        val backgroundOnly = pipOnly.copy(playbackWhileAppLocked = true, pipWhileAppLocked = false)
+        assertEquals(PlaybackAccess.PIP_DISABLED, lockedPlaybackAccess(backgroundOnly, background = false,
+            picture = PipPhase.NONE, automaticPicture = true))
+        assertEquals(PlaybackAccess.ALLOWED, lockedPlaybackAccess(backgroundOnly, background = true,
+            picture = PipPhase.NONE, automaticPicture = true))
+        assertEquals(PlaybackAccess.BLOCKED, lockedPlaybackAccess(backgroundOnly, background = false,
+            picture = PipPhase.NONE, automaticPicture = false))
+    }
 
     @Test fun `stopping pauses when background play is off`() {
         assertTrue(pauseOnStop(published = false, pip = PipPhase.NONE, interactive = true, closing = false))

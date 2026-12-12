@@ -82,7 +82,8 @@ internal fun VirtualFolderArchiveDialog(state: BrowserState, viewModel: BrowserV
     var destination by remember { mutableStateOf<NodeRef?>(null) }
     val target = destination
     if (target == null) {
-        FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = dismiss) { folder, _ ->
+        val sameFolder = rememberSameDestinationFolder(viewModel, sources.map { it.ref })
+        FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = dismiss, sameFolder = sameFolder) { folder, _ ->
             destination = folder.ref
         }
     } else {

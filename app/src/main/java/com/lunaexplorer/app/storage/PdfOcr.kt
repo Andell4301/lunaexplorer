@@ -2,6 +2,7 @@ package com.lunaexplorer.app.storage
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.ParcelFileDescriptor
 import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.Font
 import com.artifex.mupdf.fitz.PDFDocument
@@ -15,7 +16,9 @@ import java.io.File
 import java.math.BigDecimal
 import java.math.RoundingMode
 import kotlin.math.roundToInt
+import kotlinx.serialization.Serializable
 
+@Serializable
 internal data class PdfOcrWord(val text: String, val bounds: PdfEditBounds)
 internal data class PdfOcrResult(val text: String, val words: List<PdfOcrWord>)
 
@@ -56,7 +59,7 @@ internal class PdfOcr(context: Context, isActive: (() -> Boolean)? = null) : Clo
     }
 
     @Synchronized
-    fun recognize(file: PdfEditFile, page: Int, checkActive: () -> Unit = {}): PdfOcrResult {
+    fun recognize(file: PdfEditReader, page: Int, checkActive: () -> Unit = {}): PdfOcrResult {
         check(!closed) { "OCR has closed." }
         require(file.canCopyText) { "This PDF restricts text copying." }
         checkActive()
@@ -98,40 +101,22 @@ internal class PdfOcr(context: Context, isActive: (() -> Boolean)? = null) : Clo
     }
 
     @Synchronized
-    fun writeSearchablePdf(source: PdfEditSource, reader: PdfEditFile, output: PdfEditOutput, password: String?,
+    fun writeSearchablePdf(target: PdfOcrTarget, reader: PdfEditReader, output: PdfEditOutput,
         checkActive: () -> Unit, onPage: (Int, Int) -> Unit,
     ) {
         check(!closed) { "OCR has closed." }
         checkActive()
-        source.openDescriptor().use { descriptor ->
-            val pdf = openEditablePdf(PdfEditInput(descriptor, checkActive), password, checkActive)
-            try {
-                val access = PdfEditingAccess.inspect(pdf, checkActive)
-                require(access.reason == null) { access.reason ?: "This PDF restricts editing." }
-                require(pdf.hasPermission(Document.PERMISSION_EDIT) && pdf.hasPermission(Document.PERMISSION_COPY) && reader.canCopyText) {
-                    "This PDF restricts text copying or editing."
-                }
-                val pageCount = pdf.countPages()
-                require(pageCount == reader.info.pages.size) { "The PDF has changed." }
-                val recognized = mutableListOf<Int>()
-                val helvetica = Font("Helvetica")
-                try {
-                    pdf.newHelveticaResource().usePdfObject { font ->
-                        for (index in 0 until pageCount) {
-                            checkActive()
-                            onPage(index + 1, pageCount)
-                            if (pdf.withPdfPage(index) { it.hasOcrText() }) continue
-                            val words = recognize(reader, index, checkActive).words
-                            if (words.isEmpty()) continue
-                            pdf.withPdfPage(index) { page -> page.appendOcrText(pdf, font, helvetica, words, checkActive) }
-                            recognized += index
-                        }
-                    }
-                } finally { helvetica.destroy() }
-                require(recognized.isNotEmpty()) { "No new text was recognized." }
-                verifyOcrOutput(pdf, output, password, pageCount, recognized, checkActive)
-            } finally { pdf.destroy() }
+        val pageCount = target.pageCount
+        require(pageCount == reader.info.pages.size) { "The PDF has changed." }
+        require(reader.canCopyText) { "This PDF restricts text copying or editing." }
+        for (index in 0 until pageCount) {
+            checkActive()
+            onPage(index + 1, pageCount)
+            if (!target.needsText(index, checkActive)) continue
+            val words = recognize(reader, index, checkActive).words
+            if (words.isNotEmpty()) target.addText(index, words, checkActive)
         }
+        target.writeTo(output, checkActive)
     }
 
     @Synchronized
@@ -139,6 +124,81 @@ internal class PdfOcr(context: Context, isActive: (() -> Boolean)? = null) : Clo
         if (closed) return
         closed = true
         engine.recycle()
+    }
+}
+
+internal interface PdfOcrTarget : Closeable {
+    val pageCount: Int
+    fun needsText(page: Int, checkActive: () -> Unit): Boolean
+    fun addText(page: Int, words: List<PdfOcrWord>, checkActive: () -> Unit)
+    fun writeTo(output: PdfEditOutput, checkActive: () -> Unit)
+}
+
+internal class NativePdfOcrTarget(private val source: ParcelFileDescriptor, private val password: String?,
+    checkActive: () -> Unit) : PdfOcrTarget {
+    private val input = PdfEditInput(source, checkActive)
+    private val pdf: PDFDocument
+    private val recognized = mutableListOf<Int>()
+    private val helvetica = lazy { Font("Helvetica") }
+    private var closed = false
+    override val pageCount: Int
+
+    init {
+        try {
+            pdf = openEditablePdf(input, password, checkActive)
+            try {
+                val access = PdfEditingAccess.inspect(pdf, checkActive)
+                require(access.reason == null) { access.reason ?: "This PDF restricts editing." }
+                require(pdf.hasPermission(Document.PERMISSION_EDIT) && pdf.hasPermission(Document.PERMISSION_COPY)) {
+                    "This PDF restricts text copying or editing."
+                }
+                pageCount = pdf.countPages()
+            } catch (error: Throwable) {
+                pdf.destroy()
+                throw error
+            }
+        } catch (error: Throwable) {
+            source.close()
+            throw error
+        } finally { input.checkActive = {} }
+    }
+
+    private val font = lazy { pdf.newHelveticaResource() }
+
+    override fun needsText(page: Int, checkActive: () -> Unit): Boolean = withActiveInput(checkActive) {
+        pdf.withPdfPage(page) { !it.hasOcrText() }
+    }
+
+    override fun addText(page: Int, words: List<PdfOcrWord>, checkActive: () -> Unit) = withActiveInput(checkActive) {
+        pdf.withPdfPage(page) { it.appendOcrText(pdf, font.value, helvetica.value, words, checkActive) }
+        recognized += page
+    }
+
+    override fun writeTo(output: PdfEditOutput, checkActive: () -> Unit) = withActiveInput(checkActive) {
+        require(recognized.isNotEmpty()) { "No new text was recognized." }
+        verifyOcrOutput(pdf, output, password, pageCount, recognized, checkActive)
+    }
+
+    private fun <T> withActiveInput(checkActive: () -> Unit, action: () -> T): T {
+        check(!closed) { "The PDF has been closed." }
+        checkActive()
+        input.checkActive = checkActive
+        try {
+            return action()
+        } finally {
+            input.checkActive = {}
+        }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        try {
+            try { if (font.isInitialized()) font.value.destroy() }
+            finally { if (helvetica.isInitialized()) helvetica.value.destroy() }
+        } finally {
+            try { pdf.destroy() } finally { source.close() }
+        }
     }
 }
 

@@ -6,6 +6,7 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Screen
+import com.lunaexplorer.app.model.canFavoriteForSaving
 import com.lunaexplorer.app.storage.MountedFileVault
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.RememberedVaults
@@ -240,11 +241,27 @@ class Bookmarks(
         if (!there) {
             // A new id, so the copy can be edited independently of the original.
             state.update { state ->
-                state.withBookmarks(list, state.bookmarksIn(list) + bookmark.copy(id = UUID.randomUUID().toString()))
+                state.withBookmarks(list, state.bookmarksIn(list) + bookmark.copy(id = UUID.randomUUID().toString(), saveFavorite = false))
             }
             persist()
         }
         message(if (there) "Already in ${list.label.lowercase()}" else "Added to ${list.label.lowercase()}")
+    }
+
+    internal fun favoriteForSaving(bookmark: Bookmark, list: BookmarkList, pinned: Boolean) {
+        state.update { current ->
+            current.withBookmarks(list, current.bookmarksIn(list).map {
+                if (it.id == bookmark.id && it.canFavoriteForSaving) it.copy(saveFavorite = pinned) else it
+            })
+        }
+        persist()
+    }
+
+    internal suspend fun saveLocation(bookmark: Bookmark): Location? {
+        if (!bookmark.canFavoriteForSaving) return null
+        val place = bookmark.destination as Destination.Place
+        val location = if (place.path == null) place.location else resolver.locate(place.path)?.location
+        return location?.takeIf { it.crumbs.isNotEmpty() && !it.ref.isVaultEntry }
     }
 
     fun remove(bookmark: Bookmark, list: BookmarkList = BookmarkList.SIDEBAR) {
@@ -287,7 +304,7 @@ class Bookmarks(
         val first = firstOrNull { it.destination.sameAs(bookmark.destination) } ?: return this + bookmark
         return mapNotNull {
             when {
-                it.id == first.id -> bookmark.copy(id = it.id)
+                it.id == first.id -> bookmark.copy(id = it.id, saveFavorite = it.saveFavorite && bookmark.canFavoriteForSaving)
                 it.destination.sameAs(bookmark.destination) -> null
                 else -> it
             }
@@ -311,7 +328,8 @@ class Bookmarks(
         state.update { state ->
             state.withBookmarks(list, state.bookmarksIn(list).map {
                 val place = it.destination as? Destination.Place
-                if (place != null && place.path == path) it.copy(destination = place.copy(file = true, location = null)) else it
+                if (place != null && place.path == path) it.copy(destination = place.copy(file = true, location = null),
+                    saveFavorite = false) else it
             })
         }
         persist()

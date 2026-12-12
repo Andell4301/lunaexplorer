@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import java.util.UUID
 import java.io.File
+import java.io.Writer
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteOpenHelper
 import com.lunaexplorer.app.model.BrowserState
@@ -15,13 +16,15 @@ import com.lunaexplorer.app.model.ProcedureRun
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-class LunaDatabase(private val context: Context, databaseName: String = "luna.db") : SQLiteOpenHelper(context, databaseName, null, 3) {
+class LunaDatabase(private val context: Context, databaseName: String = "luna.db") : SQLiteOpenHelper(context, databaseName, null, 5) {
     private val json = SessionCodec.json
     private fun ref(value: NodeRef): String = json.encodeToString(value)
     private fun nodeRef(text: String): NodeRef = json.decodeFromString(text)
@@ -33,34 +36,128 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
     private fun conflictRows(id: String, text: String): List<ConflictRow> = vaultConflicts[id] ?: json.decodeFromString(text)
     private val lock = Mutex()
     private var lastPublishedAt = 0L
+    private val changedJournals = mutableSetOf<String>()
     private val _queue = MutableStateFlow<List<QueueItem>>(emptyList())
     val queue = _queue.asStateFlow()
+    private var historyPageSize = HISTORY_PAGE_SIZE
+    private var historyLimitLoaded = false
+    private var historyLimit: Int? = null
+    private val _moreOperationHistory = MutableStateFlow(false)
+    val moreOperationHistory = _moreOperationHistory.asStateFlow()
     private val _procedureRuns = MutableStateFlow<List<ProcedureRun>>(emptyList())
     val procedureRuns = _procedureRuns.asStateFlow()
+    private val _pausedProcedureSchedules = MutableStateFlow<Set<String>>(emptySet())
+    val pausedProcedureSchedules = _pausedProcedureSchedules.asStateFlow()
     private val _trash = MutableStateFlow<List<TrashedItem>>(emptyList())
     val trash = _trash.asStateFlow()
     override fun onConfigure(db: SQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE session (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE operations (id TEXT PRIMARY KEY, created INTEGER NOT NULL, payload TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0, current_name TEXT NOT NULL DEFAULT '', conflicts TEXT NOT NULL DEFAULT '[]', cancelled INTEGER NOT NULL DEFAULT 0, procedure_id TEXT, interruption_dismissed INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE TABLE operations (id TEXT PRIMARY KEY, created INTEGER NOT NULL, payload TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL DEFAULT 0, current_name TEXT NOT NULL DEFAULT '', conflicts TEXT NOT NULL DEFAULT '[]', cancelled INTEGER NOT NULL DEFAULT 0, procedure_id TEXT, interruption_dismissed INTEGER NOT NULL DEFAULT 0, finished INTEGER)")
         db.execSQL("CREATE INDEX operation_order ON operations(status, created)")
         db.execSQL("CREATE INDEX procedure_order ON operations(procedure_id, created)")
         db.execSQL("CREATE TABLE operation_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL REFERENCES operations(id), message TEXT NOT NULL, artifacts TEXT NOT NULL DEFAULT '[]', source TEXT, destination TEXT)")
         db.execSQL("CREATE INDEX event_order ON operation_events(operation_id, sequence)")
         db.execSQL(TRASH_TABLE)
         db.execSQL(OPEN_DEFAULTS_TABLE)
+        createAnnotationTables(db)
+        createOperationHistory(db)
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion !in 1..2 || newVersion != 3) {
+        if (oldVersion !in 1..4 || newVersion != 5) {
             throw SQLiteException("Unsupported Luna database schema: $oldVersion (expected $newVersion)")
         }
         if (oldVersion == 1) {
             db.execSQL("ALTER TABLE operations ADD COLUMN procedure_id TEXT")
             db.execSQL("CREATE INDEX procedure_order ON operations(procedure_id, created)")
         }
-        db.execSQL("ALTER TABLE operations ADD COLUMN interruption_dismissed INTEGER NOT NULL DEFAULT 0")
+        if (oldVersion < 3) db.execSQL("ALTER TABLE operations ADD COLUMN interruption_dismissed INTEGER NOT NULL DEFAULT 0")
+        if (oldVersion < 4) createAnnotationTables(db)
+        db.execSQL("ALTER TABLE operations ADD COLUMN finished INTEGER")
+        createOperationHistory(db)
+        db.execSQL("""
+            INSERT INTO procedure_schedule_state(procedure_id,operation_id,status,scheduled_at)
+            SELECT procedure_id,id,status,(
+                SELECT CAST(substr(s.id,length('procedure:' || o.procedure_id || ':') + 1) AS INTEGER)
+                FROM operations s WHERE s.procedure_id=o.procedure_id
+                  AND substr(s.id,1,length('procedure:' || o.procedure_id || ':'))='procedure:' || o.procedure_id || ':'
+                ORDER BY s.rowid DESC LIMIT 1
+            ) FROM operations o WHERE o.procedure_id IS NOT NULL AND o.rowid=(
+                SELECT rowid FROM operations WHERE procedure_id=o.procedure_id ORDER BY created DESC,rowid DESC LIMIT 1
+            )
+        """.trimIndent())
     }
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { lock.withLock { block() } }
+
+    private fun createOperationHistory(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX operation_history_order ON operations(COALESCE(finished,created))")
+        db.execSQL("CREATE TABLE procedure_schedule_state (procedure_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL, status TEXT NOT NULL, scheduled_at INTEGER)")
+        db.execSQL("""
+            CREATE TRIGGER operation_finished AFTER UPDATE OF status ON operations
+            WHEN OLD.status IN ($PENDING_OPERATION_STATUSES) AND NEW.status NOT IN ($PENDING_OPERATION_STATUSES)
+            BEGIN
+                UPDATE operations SET finished=CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) WHERE id=NEW.id;
+            END
+        """.trimIndent())
+        db.execSQL("""
+            CREATE TRIGGER procedure_status AFTER UPDATE OF status ON operations
+            WHEN NEW.procedure_id IS NOT NULL AND NEW.status<>OLD.status
+            BEGIN
+                UPDATE procedure_schedule_state SET status=NEW.status WHERE procedure_id=NEW.procedure_id AND operation_id=NEW.id;
+            END
+        """.trimIndent())
+    }
+
+    private fun createAnnotationTables(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE file_annotations (ref TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE file_annotation_ancestors (ancestor TEXT NOT NULL, item TEXT NOT NULL REFERENCES file_annotations(ref) ON DELETE CASCADE, PRIMARY KEY(ancestor, item))")
+        db.execSQL("CREATE INDEX file_annotation_items ON file_annotation_ancestors(item)")
+    }
+
+    internal suspend fun fileAnnotations(): Map<NodeRef, StoredFileAnnotation> = io {
+        readAnnotations("SELECT ref, payload FROM file_annotations", null)
+    }
+
+    internal suspend fun fileAnnotations(refs: Collection<NodeRef>): Map<NodeRef, StoredFileAnnotation> = io {
+        buildMap {
+            for (batch in refs.distinct().chunked(500)) {
+                putAll(readAnnotations("SELECT ref, payload FROM file_annotations WHERE ref IN (${batch.joinToString(",") { "?" }})",
+                    batch.map(::ref).toTypedArray()))
+            }
+        }
+    }
+
+    internal suspend fun annotationTree(root: NodeRef): Map<NodeRef, StoredFileAnnotation> = io {
+        val key = ref(root)
+        readAnnotations("SELECT ref, payload FROM file_annotations WHERE ref=? OR ref IN " +
+            "(SELECT item FROM file_annotation_ancestors WHERE ancestor=?)", arrayOf(key, key))
+    }
+
+    private fun readAnnotations(sql: String, args: Array<String>?): Map<NodeRef, StoredFileAnnotation> =
+        readableDatabase.rawQuery(sql, args).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) put(nodeRef(cursor.getString(0)), json.decodeFromString(cursor.getString(1)))
+            }
+        }
+
+    internal suspend fun writeFileAnnotations(updates: Map<NodeRef, StoredFileAnnotation?>) = io {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for ((item, annotation) in updates) {
+                val key = ref(item)
+                db.delete("file_annotations", "ref=?", arrayOf(key))
+                if (annotation != null) {
+                    db.execSQL("INSERT INTO file_annotations(ref,payload) VALUES(?,?)", arrayOf(key, json.encodeToString(annotation)))
+                    for (ancestor in annotation.ancestors) db.execSQL(
+                        "INSERT INTO file_annotation_ancestors(ancestor,item) VALUES(?,?)", arrayOf(ref(ancestor.ref), key))
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
 
     suspend fun openDefault(keys: List<String>): OpenDefault? = io {
         keys.firstNotNullOfOrNull { key ->
@@ -116,46 +213,121 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
             if (it.moveToFirst()) SessionCodec.decode(it.getString(0)) else null
         }
     }
-    suspend fun saveSession(state: BrowserState) = io {
-        val row = writableDatabase.insertWithOnConflict("session", null, ContentValues().apply {
+    suspend fun saveSession(state: BrowserState): Unit = io {
+        val db = writableDatabase
+        val previousLimit = operationHistoryLimit()
+        val limit = state.preferences.operationHistoryLimit
+        val row = db.insertWithOnConflict("session", null, ContentValues().apply {
             put("id", 1); put("payload", SessionCodec.encode(state))
         }, SQLiteDatabase.CONFLICT_REPLACE)
         check(row != -1L) { "Session write failed" }
+        historyLimit = limit
+        if (limit != previousLimit && pruneOperationHistory()) publish()
     }
-    suspend fun refreshQueue() = io { publish() }
+    suspend fun refreshQueue() = io {
+        pruneOperationHistory()
+        publish()
+    }
+
+    internal suspend fun showOlderHistory(): Unit = io {
+        if (_moreOperationHistory.value) {
+            historyPageSize += HISTORY_PAGE_SIZE
+            publish()
+        }
+    }
+
+    internal suspend fun closeHistory(): Unit = io {
+        if (historyPageSize != HISTORY_PAGE_SIZE) {
+            historyPageSize = HISTORY_PAGE_SIZE
+            publish()
+        }
+    }
+
+    internal suspend fun deleteHistoryEntry(id: String): Unit = io {
+        if (deleteOperationHistory("($HISTORY_OPERATIONS) AND id=?", arrayOf(id))) publish()
+    }
+
+    internal suspend fun clearHistory() = io {
+        deleteOperationHistory(HISTORY_OPERATIONS, null)
+        historyPageSize = HISTORY_PAGE_SIZE
+        publish()
+    }
+
+    private fun operationHistoryLimit(): Int? {
+        if (!historyLimitLoaded) {
+            historyLimit = readableDatabase.rawQuery("SELECT payload FROM session WHERE id=1", null).use {
+                if (it.moveToFirst()) runCatching { SessionCodec.decode(it.getString(0)).preferences.operationHistoryLimit }.getOrNull()
+                else null
+            }
+            historyLimitLoaded = true
+        }
+        return historyLimit
+    }
+
+    private fun pruneOperationHistory(): Boolean {
+        val limit = operationHistoryLimit() ?: return false
+        return deleteOperationHistory("rowid IN (SELECT rowid FROM operations WHERE $RETAINABLE_HISTORY " +
+            "ORDER BY $HISTORY_ORDER LIMIT -1 OFFSET ?)", arrayOf(limit.toString()))
+    }
+
+    private fun deleteOperationHistory(where: String, args: Array<String>?): Boolean {
+        val db = writableDatabase
+        var vaultIds: List<String> = emptyList()
+        var deleted: Int
+        db.beginTransaction()
+        try {
+            if (vaultRequests.isNotEmpty()) {
+                vaultIds = db.rawQuery("SELECT id FROM operations WHERE ($where) AND payload LIKE '$VAULT_JOB%'", args).use {
+                    buildList { while (it.moveToNext()) add(it.getString(0)) }
+                }
+            }
+            db.delete("operation_events", "operation_id IN (SELECT id FROM operations WHERE $where)", args)
+            deleted = db.delete("operations", where, args)
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        for (id in vaultIds) {
+            vaultRequests.remove(id)
+            vaultConflicts.remove(id)
+        }
+        return deleted > 0
+    }
+
     private fun publish(force: Boolean = true) {
         val now = System.nanoTime()
         if (!force && now - lastPublishedAt < 150_000_000L) return
         lastPublishedAt = now
+        val previous = _queue.value.associateBy { it.id }
         _queue.value = readableDatabase.rawQuery(
             """
                 SELECT id,title,status,detail,bytes,current_name,conflicts,interruption_dismissed FROM operations
-                WHERE status IN ('RUNNING','QUEUED','CONFLICT','INTERRUPTED')
-                    OR id IN (SELECT id FROM operations WHERE status NOT IN ('RUNNING','QUEUED','CONFLICT','INTERRUPTED')
-                        ORDER BY created DESC,rowid DESC LIMIT 100)
+                WHERE NOT ($RETAINABLE_HISTORY)
+                    OR id IN (SELECT id FROM operations WHERE $RETAINABLE_HISTORY ORDER BY $HISTORY_ORDER LIMIT ?)
                 ORDER BY CASE
                     WHEN status='RUNNING' THEN 0
                     WHEN status='QUEUED' THEN 1
                     WHEN status='CONFLICT' THEN 2
                     WHEN status='INTERRUPTED' AND interruption_dismissed=0 THEN 3
                     ELSE 4
-                END,created DESC,rowid DESC
-            """.trimIndent(), null,
+                END,$HISTORY_ORDER
+            """.trimIndent(), arrayOf(historyPageSize.toString()),
         ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
                     val operationId = cursor.getString(0)
-                    val events = readableDatabase.rawQuery("SELECT message,artifacts FROM operation_events WHERE operation_id=? ORDER BY sequence DESC LIMIT 100", arrayOf(operationId)).use { e ->
-                        buildList { while (e.moveToNext()) add(e.getString(0) to refs(e.getString(1))) }.asReversed()
-                    }
-                    val count = readableDatabase.rawQuery("SELECT COUNT(*) FROM operation_events WHERE operation_id=?", arrayOf(operationId)).use { c -> c.moveToFirst(); c.getLong(0) }
-                    val messages = (if (count > 100) listOf("Showing the latest 100 of $count events. Share the full report to view all results.") else emptyList()) + events.map { it.first }.filter { it.isNotBlank() }
-                    add(QueueItem(operationId, cursor.getString(1), cursor.getString(2), cursor.getString(3), cursor.getLong(4), cursor.getString(5),
-                        messages, events.flatMap { it.second }.distinct(), conflicts = conflictRows(operationId, cursor.getString(6)),
+                    val status = cursor.getString(2)
+                    val prior = previous[operationId]?.takeIf { it.status == status && operationId !in changedJournals }
+                    val (messages, artifacts) = if (prior == null) operationEvents(operationId) else prior.results to prior.artifacts
+                    add(QueueItem(operationId, cursor.getString(1), status, cursor.getString(3), cursor.getLong(4), cursor.getString(5),
+                        messages, artifacts, conflicts = conflictRows(operationId, cursor.getString(6)),
                         interruptionDismissed = cursor.getInt(7) != 0))
                 }
             }
         }
+        changedJournals.clear()
+        _moreOperationHistory.value = readableDatabase.rawQuery(
+            "SELECT 1 FROM operations WHERE $RETAINABLE_HISTORY ORDER BY $HISTORY_ORDER LIMIT 1 OFFSET ?",
+            arrayOf(historyPageSize.toString()),
+        ).use { it.moveToFirst() }
         _procedureRuns.value = readableDatabase.rawQuery(
             "SELECT id,procedure_id,title,status,detail,created FROM operations WHERE procedure_id IS NOT NULL AND " +
                 "(status IN ('RUNNING','QUEUED') OR rowid IN (SELECT MAX(rowid) FROM operations WHERE procedure_id IS NOT NULL GROUP BY procedure_id) " +
@@ -167,6 +339,24 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
                     cursor.getString(2), cursor.getString(3), cursor.getString(4), cursor.getLong(5)))
             }
         }
+        _pausedProcedureSchedules.value = readableDatabase.rawQuery(
+            "SELECT procedure_id FROM procedure_schedule_state WHERE status IN ('FAILED','PARTIAL','INTERRUPTED','CANCELLED','CONFLICT')", null,
+        ).use { cursor -> buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+    }
+
+    private fun operationEvents(id: String): Pair<List<String>, List<NodeRef>> {
+        val args = arrayOf(id)
+        val events = readableDatabase.rawQuery("SELECT message,artifacts FROM operation_events WHERE operation_id=? ORDER BY sequence DESC LIMIT 100", args).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getString(0) to refs(cursor.getString(1))) }.asReversed()
+        }
+        val count = readableDatabase.rawQuery("SELECT COUNT(*) FROM operation_events WHERE operation_id=?", args).use {
+            it.moveToFirst(); it.getLong(0)
+        }
+        val messages = buildList {
+            if (count > 100) add("Showing the latest 100 of $count events. Share the full report to view all results.")
+            events.mapTo(this) { it.first }
+        }.filter { it.isNotBlank() }
+        return messages to events.flatMap { it.second }.distinct()
     }
     suspend fun enqueue(request: OperationRequest, title: String) = io {
         insertOperation(request, title)
@@ -184,18 +374,29 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
     }
     suspend fun enqueueProcedure(request: OperationRequest, title: String, scheduled: Boolean = false): Boolean = io {
         require(request.type == OperationType.PROCEDURE && request.procedureId != null)
+        val procedureId = requireNotNull(request.procedureId)
+        val prefix = "procedure:$procedureId:"
+        val due = request.id.takeIf { scheduled && it.startsWith(prefix) }?.removePrefix(prefix)?.toLongOrNull()
         val db = writableDatabase
         db.beginTransaction()
         try {
             val exists = db.rawQuery("SELECT 1 FROM operations WHERE id=?", arrayOf(request.id)).use { it.moveToFirst() }
             if (exists) return@io false
             val active = db.rawQuery("SELECT 1 FROM operations WHERE procedure_id=? AND status IN ('QUEUED','RUNNING') LIMIT 1",
-                arrayOf(request.procedureId)).use { it.moveToFirst() }
+                arrayOf(procedureId)).use { it.moveToFirst() }
             if (active) return@io false
-            val previous = db.rawQuery("SELECT status FROM operations WHERE procedure_id=? ORDER BY created DESC,rowid DESC LIMIT 1",
-                arrayOf(request.procedureId)).use { if (it.moveToFirst()) it.getString(0) else null }
-            if (scheduled && previous != null && previous != "SUCCEEDED") return@io false
+            val previous = db.rawQuery("SELECT status,scheduled_at FROM procedure_schedule_state WHERE procedure_id=?",
+                arrayOf(procedureId)).use { cursor ->
+                if (!cursor.moveToFirst()) null else cursor.getString(0) to if (cursor.isNull(1)) null else cursor.getLong(1)
+            }
+            if (scheduled && previous != null && previous.first != "SUCCEEDED") return@io false
+            val lastDue = previous?.second
+            if (due != null && due == lastDue) return@io false
             insertOperation(request, title)
+            db.replaceOrThrow("procedure_schedule_state", null, ContentValues().apply {
+                put("procedure_id", procedureId); put("operation_id", request.id); put("status", "QUEUED")
+                put("scheduled_at", due ?: lastDue)
+            })
             db.setTransactionSuccessful()
             true
         } finally { db.endTransaction(); publish() }
@@ -204,7 +405,7 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         readableDatabase.rawQuery("SELECT payload FROM operations WHERE id=?", arrayOf(id)).use { if (it.moveToFirst()) decodeRequest(it.getString(0)) else null }
     }
     suspend fun saveConflicts(id: String, conflicts: List<ItemOutcome>, vault: Boolean = false) = io {
-        val rows = conflicts.map { ConflictRow(it.source, it.sourceDirectory, it.conflictName.orEmpty()) }
+        val rows = conflicts.map { ConflictRow(it.source, it.sourceDirectory, it.conflictName.orEmpty(), it.canMerge) }
         if (id in vaultRequests) {
             if (rows.isEmpty()) vaultConflicts.remove(id) else vaultConflicts[id] = rows
             return@io
@@ -214,32 +415,37 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         Unit
     }
     // A replacement name retries only the first conflict with ASK; otherwise all waiting conflicts use the selected policy.
-    suspend fun resolveConflict(id: String, policy: ConflictPolicy, name: String? = null): Boolean = io {
+    suspend fun resolveConflict(id: String, policy: ConflictPolicy, name: String? = null,
+        retryId: String = UUID.randomUUID().toString()): String? = io {
         val db = writableDatabase
         db.beginTransaction()
-        try {
+        val replacementId = try {
             val original = db.rawQuery("SELECT payload,title,conflicts FROM operations WHERE id=? AND status='CONFLICT' AND cancelled=0", arrayOf(id)).use { c ->
                 if (!c.moveToFirst()) null else decodeRequest(c.getString(0))?.let { Triple(it, c.getString(1), conflictRows(id, c.getString(2))) }
             }
-            if (original == null) return@io false
+            if (original == null) return@io null
             val rows = original.third
-            if (original.first.type != OperationType.CREATE_FOLDER && rows.none { it.ref != null }) return@io false
+            if (original.first.type != OperationType.CREATE_FOLDER && rows.none { it.ref != null }) return@io null
             val retried = if (name == null) rows else rows.take(1)
             val remaining = if (name == null) emptyList() else rows.drop(1)
             val sources = retried.mapNotNull { it.ref }
-            val replacement = original.first.copy(
-                id = UUID.randomUUID().toString(),
+            val skipExtraction = original.first.type == OperationType.EXTRACT_ARCHIVE && policy == ConflictPolicy.SKIP && name == null
+            val replacement = if (skipExtraction) null else original.first.copy(
+                id = retryId,
                 sources = sources,
                 retryVaults = original.first.vaultProviders,
                 name = name ?: original.first.name,
                 conflictPolicy = if (name == null) policy else ConflictPolicy.ASK,
                 expectedSources = original.first.expectedSources.filter { it.ref in sources },
             )
-            insertOperation(replacement, "Resolve: ${original.second}")
-            val vault = replacement.involvesVault
+            if (replacement != null) insertOperation(replacement, "Resolve: ${original.second}")
+            val vault = original.first.involvesVault
             if (vault) vaultConflicts[id] = remaining
-            val detail = if (name == null || vault) "Conflicted items queued with the selected policy"
-                else "Retried as $name" + if (remaining.isEmpty()) "" else "; ${remaining.size} still waiting"
+            val detail = when {
+                skipExtraction -> "Extraction skipped"
+                name == null || vault -> "Conflicted items queued with the selected policy"
+                else -> "Retried as $name" + if (remaining.isEmpty()) "" else "; ${remaining.size} still waiting"
+            }
             if (remaining.isEmpty()) {
                 db.execSQL("UPDATE operations SET status='RESOLVED',conflicts='[]',detail=? WHERE id=?", arrayOf(detail, id))
             } else {
@@ -247,8 +453,11 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
                     arrayOf(if (vault) "[]" else json.encodeToString(remaining), detail, id))
             }
             db.setTransactionSuccessful()
-            true
-        } finally { db.endTransaction(); publish() }
+            replacement?.id ?: id
+        } finally { db.endTransaction() }
+        pruneOperationHistory()
+        publish()
+        replacementId
     }
     suspend fun hasQueued(): Boolean = io {
         readableDatabase.rawQuery("SELECT 1 FROM operations WHERE status='QUEUED' LIMIT 1", null).use { it.moveToFirst() }
@@ -285,10 +494,12 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
     }
     suspend fun cancel(id: String) = io {
         writableDatabase.execSQL("UPDATE operations SET cancelled=1,status=CASE WHEN status IN ('QUEUED','CONFLICT') THEN 'CANCELLED' ELSE status END WHERE id=?", arrayOf(id))
+        pruneOperationHistory()
         publish()
     }
     internal suspend fun dismissInterruption(id: String) = io {
         writableDatabase.execSQL("UPDATE operations SET interruption_dismissed=1 WHERE id=? AND status='INTERRUPTED'", arrayOf(id))
+        pruneOperationHistory()
         publish()
     }
     suspend fun isCancelled(id: String): Boolean = io {
@@ -306,22 +517,27 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         val db = writableDatabase
         db.beginTransaction()
         try {
-            db.insertOrThrow("operation_events", null, ContentValues().apply {
-                put("operation_id", id); put("message", result ?: detail)
-                put("artifacts", json.encodeToString(artifacts.distinct()))
-                put("source", source?.let { ref(it) }); put("destination", destination?.let { ref(it) })
-            })
+            db.execSQL("INSERT INTO operation_events(operation_id,message,artifacts,source,destination) " +
+                "SELECT id,?,?,?,? FROM operations WHERE id=?",
+                arrayOf(result ?: detail, json.encodeToString(artifacts.distinct()), source?.let(::ref), destination?.let(::ref), id))
             db.update("operations", ContentValues().apply { put("detail", detail) }, "id=? AND status!='INTERRUPTED'", arrayOf(id))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        changedJournals.add(id)
         publish(force = false)
     }
     suspend fun finish(id: String, status: String, detail: String) = io {
         writableDatabase.execSQL("UPDATE operations SET status=CASE WHEN cancelled=1 AND ?='CONFLICT' THEN 'CANCELLED' ELSE ? END,detail=? WHERE id=? AND status!='INTERRUPTED'", arrayOf(status, status, detail, id))
+        pruneOperationHistory()
         publish()
     }
-    suspend fun exportReport(id: String, file: File) = io {
-        file.bufferedWriter().use { writer ->
+    suspend fun exportReport(id: String, file: File) = withContext(Dispatchers.IO) {
+        file.bufferedWriter().use { exportReport(id, it) }
+    }
+
+    internal suspend fun exportReport(id: String, writer: Writer) {
+        val context = currentCoroutineContext()
+        io {
             readableDatabase.rawQuery("SELECT title,status,detail FROM operations WHERE id=?", arrayOf(id)).use { c ->
                 check(c.moveToFirst()) { "Operation no longer exists" }
                 writer.appendLine("Luna Explorer — operation report").appendLine(c.getString(0))
@@ -329,6 +545,7 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
             }
             readableDatabase.rawQuery("SELECT message,artifacts,source,destination FROM operation_events WHERE operation_id=? ORDER BY sequence", arrayOf(id)).use { c ->
                 while (c.moveToNext()) {
+                    context.ensureActive()
                     writer.appendLine(c.getString(0))
                     refs(c.getString(1)).forEach { writer.appendLine("  ${it.provider}: ${it.key}") }
                     if (!c.isNull(2)) writer.appendLine("  Source: ${c.getString(2)}")
@@ -465,6 +682,11 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         if (raw.startsWith(VAULT_JOB)) vaultRequests[raw.substringAfterLast('/')] else json.decodeFromString<OperationRequest>(raw)
 
     private companion object {
+        const val HISTORY_PAGE_SIZE = 100
+        const val PENDING_OPERATION_STATUSES = "'RUNNING','QUEUED','CONFLICT'"
+        const val HISTORY_OPERATIONS = "status NOT IN ($PENDING_OPERATION_STATUSES)"
+        const val RETAINABLE_HISTORY = "$HISTORY_OPERATIONS AND (status!='INTERRUPTED' OR interruption_dismissed!=0)"
+        const val HISTORY_ORDER = "COALESCE(finished,created) DESC,rowid DESC"
         const val VAULT_JOB = "vault-session/"
         const val INTERRUPTED_OVERWRITE = "Overwrite interrupted. Originals may be partially overwritten; inspect any published copy."
         const val INTERRUPTED_RUNNING = "Execution was interrupted. Inspect the recorded results and staging objects before starting a new operation. Sources may remain alongside completed copies."

@@ -44,9 +44,9 @@ class LunaCryptVaultNavigationTest {
         val password = "test vault password"
         val typed = password.encodeToByteArray()
         val capacity = 4L * 1024 * 1024
-        val argon2id = LunaCryptArgon2id(memoryKiB = 12 * 1024, passes = 2, lanes = 1)
-        val creation = LunaCryptCreation(capacity + 1, chunkSize = 32 * 1024, catalogCapacity = 1L shl 20, fill = true,
-            argon2id = argon2id)
+        val argon2id = LunaCryptArgon2id(memoryKiB = 12 * 1024, passes = 7, lanes = 12)
+        val creation = LunaCryptCreation(capacity + 1, cipher = LunaCryptCipher.CASCADE, chunkSize = 32 * 1024,
+            catalogCapacity = 1L shl 20, fill = true, argon2id = argon2id)
         serveAvailableBytes(folder) { creation.containerBytes * 4 }
 
         try {
@@ -65,8 +65,20 @@ class LunaCryptVaultNavigationTest {
             assertEquals(creation.containerBytes, container.length())
             val backing = requireNotNull(harness.graph.local.refFor(container.path))
             assertTrue(opened in viewModel.unlockedFileVaults.value)
+            assertTrue(viewModel.hasLunaCryptDetails(opened))
+            val details = runBlocking { viewModel.lunaCryptDetails(opened) }
+            assertEquals(container.canonicalPath, details.path)
+            assertEquals(name, details.title)
+            assertEquals(creation.cipher, details.cipher)
+            assertEquals(argon2id, details.argon2id)
+            assertEquals(creation.chunkSize.toLong(), details.chunkSize)
+            assertEquals(capacity + creation.chunkSize, details.capacity)
+            assertEquals(details.capacity, details.free)
+            assertFalse(details.readOnly)
             viewModel.lockFileVaults(opened)
             assertTrue(opened !in viewModel.unlockedFileVaults.value)
+            assertFalse(viewModel.hasLunaCryptDetails(opened))
+            assertThrows(IllegalStateException::class.java) { runBlocking { viewModel.lunaCryptDetails(opened) } }
             assertTrue("Lock should leave the vault", harness.awaitUntil { harness.state.location?.ref?.isVaultEntry != true })
             assertTrue("Lock should release the container", harness.awaitUntil {
                 try {
@@ -94,6 +106,8 @@ class LunaCryptVaultNavigationTest {
                 val root = harness.state.location?.ref
                 root?.isVaultEntry == true && harness.state.roots.any { it.ref == root && it.readOnly }
             })
+            val reopened = requireNotNull(harness.state.location).ref.provider
+            assertTrue(runBlocking { viewModel.lunaCryptDetails(reopened) }.readOnly)
         } finally {
             viewModel.unlockedFileVaults.value.forEach(viewModel::lockFileVaults)
         }

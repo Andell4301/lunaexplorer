@@ -77,7 +77,7 @@ class LunaDatabaseTest {
         }
         database.closeVault(vault.provider)
         assertNull(database.request(job.id))
-        assertFalse(database.resolveConflict(job.id, ConflictPolicy.REPLACE))
+        assertNull(database.resolveConflict(job.id, ConflictPolicy.REPLACE))
         assertEquals("INTERRUPTED", database.queue.value.single().status)
     }
 
@@ -90,7 +90,7 @@ class LunaDatabaseTest {
             ItemOutcome(it, status = ItemStatus.CONFLICT, conflictName = privateName)
         }, vault = true)
         database.finish(job.id, "CONFLICT", "2 conflicts")
-        assertTrue(database.resolveConflict(job.id, ConflictPolicy.ASK, privateName))
+        assertNotNull(database.resolveConflict(job.id, ConflictPolicy.ASK, privateName))
         val retry = database.queue.value.single { it.status == "QUEUED" }
         assertEquals(listOf(source), database.request(retry.id)?.sources)
         database.readableDatabase.rawQuery("SELECT payload,title,detail,conflicts FROM operations", null).use { cursor ->
@@ -132,7 +132,7 @@ class LunaDatabaseTest {
     @Test fun anUnsupportedDatabaseSchemaIsRefusedWithoutDeletingItsContents() = runBlocking {
         val request = operation()
         database.enqueue(request, "Queued copy")
-        database.writableDatabase.version = 4
+        database.writableDatabase.version = 6
         database.close()
         database = LunaDatabase(context, databaseName)
 
@@ -143,8 +143,66 @@ class LunaDatabaseTest {
                 assertTrue(it.moveToFirst())
                 assertEquals(request.id, it.getString(0))
             }
-            assertEquals(4, saved.version)
+            assertEquals(6, saved.version)
         }
+    }
+
+    @Test fun `history retention and clearing delete reports while preserving unfinished operations`() = runBlocking {
+        val oldest = operation()
+        val next = operation()
+        val newest = operation()
+        val interrupted = operation()
+        val running = operation()
+        val waiting = operation()
+        for (request in listOf(oldest, next, newest, interrupted, running, waiting)) database.enqueue(request, request.id)
+        for (request in listOf(oldest, next, newest, interrupted, running, waiting)) {
+            database.journal(request.id, "Recorded event", emptyList())
+        }
+        database.finish(oldest.id, "SUCCEEDED", "Copied")
+        database.finish(next.id, "FAILED", "Copy failed")
+        database.finish(newest.id, "SUCCEEDED", "Copied")
+        database.finish(interrupted.id, "INTERRUPTED", "Interrupted")
+        assertEquals(running, database.claimNext())
+
+        database.saveSession(BrowserState(preferences = Preferences(operationHistoryLimit = 2)))
+        reopen()
+        database.refreshQueue()
+        assertNull(database.request(oldest.id))
+        assertEquals(setOf(next.id, newest.id, interrupted.id, running.id, waiting.id), database.queue.value.map { it.id }.toSet())
+        database.deleteHistoryEntry(running.id)
+        assertEquals("RUNNING", database.queue.value.first { it.id == running.id }.status)
+        database.deleteHistoryEntry(interrupted.id)
+        database.journal(interrupted.id, "Late event", emptyList())
+        database.clearHistory()
+        assertEquals(setOf(running.id, waiting.id), database.queue.value.map { it.id }.toSet())
+        database.readableDatabase.rawQuery("SELECT operation_id FROM operation_events", null).use { cursor ->
+            val remaining = buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+            assertEquals(setOf(running.id, waiting.id), remaining)
+        }
+    }
+
+    @Test fun `older retained history becomes available on request`() = runBlocking {
+        val first = operation()
+        database.enqueue(first, "First")
+        database.finish(first.id, "SUCCEEDED", "Copied")
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            repeat(100) { index ->
+                db.execSQL("INSERT INTO operations(id,created,payload,title,status) VALUES(?,?,'','Later','SUCCEEDED')",
+                    arrayOf("later-$index", System.currentTimeMillis() + 10_000L + index))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        database.refreshQueue()
+        assertFalse(database.queue.value.any { it.id == first.id })
+        assertTrue(database.moreOperationHistory.value)
+        database.showOlderHistory()
+        assertTrue(database.queue.value.any { it.id == first.id })
+        assertFalse(database.moreOperationHistory.value)
+        database.closeHistory()
+        assertFalse(database.queue.value.any { it.id == first.id })
+        assertTrue(database.moreOperationHistory.value)
     }
 
     @Test fun `upgrading a version one database preserves session queue journal and defaults`() = runBlocking {
@@ -372,9 +430,10 @@ class LunaDatabaseTest {
         database.saveConflicts(original.id, listOf(conflicted(conflictedSource)))
         database.finish(original.id, "CONFLICT", "Choose how to handle the remaining name")
         reopen()
-        assertTrue(database.resolveConflict(original.id, ConflictPolicy.KEEP_BOTH))
-        assertFalse(database.resolveConflict(original.id, ConflictPolicy.KEEP_BOTH))
+        val retryId = requireNotNull(database.resolveConflict(original.id, ConflictPolicy.KEEP_BOTH))
+        assertNull(database.resolveConflict(original.id, ConflictPolicy.KEEP_BOTH))
         val retry = database.claimNext()!!
+        assertEquals(retryId, retry.id)
         assertNotEquals(original.id, retry.id)
         assertEquals(listOf(conflictedSource), retry.sources)
         assertEquals(ConflictPolicy.KEEP_BOTH, retry.conflictPolicy)
@@ -391,10 +450,29 @@ class LunaDatabaseTest {
         database.finish(request.id, "CONFLICT", "Choose a name")
         database.cancel(request.id)
         reopen()
-        assertFalse(database.resolveConflict(request.id, ConflictPolicy.REPLACE))
+        assertNull(database.resolveConflict(request.id, ConflictPolicy.REPLACE))
         assertNull(database.claimNext())
         database.refreshQueue()
         assertEquals("CANCELLED", database.queue.value.single().status)
+    }
+
+    @Test fun `skipping a blocked extraction after restart never queues another extraction or source deletion`() = runBlocking {
+        val request = operation(OperationType.EXTRACT_ARCHIVE).copy(name = "Photos", deleteAfterArchive = true,
+            archive = com.lunaexplorer.core.ArchiveSpec(needsPassword = true))
+        database.enqueue(request, "Extract")
+        database.claimNext()
+        database.saveConflicts(request.id, listOf(ItemOutcome(source, status = ItemStatus.CONFLICT,
+            sourceDirectory = true, conflictName = "Photos", canMerge = false)))
+        database.finish(request.id, "CONFLICT", "Choose a name")
+        reopen()
+        database.refreshQueue()
+        val blocked = database.queue.value.single()
+        assertFalse(blocked.conflictFolders)
+        assertFalse(blocked.conflictFiles)
+        assertEquals("Photos", blocked.conflictNames.single())
+        assertNotNull(database.resolveConflict(request.id, ConflictPolicy.SKIP))
+        assertNull(database.claimNext())
+        assertEquals("RESOLVED", database.queue.value.single().status)
     }
 
     @Test fun cancelBetweenEngineReturnAndConflictFinishDoesNotResurrectConflict() = runBlocking {
@@ -406,7 +484,7 @@ class LunaDatabaseTest {
         database.saveConflicts(request.id, listOf(conflicted(source)))
         database.finish(request.id, "CONFLICT", "Choose a name")
         assertEquals("CANCELLED", database.queue.value.single().status)
-        assertFalse(database.resolveConflict(request.id, ConflictPolicy.KEEP_BOTH))
+        assertNull(database.resolveConflict(request.id, ConflictPolicy.KEEP_BOTH))
         assertNull(database.claimNext())
     }
 
@@ -424,7 +502,7 @@ class LunaDatabaseTest {
         assertTrue("A folder collision must offer Merge", item.conflictFolders)
         assertTrue("and a file collision alongside it must still offer Overwrite", item.conflictFiles)
         assertEquals("The names are offered in retry order", listOf("colliding-folder", "colliding-file"), item.conflictNames)
-        assertTrue(database.resolveConflict(request.id, ConflictPolicy.KEEP_BOTH))
+        assertNotNull(database.resolveConflict(request.id, ConflictPolicy.KEEP_BOTH))
         assertEquals(listOf(folder, file), database.claimNext()!!.sources)
         database.refreshQueue()
         assertTrue("A policy resolution clears every waiting row",
@@ -441,7 +519,7 @@ class LunaDatabaseTest {
         database.finish(request.id, "CONFLICT", "Two names already exist")
         reopen()
 
-        assertTrue(database.resolveConflict(request.id, ConflictPolicy.ASK, "first copy.txt"))
+        assertNotNull(database.resolveConflict(request.id, ConflictPolicy.ASK, "first copy.txt"))
         val retry = database.claimNext()!!
         assertEquals("One typed name can only serve one item", listOf(first), retry.sources)
         assertEquals("first copy.txt", retry.name)
@@ -453,7 +531,7 @@ class LunaDatabaseTest {
         assertEquals("CONFLICT", waiting.status)
         assertEquals(listOf("second.txt"), waiting.conflictNames)
 
-        assertTrue(database.resolveConflict(request.id, ConflictPolicy.ASK, "second copy.txt"))
+        assertNotNull(database.resolveConflict(request.id, ConflictPolicy.ASK, "second copy.txt"))
         assertEquals(listOf(second), database.claimNext()!!.sources)
         database.refreshQueue()
         assertEquals("RESOLVED", database.queue.value.first { it.id == request.id }.status)
@@ -467,8 +545,8 @@ class LunaDatabaseTest {
         database.finish(request.id, "CONFLICT", "notes.txt already exists")
         reopen()
 
-        assertTrue(database.resolveConflict(request.id, ConflictPolicy.ASK, "notes copy.txt"))
-        assertFalse(database.resolveConflict(request.id, ConflictPolicy.ASK, "notes again.txt"))
+        assertNotNull(database.resolveConflict(request.id, ConflictPolicy.ASK, "notes copy.txt"))
+        assertNull(database.resolveConflict(request.id, ConflictPolicy.ASK, "notes again.txt"))
         assertEquals("notes copy.txt", database.claimNext()!!.name)
         assertNull("Only one retry may be queued", database.claimNext())
     }
@@ -481,7 +559,7 @@ class LunaDatabaseTest {
         database.finish(request.id, "CONFLICT", "Choose a name")
         database.cancel(request.id)
         reopen()
-        assertFalse(database.resolveConflict(request.id, ConflictPolicy.ASK, "renamed.txt"))
+        assertNull(database.resolveConflict(request.id, ConflictPolicy.ASK, "renamed.txt"))
         assertNull(database.claimNext())
     }
 
@@ -497,7 +575,7 @@ class LunaDatabaseTest {
         database.refreshQueue()
         assertEquals(listOf("projects"), database.queue.value.single().conflictNames)
 
-        assertTrue(database.resolveConflict(request.id, ConflictPolicy.ASK, "projects 2024"))
+        assertNotNull(database.resolveConflict(request.id, ConflictPolicy.ASK, "projects 2024"))
         val retry = database.claimNext()!!
         assertEquals(OperationType.CREATE_FOLDER, retry.type)
         assertEquals("projects 2024", retry.name)

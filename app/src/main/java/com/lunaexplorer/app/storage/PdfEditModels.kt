@@ -1,9 +1,14 @@
 package com.lunaexplorer.app.storage
 
+import kotlinx.serialization.Serializable
+
+@Serializable
 internal data class PdfEditPoint(val x: Float, val y: Float)
 
+@Serializable
 internal data class PdfEditBounds(val left: Float, val top: Float, val right: Float, val bottom: Float)
 
+@Serializable
 internal enum class PdfEditKind {
     INK, HIGHLIGHT, UNDERLINE, STRIKEOUT, SQUIGGLY, NOTE, FREE_TEXT, REPLACE_TEXT, RECTANGLE, ELLIPSE, LINE, ARROW, REDACTION,
 }
@@ -17,6 +22,7 @@ internal val PdfEditKind.supportsMarkOpacity: Boolean
 internal val PdfEditKind.supportsMarkColor: Boolean
     get() = this != PdfEditKind.REDACTION
 
+@Serializable
 internal data class PdfEditAnnotation(
     val page: Int,
     val kind: PdfEditKind,
@@ -32,14 +38,19 @@ internal data class PdfEditAnnotation(
     val comment: String = "",
 )
 
+@Serializable
 internal data class PdfBlankPageSize(val width: Float, val height: Float)
 
+@Serializable
 internal data class PdfEditPage(val sourceIndex: Int, val quarterTurns: Int = 0, val blank: PdfBlankPageSize? = null)
 
+@Serializable
 internal data class PdfEditItemKey(val page: Int, val index: Int)
 
+@Serializable
 internal data class PdfEditGroupChange(val groupId: String?)
 
+@Serializable
 internal data class PdfEditMarkChanges(
     val locked: Boolean? = null,
     val group: PdfEditGroupChange? = null,
@@ -53,6 +64,7 @@ internal data class PdfEditMarkChanges(
         move == null && textBounds == null && color == null
 }
 
+@Serializable
 internal data class PdfEditPlan(
     val pages: List<PdfEditPage>,
     val annotations: List<PdfEditAnnotation> = emptyList(),
@@ -65,6 +77,7 @@ internal data class PdfEditPlan(
     val documentEdits: PdfDocumentEdits = PdfDocumentEdits(),
 )
 
+@Serializable
 internal data class PdfEditDocument(
     val pages: List<PdfEditPageInfo>,
     val canAnnotate: Boolean,
@@ -75,6 +88,7 @@ internal data class PdfEditDocument(
     val canFlatten: Boolean = canAnnotate && canFillForms,
 )
 
+@Serializable
 internal data class PdfEditPageInfo(
     val width: Float,
     val height: Float,
@@ -87,8 +101,9 @@ internal fun PdfEditDocument.editPageInfo(page: PdfEditPage): PdfEditPageInfo = 
     PdfEditPageInfo(size.width, size.height, 0, emptyList(), emptyList())
 } ?: pages[page.sourceIndex]
 
-internal fun PdfEditFile.editPageInfo(page: PdfEditPage): PdfEditPageInfo = info.editPageInfo(page)
+internal fun PdfEditReader.editPageInfo(page: PdfEditPage): PdfEditPageInfo = info.editPageInfo(page)
 
+@Serializable
 internal data class PdfEditExistingAnnotation(
     val key: PdfEditItemKey,
     val kind: PdfEditKind?,
@@ -105,10 +120,13 @@ internal data class PdfEditExistingAnnotation(
     val canRecolor: Boolean = false,
 )
 
+@Serializable
 internal enum class PdfEditFieldKind { TEXT, CHECKBOX, RADIO, CHOICE, OTHER }
 
+@Serializable
 internal data class PdfEditButton(val group: Int, val option: String)
 
+@Serializable
 internal data class PdfEditField(
     val key: PdfEditItemKey,
     val kind: PdfEditFieldKind,

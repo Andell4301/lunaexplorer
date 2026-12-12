@@ -85,9 +85,14 @@ private val settingsIndex by lazy {
         for (detail in SettingsDetail.entries) addHit(detail.page, detail.title, detail = detail)
         for (kind in NetworkKind.entries) {
             addHit(SettingsPage.NETWORK, kind.title, network = kind)
-            if (kind != NetworkKind.SSH) addHit(SettingsPage.NETWORK, "Network thumbnails",
+            if (kind != NetworkKind.SSH && kind != NetworkKind.WEBDAV) addHit(SettingsPage.NETWORK, "Network thumbnails",
                 keywords = "MB per thumbnail download budget size limit", network = kind)
-            addHit(SettingsPage.NETWORK, if (kind == NetworkKind.B2) "Add a B2 account" else "Add an ${kind.title} server",
+            val addServer = when (kind) {
+                NetworkKind.B2 -> "Add a B2 account"
+                NetworkKind.WEBDAV -> "Add a WebDAV server"
+                else -> "Add an ${kind.title} server"
+            }
+            addHit(SettingsPage.NETWORK, addServer,
                 anchor = if (kind == NetworkKind.B2) "Accounts" else "Servers",
                 keywords = if (kind == NetworkKind.B2) "bucket application key" else "host account credentials password",
                 network = kind)
@@ -110,6 +115,8 @@ private val settingsIndex by lazy {
         }
         addHit(SettingsPage.VAULTS, "Remembered certificate approvals", vaultKind = VaultKind.WEBDAV,
             keywords = "Cryptomator HTTPS TLS trust forget fingerprint")
+        addHit(SettingsPage.NETWORK, "Remembered certificate approvals", network = NetworkKind.WEBDAV,
+            keywords = "WebDAV HTTPS TLS trust forget fingerprint")
         addHit(SettingsPage.NETWORK, "Deleting on B2", "Deleting",
             VersionedDelete.entries.joinToString(" ") { it.label }, NetworkKind.B2)
         addHit(SettingsPage.CREDENTIALS, "Manage network credentials", keywords = "SMB B2 FTP SSH keys passwords")
@@ -125,6 +132,7 @@ private val settingsIndex by lazy {
         addHit(SettingsPage.ABOUT, "Reset all settings")
         addHit(SettingsPage.LOGS, "View log")
         for (kind in ViewerAdvertising.kinds) addHit(SettingsPage.OPEN_WITH, kind.label)
+        addHit(SettingsPage.OPEN_WITH, "Save with Luna favorites", keywords = "share pinned destinations bookmarks")
 
         for (unit in SettingsRegistry.units) {
             if (!unit.selectedByDefaultForExport || unit.page == "Bookmarks") {
@@ -168,11 +176,16 @@ private val settingsIndex by lazy {
             }
             val keywords = when (unit.id) {
                 "network.vaultLocked" -> "biometrics fingerprint PIN network credentials"
-                "advanced.playbackWhileAppLocked" -> "app screen lock audio music media vault"
+                "advanced.playbackWhileAppLocked" -> "app screen lock audio video music media vault"
+                "advanced.pipWhileAppLocked" -> "app screen lock PiP picture-in-picture video playback floating"
+                "advanced.overwriteDeleteDefault" -> "overwrite then delete contents recycle bin vault imports extract everywhere"
+                "advanced.operationHistoryLimit" -> "operations queue retention keep completed entries reports custom"
+                "advanced.appScreenLockTimeoutSeconds" -> "app screen lock background authentication reenter delay hours minutes seconds"
                 "openWith.offerSoundPicker" -> "alarm ringtone notification"
                 "files.vaultLockTimeoutMinutes" -> "gocryptfs Cryptomator automatic background autolock"
                 "files.vaultThumbnailsMaxMb" -> "gocryptfs Cryptomator thumbnails preview limit"
                 "vaults.vaultThumbnailCacheMiB" -> "LunaCrypt gocryptfs Cryptomator previews cache RAM scrolling"
+                "vaults.moveOnVaultImport" -> "import files and folders vault copy move delete originals"
                 "vaults.thumbnailOverrides" -> "gocryptfs Cryptomator thumbnail previews override per vault"
                 "appearance.theme" -> "dark light follow system"
                 "appearance.accentSeed" -> "custom hex hue saturation lightness"

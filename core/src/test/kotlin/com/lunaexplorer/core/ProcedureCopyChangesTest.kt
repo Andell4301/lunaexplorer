@@ -1,0 +1,136 @@
+package com.lunaexplorer.core
+
+import java.io.File
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class ProcedureCopyChangesTest {
+    @get:Rule val temporary = TemporaryFolder()
+    private val storage = MemoryStorageProvider("device")
+    private val registry = ProviderRegistry(listOf(storage))
+    private val source = storage.folder(storage.root, "source")
+    private val destination = storage.folder(storage.root, "destination")
+    private val history = History()
+
+    @Test fun `later backups copy changed files only and preserve destination-only files`() = runBlocking {
+        val nested = storage.folder(source, "photos")
+        val changed = storage.file(nested, "picture.jpg", "first")
+        storage.file(nested, "preview.tmp", "excluded")
+        val private = storage.folder(source, "private")
+        storage.file(private, "excluded.txt", "excluded")
+        storage.file(source, "unchanged.txt", "same")
+        val extra = storage.file(destination, "extra.txt", "keep")
+        val step = step(ProcedureCopyChanges(exclusions = listOf("*.tmp", "private")))
+        val initial = preview(step)
+        assertEquals(listOf(listOf("photos", "picture.jpg"), listOf("unchanged.txt")), initial.rows.map { it.path })
+        assertEquals(1, initial.destinationOnly)
+        assertNull(storage.childRef(destination, "photos"))
+
+        assertTrue(run(step).successful)
+        val backedUpPhotos = storage.childRef(destination, "photos")!!
+        assertNull(storage.childRef(backedUpPhotos, "preview.tmp"))
+        assertNull(storage.childRef(destination, "private"))
+        assertEquals("keep", storage.text(extra))
+        storage.setText(changed, "changed photo")
+        assertEquals(listOf(CopyChangesRow(listOf("photos", "picture.jpg"), CopyChangesAction.UPDATE)), preview(step).rows)
+        assertEquals(1, preview(step).unchanged)
+
+        val second = run(step)
+        assertTrue(second.successful)
+        assertEquals(listOf(changed), second.outcomes.map { it.source })
+        assertEquals("changed photo", storage.text(storage.childRef(backedUpPhotos, "picture.jpg")!!))
+        assertEquals("keep", storage.text(extra))
+        assertTrue(run(step).outcomes.isEmpty())
+    }
+
+    @Test fun `overlapping edits are conflicts and separately changed files still back up`() = runBlocking {
+        val conflict = storage.file(source, "conflict.txt", "baseline")
+        val safe = storage.file(source, "safe.txt", "baseline")
+        val step = step()
+        assertTrue(run(step).successful)
+        val editedBackup = storage.childRef(destination, "conflict.txt")!!
+        storage.setText(editedBackup, "destination edit")
+        storage.setText(conflict, "source edit")
+        storage.setText(safe, "safe update")
+
+        val result = run(step)
+
+        assertFalse(result.successful)
+        assertEquals(listOf(ItemStatus.SUCCESS, ItemStatus.CONFLICT), result.outcomes.map { it.status })
+        assertEquals("destination edit", storage.text(editedBackup))
+        assertEquals("safe update", storage.text(storage.childRef(destination, "safe.txt")!!))
+        assertEquals("source edit", storage.text(conflict))
+        assertEquals(1, result.steps.single().outputCount)
+    }
+
+    @Test fun `preexisting files are adopted only after equal contents and protect untracked edits`() = runBlocking {
+        val equal = storage.file(source, "equal.txt", "equal")
+        val different = storage.file(source, "different.txt", "left")
+        storage.file(destination, "equal.txt", "equal")
+        val independent = storage.file(destination, "different.txt", "rght")
+        val step = step()
+
+        assertEquals(setOf(CopyChangesAction.CHECK), preview(step).rows.mapTo(mutableSetOf()) { it.action })
+        assertEquals(listOf(different), run(step).outcomes.map { it.source })
+        assertEquals("rght", storage.text(independent))
+        storage.setText(equal, "now larger")
+        assertEquals(listOf(equal, different), run(step).outcomes.map { it.source })
+        assertEquals("now larger", storage.text(storage.childRef(destination, "equal.txt")!!))
+        assertEquals("rght", storage.text(independent))
+    }
+
+    @Test fun `backup refuses a destination within the source before any copy`() = runBlocking {
+        val nested = storage.folder(source, "nested")
+        storage.file(source, "source.txt", "file")
+        val result = run(step().copy(destination = ProcedureLocation(nested)))
+        assertFalse(result.successful)
+        assertNull(storage.childRef(nested, "source.txt"))
+    }
+
+    @Test fun `backup refuses a nested alias across providers before listing either folder`() = runBlocking {
+        val sourceDirectory = temporary.newFolder()
+        val destinationDirectory = sourceDirectory.resolve("alias").apply { mkdir() }
+        val aliasStorage = MemoryStorageProvider("alias")
+        val sourceProvider = object : StorageProvider by storage, LocalPathComparison {
+            override fun localPathForComparison(ref: NodeRef): File? = sourceDirectory.takeIf { ref == source }
+        }
+        val destinationProvider = object : StorageProvider by aliasStorage, LocalPathComparison {
+            override fun localPathForComparison(ref: NodeRef): File? = destinationDirectory.takeIf { ref == aliasStorage.root }
+        }
+        val providers = ProviderRegistry(listOf(sourceProvider, destinationProvider))
+        storage.file(source, "data.txt", "file")
+
+        val result = run(step().copy(destination = ProcedureLocation(aliasStorage.root)), providers)
+
+        assertFalse(result.successful)
+        assertEquals(0, storage.listings)
+        assertEquals(0, aliasStorage.listings)
+        assertNull(aliasStorage.childRef(aliasStorage.root, "data.txt"))
+    }
+
+    private fun step(options: ProcedureCopyChanges = ProcedureCopyChanges()) = ProcedureStep(
+        sources = listOf(ProcedureSource(ProcedureLocation(source))),
+        destination = ProcedureLocation(destination),
+        copyChanges = options,
+    )
+
+    private suspend fun preview(step: ProcedureStep) = checkNotNull(
+        ProcedurePreview(registry, copies = history).inspect(listOf(step), procedureId = "backup").single().copyChanges,
+    )
+
+    private suspend fun run(step: ProcedureStep, providers: ProviderRegistry = registry): ProcedureExecutionResult =
+        ProcedureExecution(ProcedurePlanner(providers, copyHistory = history), OperationEngine(providers))
+            .run(OperationRequest(type = OperationType.PROCEDURE, procedureId = "backup", steps = listOf(step)),
+                onStep = { _, _ -> }, onEvent = {})
+
+    private class History : CopyChangesHistory {
+        private val copies = mutableMapOf<CopyChangesScope, MutableMap<List<String>, ComparedCopy>>()
+        override suspend fun readCopies(scope: CopyChangesScope) = copies[scope].orEmpty()
+        override suspend fun rememberCopies(scope: CopyChangesScope, copies: List<ComparedCopy>) {
+            this.copies.getOrPut(scope, ::mutableMapOf).putAll(copies.associateBy { it.path })
+        }
+    }
+}

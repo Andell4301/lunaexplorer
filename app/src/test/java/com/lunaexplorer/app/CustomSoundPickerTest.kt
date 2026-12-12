@@ -62,6 +62,7 @@ class CustomSoundPickerTest {
             .putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM)
         ActivityScenario.launchActivityForResult<RingtonePickerActivity>(request).use { scenario ->
             compose.waitUntil(10_000) { compose.onAllNodesWithText("Browse files…").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Files chosen with Browse files may fail in apps that require system sounds.").assertExists()
             compose.onNodeWithText("Browse files…").performClick()
             scenario.onActivity { activity ->
                 val browse = requireNotNull(shadowOf(activity).nextStartedActivityForResult)

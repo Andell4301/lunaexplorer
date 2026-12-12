@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.ui
 
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.Rect
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
@@ -33,6 +34,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.ExpectedReplacement
+import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +46,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -65,7 +69,7 @@ private enum class PhotoAdjustment(val label: String, val range: ClosedFloatingP
 }
 
 private enum class PhotoTool(val label: String) {
-    TRANSFORM("Transform"), ADJUST("Adjust"), DRAW("Draw"),
+    TRANSFORM("Transform"), ADJUST("Adjust"), DRAW("Draw"), TEXT("Text"),
 }
 
 private data class PhotoSave(val operationId: String, val edits: PhotoEdits)
@@ -83,7 +87,12 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
     var tool by remember { mutableStateOf(PhotoTool.TRANSFORM) }
     var adjustment by remember { mutableStateOf(PhotoAdjustment.BRIGHTNESS) }
     var brush by remember { mutableStateOf(PhotoBrush()) }
+    var selectedTextId by remember { mutableStateOf<Int?>(null) }
+    var nextTextId by remember { mutableIntStateOf(0) }
+    var textDraft by remember { mutableStateOf<PhotoText?>(null) }
+    var visibleTextAnchor by remember { mutableStateOf<Offset?>(null) }
     var source by remember { mutableStateOf<PhotoSource?>(null) }
+    var originalRevision by remember(entry.ref) { mutableStateOf<(suspend () -> ExpectedReplacement)?>(null) }
     var loadFailure by remember { mutableStateOf<String?>(null) }
     var discard by remember { mutableStateOf(false) }
     var showFormats by remember { mutableStateOf(false) }
@@ -108,6 +117,14 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
         cursor = history.lastIndex
     }
 
+    val selectedText = edits.texts.firstOrNull { it.id == selectedTextId } ?: edits.texts.lastOrNull()
+    fun applyText(text: PhotoText) {
+        val texts = edits.texts
+        val updated = if (texts.any { it.id == text.id }) texts.map { if (it.id == text.id) text else it } else texts + text
+        selectedTextId = text.id
+        apply(edits.copy(texts = updated))
+    }
+
     val close = {
         when {
             crop != null -> crop = null
@@ -116,18 +133,35 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
         }
     }
     BackHandler(onBack = close)
+    val originalFormat = when (entry.name.substringAfterLast('.', "").lowercase()) {
+        "jpg", "jpeg" -> PhotoFormat.JPEG
+        "png" -> PhotoFormat.PNG
+        else -> null
+    }
     LaunchedEffect(entry.ref) {
         var staged: File? = null
         var opened: PhotoSource? = null
         try {
             if (vaultId != null) {
                 val bytes = viewModel.files.readBytes(entry, MAX_PHOTO_BYTES, budgetNetwork = true).getOrThrow()
-                try { withContext(Dispatchers.Default) { opened = openPhotoSource(bytes, retainDetail = true) } }
+                try {
+                    withContext(Dispatchers.Default) {
+                        if (originalFormat != null) {
+                            val digest = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+                            val expected = ExpectedReplacement(entry.ref, entry.modified, entry.version, bytes.size.toLong(), digest)
+                            originalRevision = { expected }
+                        }
+                        opened = openPhotoSource(bytes, retainDetail = true)
+                    }
+                }
                 finally { if (opened?.holdsEncodedBytes != true) bytes.fill(0) }
             } else {
                 val file = viewModel.files.stagePhotoForEditor(entry).getOrThrow()
                 staged = file
                 withContext(Dispatchers.IO) { opened = openPhotoSource(file) }
+                originalRevision = if (originalFormat == null) null else ({
+                    viewModel.files.captureOriginalReplacement(entry, file::inputStream)
+                })
             }
             source = opened
             awaitCancellation()
@@ -170,7 +204,11 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
         when {
             photo != null -> PhotoPreview(photo, trial ?: edits, cropSelection, previewArea,
                 brush = brush.takeIf { tool == PhotoTool.DRAW && cropSelection == null },
-                onStroke = { apply(edits.copy(strokes = edits.strokes + it)) }) { crop = it }
+                onStroke = { apply(edits.copy(strokes = edits.strokes + it)) },
+                textToMove = selectedText.takeIf { tool == PhotoTool.TEXT && cropSelection == null },
+                onMoveText = { position -> selectedText?.let { applyText(it.copy(position = position)) } },
+                onVisibleCenter = if (tool == PhotoTool.TEXT) ({ visibleTextAnchor = it }) else null,
+                onCrop = { crop = it })
             else -> Box(previewArea, contentAlignment = Alignment.Center) {
                 val failure = loadFailure
                 if (failure == null) CircularProgressIndicator()
@@ -189,7 +227,11 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
                     } else {
                         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
                             PhotoTool.entries.forEachIndexed { index, option ->
-                                SegmentedButton(selected = tool == option, onClick = { trial = null; tool = option },
+                                SegmentedButton(selected = tool == option, onClick = {
+                                    trial = null
+                                    if (tool != option) visibleTextAnchor = null
+                                    tool = option
+                                },
                                     shape = SegmentedButtonDefaults.itemShape(index, PhotoTool.entries.size),
                                     label = { Text(option.label) })
                             }
@@ -225,11 +267,23 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
                             }
                             PhotoTool.DRAW -> PhotoDrawTools(brush, minOf(photo.size.width, photo.size.height), edits.strokes.isNotEmpty(),
                                 onBrush = { brush = it }, onClear = { apply(edits.copy(strokes = emptyList())) })
+                            PhotoTool.TEXT -> PhotoTextTools(edits.texts, selectedText,
+                                onSelect = { selectedTextId = it },
+                                onEdit = { current ->
+                                    textDraft = current ?: PhotoText(nextTextId++, "", visibleTextAnchor ?: photo.textAnchor(edits),
+                                        turns = edits.turns, mirrored = edits.mirrored)
+                                },
+                                onRemove = { id -> apply(edits.copy(texts = edits.texts.filterNot { it.id == id })) })
                         }
                     }
                 }
             }
         }
+    }
+    val draft = textDraft
+    if (draft != null && photo != null) {
+        PhotoTextDialog(draft, minOf(photo.size.width, photo.size.height), vaultId,
+            onApply = { applyText(it); textDraft = null }, onDismiss = { textDraft = null })
     }
     if (discard) {
         AlertDialog(onDismissRequest = { discard = false },
@@ -242,11 +296,9 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
     val output = format
     if (output != null && photo != null) {
         val name = entry.name.substringBeforeLast('.') + "-edited." + output.extension
-        SaveToFolderDialog(viewModel, name, browser.preferences.showHidden, browser.session.skipVaultTransferWarning,
-            onDismiss = { format = null }, failureMessage = "This image could not be saved",
-            sourceVault = vaultId) { folder, chosen, confirmed ->
+        suspend fun save(folder: NodeRef, chosen: String, confirmed: Boolean, expected: ExpectedReplacement? = null): String {
             val operationId = try {
-                viewModel.files.saveEditedPhoto(entry, folder, chosen, output.mimeType, confirmed) { stream, checkCancelled ->
+                viewModel.files.saveEditedPhoto(entry, folder, chosen, output.mimeType, confirmed, expected) { stream, checkCancelled ->
                     photo.encode(edits, output, stream, checkCancelled)
                 }
             } catch (_: OutOfMemoryError) {
@@ -254,15 +306,24 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
                 throw IOException("This image is too large to save")
             }
             saving = PhotoSave(operationId, edits)
-            operationId
+            return operationId
+        }
+        val overwrite = originalRevision?.takeIf { output == originalFormat }?.let { revision ->
+            DestinationOverwrite(entry, revision) { folder, expected -> save(folder, entry.name, confirmed = false, expected = expected) }
+        }
+        SaveToFolderDialog(viewModel, name, browser.preferences.showHidden, browser.session.skipVaultTransferWarning,
+            onDismiss = { format = null }, failureMessage = "This image could not be saved", sourceVault = vaultId,
+            sourceRefs = listOf(entry.ref), overwrite = overwrite) { folder, chosen, confirmed ->
+            save(folder, chosen, confirmed)
         }
     }
 }
 
 @Composable
 private fun PhotoPreview(source: PhotoSource, edits: PhotoEdits, crop: PhotoCrop?, modifier: Modifier,
-    brush: PhotoBrush?, onStroke: (PhotoStroke) -> Unit, onCrop: (PhotoCrop) -> Unit) {
-    val displayedEdits = edits.copy(crop = if (crop == null) edits.crop else PhotoCrop.Full, strokes = emptyList())
+    brush: PhotoBrush?, onStroke: (PhotoStroke) -> Unit, textToMove: PhotoText?, onMoveText: (Offset) -> Unit,
+    onVisibleCenter: ((Offset) -> Unit)?, onCrop: (PhotoCrop) -> Unit) {
+    val displayedEdits = edits.copy(crop = if (crop == null) edits.crop else PhotoCrop.Full, strokes = emptyList(), texts = emptyList())
     var preview by remember(source) { mutableStateOf<PhotoPreviewFrame?>(null) }
     var failed by remember(source) { mutableStateOf(false) }
     LaunchedEffect(source, displayedEdits) {
@@ -292,16 +353,37 @@ private fun PhotoPreview(source: PhotoSource, edits: PhotoEdits, crop: PhotoCrop
                 }
             }
             val subject = remember(source, frame.edits.turns, frame.edits.mirrored, frame.edits.crop, crop != null) { Any() }
-            ZoomableImage(picture, "Photo preview", subject, detail = detail, panWithOneFinger = crop == null && brush == null,
+            val hasMarkup = brush != null || edits.strokes.isNotEmpty() || edits.texts.isNotEmpty()
+            ZoomableImage(picture, "Photo preview", subject, detail = detail,
+                panWithOneFinger = crop == null && brush == null && textToMove == null,
                 showZoomControls = crop == null,
-                overlay = if (frame.edits == displayedEdits && (crop != null || brush != null || edits.strokes.isNotEmpty())) { viewport ->
-                    if (brush != null || edits.strokes.isNotEmpty()) {
-                        PhotoDrawingLayer(viewport, source.size, detail.size, displayedEdits, edits.strokes, brush, onStroke)
+                overlay = if (frame.edits == displayedEdits && (crop != null || hasMarkup || onVisibleCenter != null)) { viewport ->
+                    if (onVisibleCenter != null && !viewport.image.isEmpty) {
+                        val image = viewport.image
+                        val x = (maxOf(image.left, 0f) + minOf(image.right, viewport.bounds.width.toFloat())) * .5f
+                        val y = (maxOf(image.top, 0f) + minOf(image.bottom, viewport.bounds.height.toFloat())) * .5f
+                        SideEffect {
+                            onVisibleCenter(source.textAnchor(displayedEdits,
+                                Offset((x - image.left) / image.width, (y - image.top) / image.height)))
+                        }
+                    }
+                    if (hasMarkup) {
+                        PhotoDrawingLayer(viewport, source.size, detail.size, displayedEdits, edits.strokes, brush, onStroke,
+                            texts = edits.texts, textToMove = textToMove, onMoveText = onMoveText)
                     }
                     if (crop != null) CropHandles(crop, viewport, detail.size, onCrop)
                 } else null)
         }
     }
+}
+
+private fun PhotoSource.textAnchor(edits: PhotoEdits, point: Offset = Offset(.5f, .5f)): Offset {
+    val output = displaySize(edits)
+    val anchor = floatArrayOf(point.x * output.width, point.y * output.height)
+    val inverse = Matrix()
+    check(photoDrawingTransform(size, edits).invert(inverse))
+    inverse.mapPoints(anchor)
+    return Offset((anchor[0] / size.width).coerceIn(0f, 1f), (anchor[1] / size.height).coerceIn(0f, 1f))
 }
 
 @Composable

@@ -42,6 +42,7 @@ internal fun PathBar(
     onSystemBrowser: () -> Unit,
     onBack: (() -> Unit)? = null,
     selectionMenu: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
+    pickingFiles: Boolean = false,
 ) {
     var vaultFolder by remember { mutableStateOf<Pair<Entry, Boolean>?>(null) }
     vaultFolder?.let { (entry, cryptomator) ->
@@ -49,6 +50,8 @@ internal fun PathBar(
     }
     var configId by remember { mutableStateOf<String?>(null) }
     configId?.let { VaultConfigDialog(it, viewModel) { configId = null } }
+    var detailsId by remember { mutableStateOf<String?>(null) }
+    detailsId?.let { LunaCryptVaultDetailsDialog(it, viewModel) { detailsId = null } }
     var thumbnailVault by remember { mutableStateOf<String?>(null) }
     thumbnailVault?.let { VaultThumbnailDialog(it, viewModel) { thumbnailVault = null } }
     val tab = state.tab
@@ -82,7 +85,7 @@ internal fun PathBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (!wide) {
-                BadgedBox(badge = { if (state.activeOperations > 0) Badge { Text(state.activeOperations.toString()) } }) {
+                BadgedBox(badge = { if (!pickingFiles && state.activeOperations > 0) Badge { Text(state.activeOperations.toString()) } }) {
                     ToolIcon(Icons.Outlined.Menu, "Locations", onClick = onMenu)
                 }
             }
@@ -130,7 +133,7 @@ internal fun PathBar(
                 }
             }
 
-            if (state.screen == Screen.BROWSER && virtual == null && state.entries.isNotEmpty() && !state.loading) {
+            if (!pickingFiles && state.screen == Screen.BROWSER && virtual == null && state.entries.isNotEmpty() && !state.loading) {
                 Text(state.entries.size.toString(), Modifier.padding(horizontal = 6.dp),
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -140,21 +143,21 @@ internal fun PathBar(
                 FastDropdownMenu(expanded = pathMenu, onDismissRequest = { pathMenu = false }) {
                     val copy = rememberCopyText()
                     val shown = state.directoryPath ?: crumbs.joinToString("/") { it.name }
-                    DropdownMenuItem(text = { Text("Copy path") },
+                    if (!pickingFiles) DropdownMenuItem(text = { Text("Copy path") },
                         leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
                         onClick = { pathMenu = false; copy(shown) })
                     DropdownMenuItem(text = { Text("Go to path") },
                         leadingIcon = { Icon(Icons.Outlined.Edit, null) },
                         onClick = { pathMenu = false; onGoToPath() })
-                    DropdownMenuItem(text = { Text("Bookmark a path…") },
+                    if (!pickingFiles) DropdownMenuItem(text = { Text("Bookmark a path") },
                         leadingIcon = { Icon(Icons.Outlined.BookmarkAdd, null) },
                         onClick = { pathMenu = false; onAddBookmarkPath() })
-                    if (viewModel.canPinShortcut()) {
+                    if (!pickingFiles && viewModel.canPinShortcut()) {
                         DropdownMenuItem(text = { Text("Pin a path to home screen") },
                             leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
                             onClick = { pathMenu = false; onPinPath() })
                     }
-                    if (state.directory != null) DropdownMenuItem(text = { Text("Properties") },
+                    if (!pickingFiles && state.directory != null) DropdownMenuItem(text = { Text("Properties") },
                         leadingIcon = { Icon(Icons.Outlined.Info, null) },
                         onClick = { pathMenu = false; onProperties() })
                 }
@@ -164,7 +167,7 @@ internal fun PathBar(
                 Screen.HOME -> state.roots.any { !it.hidden }
                 else -> false
             }
-            if (state.screen == Screen.HOME) {
+            if (!pickingFiles && state.screen == Screen.HOME) {
                 ToolIcon(Icons.Outlined.Tune, "Customize Home screen") { viewModel.showOverlay(Overlay.HomeSettings) }
             }
             if (virtual != null) {
@@ -190,7 +193,8 @@ internal fun PathBar(
                         if (selection.isNotEmpty()) {
                             selectionMenu?.invoke(dismiss)
                         } else {
-                            val configured = state.preferences.explorerMenus.actions(ExplorerSurface.LOCATION_MENU)
+                            val menuActions = state.preferences.explorerMenus.actions(ExplorerSurface.LOCATION_MENU)
+                            val configured = if (!pickingFiles) menuActions else menuActions.filter { it in filePickerPathActions }
                             val directory = state.directory.takeIf { folder && it?.ref == volume }
                             val vaultBookmark = volume?.takeIf { it.isVaultEntry }?.let(viewModel.bookmarks::vaultProposal)
                             val path = state.directoryPath
@@ -244,6 +248,11 @@ internal fun PathBar(
                                             viewModel.showOverlay(Overlay.CompareFolders(directory.ref, title))
                                         })
                                     }
+                                    if (viewModel.supportsVersionHistory(directory)) {
+                                        add(PathMenuAction(ExplorerAction.RECOVER_HIDDEN_FILES) {
+                                            viewModel.showOverlay(Overlay.VersionHistory(directory.ref, directory.name, hiddenFiles = true))
+                                        })
+                                    }
                                     if (vault == null && path != null) add(PathMenuAction(ExplorerAction.SYSTEM_FILES, onClick = onSystemBrowser))
                                     if (viewModel.canOpenTerminalHere()) add(PathMenuAction(ExplorerAction.TERMINAL_HERE) {
                                         viewModel.showOverlay(Overlay.Terminal(directory.ref, state.selectedEntries))
@@ -257,7 +266,9 @@ internal fun PathBar(
                                 val allowed = vault.provider in exceptions
                                 buildList {
                                     add(PathMenuAction(ExplorerAction.VAULT_THUMBNAILS) { thumbnailVault = vault.provider })
-                                    if (viewModel.fileVaultConfigName(vault.provider) != null) {
+                                    if (viewModel.hasLunaCryptDetails(vault.provider)) {
+                                        add(PathMenuAction(ExplorerAction.VAULT_CONFIG, label = "Vault details") { detailsId = vault.provider })
+                                    } else if (viewModel.fileVaultConfigName(vault.provider) != null) {
                                         add(PathMenuAction(ExplorerAction.VAULT_CONFIG) { configId = vault.provider })
                                     }
                                     if (state.preferences.blockVaultScreenshots) add(PathMenuAction(ExplorerAction.VAULT_SCREENSHOTS,
@@ -273,22 +284,22 @@ internal fun PathBar(
                                     value = viewModel.fileVaultAction(directory.ref)
                                 }
                                 buildList {
-                                    if (action == FileVaultAction.CREATE || action == FileVaultAction.UNLOCK) {
+                                    if ((!pickingFiles && action == FileVaultAction.CREATE) || action == FileVaultAction.UNLOCK) {
                                         add(PathMenuAction(ExplorerAction.GOCRYPTFS_VAULT) { vaultFolder = directory to false })
                                     }
-                                    if (action == FileVaultAction.CREATE || action == FileVaultAction.CRYPTOMATOR_UNLOCK) {
+                                    if ((!pickingFiles && action == FileVaultAction.CREATE) || action == FileVaultAction.CRYPTOMATOR_UNLOCK) {
                                         add(PathMenuAction(ExplorerAction.CRYPTOMATOR_VAULT) { vaultFolder = directory to true })
                                     }
                                 }
                             } else emptyList()
-                            if (virtual != null) {
+                            if (!pickingFiles && virtual != null) {
                                 state.virtualFolders.folders.firstOrNull { it.id == virtual.id }?.let {
                                     VirtualFolderActions(it, viewModel, dismiss)
                                     HorizontalDivider()
                                 }
                             }
                             PathMenuGroups(listOf(create, listing, navigation, tools, vaultActions), configured, dismiss,
-                                showEmpty = virtual == null)
+                                showEmpty = pickingFiles || virtual == null)
                         }
                     }
                 }
@@ -297,6 +308,11 @@ internal fun PathBar(
         if (vault != null) VaultScreenshotStatus(vault.provider, Modifier.fillMaxWidth())
     }
 }
+
+private val filePickerPathActions = setOf(
+    ExplorerAction.FILTER, ExplorerAction.VIEW_SORT, ExplorerAction.HIDDEN_FILES, ExplorerAction.REFRESH,
+    ExplorerAction.FORWARD, ExplorerAction.NEW_TAB, ExplorerAction.GOCRYPTFS_VAULT, ExplorerAction.CRYPTOMATOR_VAULT,
+)
 
 private data class PathMenuAction(
     val id: ExplorerAction,
@@ -323,7 +339,7 @@ private fun PathMenuGroups(groups: List<List<PathMenuAction>>, configured: List<
 }
 
 @Composable
-internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel) {
+internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel, pickingFiles: Boolean = false) {
     val screenshots = LocalVaultScreenshots.current
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -335,7 +351,7 @@ internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel) {
                         virtual?.let { screenshots.virtualTitle(it, active && (state.view as? View.VirtualFolder)?.id == it.id) }
                             ?: screenshots.concealedTitle(tab.location, state.roots) ?: tab.location.title
                     }
-                    val droppable = tab.screen == Screen.BROWSER && tab.virtualFolderId == null
+                    val droppable = !pickingFiles && tab.screen == Screen.BROWSER && tab.virtualFolderId == null
                     var hovered by remember(tab.id) { mutableStateOf(false) }
                     val target = rememberDropTarget(onHover = { hovered = it }) { items ->
                         viewModel.dropOnto(items, tab.location.ref, tab.location.title)

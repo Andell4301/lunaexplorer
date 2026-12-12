@@ -3,6 +3,7 @@
 package com.lunaexplorer.app.ui
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
@@ -55,6 +56,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.IntSize
@@ -124,17 +126,44 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
         return
     }
 
+    val vault = if (entry.ref.isVaultEntry) {
+        val app = LocalContext.current.applicationContext
+        val scope = rememberCoroutineScope()
+        val loader = remember(entry.ref, scope) {
+            VaultImagePreloader(siblings, viewModel, scope, app.getSystemService(ActivityManager::class.java))
+        }
+        val unlocked by viewModel.unlockedFileVaults.collectAsState()
+        val visible = LocalVaultThumbnailsVisible.current && entry.ref.provider in unlocked &&
+            framesOf == null && textPage == null
+        SideEffect { loader.setEnabled(visible) }
+        DisposableEffect(loader) {
+            app.registerComponentCallbacks(loader)
+            onDispose { app.unregisterComponentCallbacks(loader); loader.clear() }
+        }
+        LaunchedEffect(loader, pager) { snapshotFlow { pager.targetPage }.collect(loader::swipingTo) }
+        loader
+    } else null
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         HorizontalPager(
             state = pager,
             modifier = Modifier.fillMaxSize().then(if (pageScale <= FITTED) Modifier.fastScroll(pager) else Modifier)
                 .then(if (framesOf != null || textPage != null) Modifier.clearAndSetSemantics {} else Modifier),
             userScrollEnabled = pageScale <= FITTED && textPage == null,
-            beyondViewportPageCount = 1,
+            beyondViewportPageCount = if (vault == null) 1 else 0,
         ) { page ->
+            if (vault != null && page != pager.settledPage) {
+                val preview = vault.previewFor(siblings[page].ref)
+                if (preview != null && pager.isScrollInProgress) {
+                    Image(preview.asImageBitmap(), siblings[page].name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                } else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                return@HorizontalPager
+            }
             ImagePage(
                 entry = siblings[page],
                 viewModel = viewModel,
+                vault = vault,
+                page = page,
                 isCurrent = page == pager.currentPage && framesOf == null,
                 onScaleChanged = { if (page == pager.currentPage) pageScale = it },
                 onFrames = { bytes -> if (bytes != null) animated[siblings[page].ref] = bytes else animated -= siblings[page].ref },
@@ -199,6 +228,8 @@ internal fun SystemBars(shown: Boolean) {
 private fun ImagePage(
     entry: Entry,
     viewModel: BrowserViewModel,
+    vault: VaultImagePreloader?,
+    page: Int,
     isCurrent: Boolean,
     onScaleChanged: (Float) -> Unit,
     onFrames: (ByteArray?) -> Unit,
@@ -218,6 +249,10 @@ private fun ImagePage(
         val moving = animation as? Animatable
         if (moving != null) { if (isCurrent) moving.start() else moving.stop() }
         onDispose { moving?.stop() }
+    }
+    DisposableEffect(image) {
+        val painter = image as? DrawablePainter
+        onDispose { painter?.dispose() }
     }
     DisposableEffect(entry.ref) { onDispose { onFrames(null); onEditable(false); onTextPicture(null) } }
 
@@ -246,8 +281,17 @@ private fun ImagePage(
         }
         var detail: PhotoSource? = null
         var vaultBytes: ByteArray? = null
+        var hasFrames = false
+        // A cancelled network read may still be finishing on the IO dispatcher.
+        vault?.foreground?.lock()
         try {
-            viewModel.files.readBytes(entry, limit = if (svg) MAX_SVG_BYTES.toLong() else MAX_PHOTO_BYTES,
+            val cached = vault?.select(page)
+            if (cached != null) {
+                detail = cached.takeIf { it.holdsEncodedBytes }
+                image = BitmapPainter(cached.preview.asImageBitmap())
+                onTextPicture(ImageTextPicture(cached.preview, detail))
+                onEditable(true)
+            } else viewModel.files.readBytes(entry, limit = if (svg) MAX_SVG_BYTES.toLong() else MAX_PHOTO_BYTES,
                 budgetNetwork = svg).fold(
                 onSuccess = { bytes ->
                     if (entry.ref.isVaultEntry) vaultBytes = bytes
@@ -308,11 +352,24 @@ private fun ImagePage(
                     val frames = withContext(Dispatchers.Default) {
                         if (gif) runCatching { Gif.frameCount(bytes) }.getOrDefault(0) else 0
                     }
-                    if (frames > 1) onFrames(bytes)
+                    if (frames > 1) {
+                        hasFrames = true
+                        onFrames(bytes)
+                    }
                 },
                 onFailure = { failure = it.message ?: "This image could not be read" },
             )
             if (entry.ref.isVaultEntry) {
+                if (detail == null && animation == null && !hasFrames) {
+                    withContext(Dispatchers.Default) { vaultBytes?.fill(0) }
+                    vaultBytes = null
+                }
+                if (image != null) {
+                    val active = (image as? BitmapPainter)?.intrinsicSize
+                    val bytes = if (active == null) (vaultBytes?.size ?: 0).toLong()
+                        else active.width.toLong() * active.height.toLong() * 4L
+                    vault?.afterDisplay(bytes, photoPreviewPixels)
+                }
                 viewModel.awaitViewerClose(entry.ref)
                 (animation as? Animatable)?.stop()
                 image = null
@@ -321,10 +378,15 @@ private fun ImagePage(
                 onEditable(false)
                 onTextPicture(null)
             } else if (detail != null) awaitCancellation()
+        } catch (_: OutOfMemoryError) {
+            ensureActive()
+            failure = "This image is too large to preview"
         } finally {
-            withContext(NonCancellable + Dispatchers.IO) {
-                try { detail?.close() } finally { vaultBytes?.fill(0) }
-            }
+            try {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    try { detail?.close() } finally { vaultBytes?.fill(0) }
+                }
+            } finally { vault?.foreground?.unlock() }
         }
     }
 
@@ -574,6 +636,11 @@ private class DrawablePainter(private val drawable: Drawable) : Painter() {
     override val intrinsicSize: Size
         get() = if (drawable.intrinsicWidth <= 0 || drawable.intrinsicHeight <= 0) Size.Unspecified
         else Size(drawable.intrinsicWidth.toFloat(), drawable.intrinsicHeight.toFloat())
+
+    fun dispose() {
+        drawable.callback = null
+        handler.removeCallbacksAndMessages(drawable)
+    }
 
     override fun DrawScope.onDraw() {
         drawIntoCanvas { canvas ->

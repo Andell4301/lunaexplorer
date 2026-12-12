@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
@@ -35,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
@@ -49,7 +51,14 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
 
-internal data class PhotoBrush(val color: Int = -1, val width: Float = .025f)
+internal data class PhotoBrush(
+    val color: Int = -1,
+    val width: Float = .025f,
+    val erase: Boolean = false,
+    val eraseWidth: Float = .06f,
+) {
+    val activeWidth: Float get() = if (erase) eraseWidth else width
+}
 
 private val brushColors = listOf(
     "White" to -1, "Black" to 0xff000000.toInt(), "Red" to 0xffff0000.toInt(),
@@ -59,11 +68,19 @@ private val brushColors = listOf(
 @Composable
 internal fun PhotoDrawTools(brush: PhotoBrush, shortSide: Int, hasDrawing: Boolean,
     onBrush: (PhotoBrush) -> Unit, onClear: () -> Unit) {
-    val diameter = (brush.width * shortSide).coerceAtLeast(1f)
+    val diameter = (brush.activeWidth * shortSide).coerceAtLeast(1f)
+    val widthLabel = if (brush.erase) "Eraser size" else "Brush size"
+    val maxWidth = if (brush.erase) .25f else .1f
     val sizeLabel = "${diameter.roundToInt()} px"
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup(),
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            FilterChip(selected = !brush.erase, onClick = { onBrush(brush.copy(erase = false)) }, label = { Text("Brush") })
+            FilterChip(selected = brush.erase, onClick = { onBrush(brush.copy(erase = true)) }, label = { Text("Eraser") })
+            TextButton(onClick = onClear, enabled = hasDrawing) { Text("Clear drawing") }
+        }
+        if (!brush.erase) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(),
                 verticalAlignment = Alignment.CenterVertically) {
                 for ((name, value) in brushColors) {
                     val selected = brush.color == value
@@ -76,15 +93,16 @@ internal fun PhotoDrawTools(brush: PhotoBrush, shortSide: Int, hasDrawing: Boole
                     }
                 }
             }
-            TextButton(onClick = onClear, enabled = hasDrawing) { Text("Clear drawing") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Brush size", style = MaterialTheme.typography.labelMedium)
-            Slider(ln(diameter), { onBrush(brush.copy(width = exp(it) / shortSide)) }, modifier = Modifier.weight(1f)
-                .semantics {
-                    contentDescription = "Brush size"
-                    stateDescription = sizeLabel
-                }, valueRange = 0f..ln(maxOf(2f, shortSide * .1f)))
+            Text(widthLabel, style = MaterialTheme.typography.labelMedium)
+            Slider(ln(diameter), {
+                val width = exp(it) / shortSide
+                onBrush(if (brush.erase) brush.copy(eraseWidth = width) else brush.copy(width = width))
+            }, modifier = Modifier.weight(1f).semantics {
+                contentDescription = widthLabel
+                stateDescription = sizeLabel
+            }, valueRange = 0f..ln(maxOf(2f, shortSide * maxWidth)))
             Text(sizeLabel, style = MaterialTheme.typography.labelMedium)
         }
     }
@@ -92,9 +110,10 @@ internal fun PhotoDrawTools(brush: PhotoBrush, shortSide: Int, hasDrawing: Boole
 
 @Composable
 internal fun PhotoDrawingLayer(viewport: ZoomImageViewport, sourceSize: Size, displaySize: IntSize,
-    edits: PhotoEdits, strokes: List<PhotoStroke>, brush: PhotoBrush?, onStroke: (PhotoStroke) -> Unit) {
+    edits: PhotoEdits, strokes: List<PhotoStroke>, brush: PhotoBrush?, onStroke: (PhotoStroke) -> Unit,
+    texts: List<PhotoText> = emptyList(), textToMove: PhotoText? = null, onMoveText: (Offset) -> Unit = {}) {
     val bounds = viewport.image
-    val position = remember(sourceSize, displaySize, edits, bounds) {
+    val position = remember(sourceSize, displaySize, edits.turns, edits.mirrored, edits.crop, bounds) {
         photoDrawingTransform(sourceSize, edits).apply {
             postScale(bounds.width / displaySize.width, bounds.height / displaySize.height)
             postTranslate(bounds.left, bounds.top)
@@ -102,20 +121,29 @@ internal fun PhotoDrawingLayer(viewport: ZoomImageViewport, sourceSize: Size, di
     }
     val livePoints = remember { mutableStateListOf<Offset>() }
     var liveBrush by remember { mutableStateOf<PhotoBrush?>(null) }
+    var liveTextPosition by remember { mutableStateOf<Offset?>(null) }
     val currentBounds by rememberUpdatedState(bounds)
     val currentPosition by rememberUpdatedState(position)
     val currentBrush by rememberUpdatedState(brush)
+    val currentText by rememberUpdatedState(textToMove)
+    val hasInk by rememberUpdatedState(strokes.any { !it.erase })
     val commit by rememberUpdatedState(onStroke)
+    val moveText by rememberUpdatedState(onMoveText)
 
-    val drawInput = if (brush == null) Modifier else Modifier.pointerInput(sourceSize, edits.turns, edits.mirrored, edits.crop) {
+    val drawInput = if (brush == null && textToMove == null) Modifier else Modifier.pointerInput(
+        sourceSize, edits.turns, edits.mirrored, edits.crop, brush != null, textToMove?.id,
+    ) {
         awaitEachGesture {
             val down = awaitFirstDown()
             val window = currentBounds
-            val selected = currentBrush ?: return@awaitEachGesture
-            val tool = selected.copy(width = selected.width.coerceAtLeast(1f / minOf(sourceSize.width, sourceSize.height)))
+            val tool = currentBrush
+            val moving = currentText.takeIf { tool == null }
+            if (tool == null && moving == null) return@awaitEachGesture
+            if (tool?.erase == true && !hasInk) return@awaitEachGesture
             if (window.isEmpty || !window.contains(down.position)) return@awaitEachGesture
             val inverse = Matrix()
-            if (!currentPosition.invert(inverse)) return@awaitEachGesture
+            val transform = currentPosition
+            if (!transform.invert(inverse)) return@awaitEachGesture
             val point = FloatArray(2)
             fun map(position: Offset): Offset {
                 point[0] = position.x.coerceIn(window.left, window.right)
@@ -126,7 +154,10 @@ internal fun PhotoDrawingLayer(viewport: ZoomImageViewport, sourceSize: Size, di
             }
             down.consume()
             liveBrush = tool
-            livePoints.add(map(down.position))
+            val anchor = moving?.let { transform.photoPoint(sourceSize, it.position) }
+            val touchSlop = viewConfiguration.touchSlop
+            var draggingText = false
+            if (moving == null) livePoints.add(map(down.position))
             var last = down.position
             try {
                 while (true) {
@@ -136,18 +167,34 @@ internal fun PhotoDrawingLayer(viewport: ZoomImageViewport, sourceSize: Size, di
                     if (change.isConsumed) break
                     change.consume()
                     if (!change.pressed || (change.position - last).getDistanceSquared() >= 1f) {
-                        val next = map(change.position)
-                        if (next != livePoints.last()) livePoints.add(next)
+                        if (moving != null && anchor != null) {
+                            val delta = change.position - down.position
+                            draggingText = draggingText || delta.getDistanceSquared() >= touchSlop * touchSlop
+                            liveTextPosition = when {
+                                draggingText -> map(anchor + delta)
+                                change.pressed -> null
+                                (change.position - anchor).getDistanceSquared() < 1f -> moving.position
+                                else -> map(change.position)
+                            }
+                        } else {
+                            val next = map(change.position)
+                            if (next != livePoints.last()) livePoints.add(next)
+                        }
                         last = change.position
                     }
                     if (!change.pressed) {
-                        commit(PhotoStroke(livePoints.toList(), tool.width, tool.color))
+                        if (tool != null) {
+                            commit(tool.stroke(livePoints.toList(), sourceSize))
+                        } else {
+                            liveTextPosition?.let(moveText)
+                        }
                         break
                     }
                 }
             } finally {
                 livePoints.clear()
                 liveBrush = null
+                liveTextPosition = null
             }
         }
     }
@@ -155,14 +202,30 @@ internal fun PhotoDrawingLayer(viewport: ZoomImageViewport, sourceSize: Size, di
     Canvas(Modifier.fillMaxSize().then(drawInput)) {
         if (bounds.isEmpty) return@Canvas
         clipRect(bounds.left, bounds.top, bounds.right, bounds.bottom) {
+            val activePosition = liveTextPosition
+            val movingId = textToMove?.id
+            val visibleTexts = if (activePosition == null || movingId == null) texts
+                else texts.map { if (it.id == movingId) it.copy(position = activePosition) else it }
             drawIntoCanvas { canvas ->
-                drawPhotoStrokes(canvas.nativeCanvas, sourceSize, position, strokes)
-                val tool = liveBrush
-                if (tool != null && livePoints.isNotEmpty()) {
-                    val stroke = PhotoStroke(livePoints, tool.width, tool.color)
-                    drawPhotoStrokes(canvas.nativeCanvas, sourceSize, position, listOf(stroke))
-                }
+                val liveStroke = liveBrush?.takeIf { livePoints.isNotEmpty() }?.stroke(livePoints, sourceSize)
+                drawPhotoStrokes(canvas.nativeCanvas, sourceSize, position, if (liveStroke == null) strokes else strokes + liveStroke)
+                drawPhotoText(canvas.nativeCanvas, sourceSize, position, visibleTexts)
+            }
+            if (textToMove != null) {
+                val anchor = position.photoPoint(sourceSize, activePosition ?: textToMove.position)
+                val radius = 7.dp.toPx()
+                drawCircle(Color.Black, radius, anchor, style = Stroke(3.dp.toPx()))
+                drawCircle(Color.White, radius, anchor, style = Stroke(1.dp.toPx()))
             }
         }
     }
+}
+
+private fun PhotoBrush.stroke(points: List<Offset>, sourceSize: Size): PhotoStroke =
+    PhotoStroke(points, activeWidth.coerceAtLeast(1f / minOf(sourceSize.width, sourceSize.height)), color, erase)
+
+private fun Matrix.photoPoint(size: Size, point: Offset): Offset {
+    val coordinates = floatArrayOf(point.x * size.width, point.y * size.height)
+    mapPoints(coordinates)
+    return Offset(coordinates[0], coordinates[1])
 }

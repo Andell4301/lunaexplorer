@@ -7,6 +7,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material3.*
@@ -21,12 +22,16 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.hasDeviceScreenLock
+import com.lunaexplorer.app.model.BookmarkList
 import com.lunaexplorer.app.model.BrowserState
+import com.lunaexplorer.app.model.OPERATION_HISTORY_LIMIT_RANGE
+import com.lunaexplorer.app.model.OverwriteDeleteDefault
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.ServedFolder
 import com.lunaexplorer.app.model.SubtitleAppearance
 import com.lunaexplorer.app.model.VideoExitBehavior
+import com.lunaexplorer.app.model.canFavoriteForSaving
 import com.lunaexplorer.app.storage.LunaDocumentsProvider
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import java.text.SimpleDateFormat
@@ -249,7 +254,8 @@ private fun LargeDeleteField(saved: Int, onSave: (Int) -> Unit) {
 }
 
 @Composable
-internal fun OpenWithLunaSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
+internal fun OpenWithLunaSettings(state: BrowserState, bookmarks: Bookmarks, onChange: (Preferences) -> Unit) {
+    val preferences = state.preferences
     SwitchRow("Save with Luna", preferences.offerSaveFiles) { onChange(preferences.copy(offerSaveFiles = it)) }
     SwitchRow("Sound picker", preferences.offerSoundPicker) { onChange(preferences.copy(offerSoundPicker = it)) }
     SettingsSectionHeading("File types")
@@ -258,6 +264,17 @@ internal fun OpenWithLunaSettings(preferences: Preferences, onChange: (Preferenc
             onChange(preferences.copy(openWithLuna = if (on) preferences.openWithLuna + kind.key else preferences.openWithLuna - kind.key))
         }
     }
+    SettingsSectionHeading("Save with Luna favorites")
+    for (list in BookmarkList.entries) {
+        val folders = (if (list == BookmarkList.HOME) state.homeBookmarks else state.bookmarks)
+            .filter { it.canFavoriteForSaving }
+        if (folders.isEmpty()) continue
+        SettingsSectionHeading(list.label, divider = false)
+        for (bookmark in folders) {
+            SwitchRow(bookmark.title, bookmark.saveFavorite) { pinned -> bookmarks.favoriteForSaving(bookmark, list, pinned) }
+        }
+    }
+    if ((state.bookmarks + state.homeBookmarks).none { it.canFavoriteForSaving }) Text("No folder bookmarks")
 }
 
 @Composable
@@ -270,17 +287,129 @@ internal fun DebugLogSettings(recordingLog: Boolean, viewModel: BrowserViewModel
 @Composable
 internal fun AdvancedSettings(preferences: Preferences, onChange: (Preferences) -> Unit, onMessage: (String) -> Unit) {
     val context = LocalContext.current
+    SettingsSectionHeading("Security", divider = false)
     SwitchRow("App screen lock", preferences.appScreenLock, "Other apps can still access files. Use encrypted vaults to protect files.") { enabled ->
         if (enabled && !hasDeviceScreenLock(context)) onMessage("Set a device screen lock first")
         else onChange(preferences.copy(appScreenLock = enabled))
     }
+    Spacer(Modifier.height(12.dp))
+    AppLockTimeout(preferences.appScreenLockTimeoutSeconds) { seconds ->
+        onChange(preferences.copy(appScreenLockTimeoutSeconds = seconds))
+    }
+    SettingsSectionHeading("Playback")
     SwitchRow("Allow background playback while Luna is locked", preferences.playbackWhileAppLocked,
-        "Regardless of this setting, vault audio still stops when the vault locks.") {
+        "Vault playback stops when the vault locks.") {
         onChange(preferences.copy(playbackWhileAppLocked = it))
     }
+    Spacer(Modifier.height(8.dp))
+    SwitchRow("Allow picture in picture while Luna is locked", preferences.pipWhileAppLocked) {
+        onChange(preferences.copy(pipWhileAppLocked = it))
+    }
+    SettingsSectionHeading("Operations")
+    OperationHistoryLimit(preferences.operationHistoryLimit) { limit ->
+        onChange(preferences.copy(operationHistoryLimit = limit))
+    }
+    AdvancedMenu("Overwrite before deleting by default", preferences.overwriteDeleteDefault,
+        OverwriteDeleteDefault.entries, OverwriteDeleteDefault::label) {
+        onChange(preferences.copy(overwriteDeleteDefault = it))
+    }
+    SettingsSectionHeading("Startup")
     SwitchRow("Request updated emoji font on startup", preferences.requestEmojiFontOnStartup,
         "Sends the font name “emojicompat-emoji-font” to the device’s font provider.") {
         onChange(preferences.copy(requestEmojiFontOnStartup = it))
+    }
+}
+
+@Composable
+private fun AppLockTimeout(timeout: Int, onChange: (Int) -> Unit) {
+    val title = "App lock timeout"
+    Row(Modifier.fillMaxWidth().settingsSearchAnchor(title), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        if (timeout == 0) Text("Immediate", style = MaterialTheme.typography.bodyMedium)
+    }
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TimeoutField("Hours", timeout, timeout / 3600, 3600, onChange)
+        TimeoutField("Minutes", timeout, timeout / 60 % 60, 60, onChange)
+        TimeoutField("Seconds", timeout, timeout % 60, 1, onChange)
+    }
+}
+
+@Composable
+private fun RowScope.TimeoutField(label: String, timeout: Int, value: Int, unitSeconds: Int, onChange: (Int) -> Unit) {
+    val otherSeconds = timeout - value * unitSeconds
+    val maximum = minOf(if (unitSeconds == 3600) Int.MAX_VALUE else 59, (Int.MAX_VALUE - otherSeconds) / unitSeconds)
+    var typed by rememberSaveable(value) { mutableStateOf(if (value == 0) "" else value.toString()) }
+    fun parse(text: String) = if (text.isEmpty()) 0 else text.toIntOrNull()?.takeIf { it in 0..maximum }
+    val invalid = parse(typed) == null
+    OutlinedTextField(
+        value = typed,
+        onValueChange = { text ->
+            typed = text
+            parse(text)?.takeIf { it != value }?.let { onChange(otherSeconds + it * unitSeconds) }
+        },
+        modifier = Modifier.weight(1f),
+        label = { Text(label) },
+        placeholder = { Text("0") },
+        singleLine = true,
+        isError = invalid,
+        supportingText = if (invalid) { { Text("0–$maximum") } } else null,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+    )
+}
+
+@Composable
+private fun <T> AdvancedMenu(title: String, selected: T, options: List<T>, label: (T) -> String,
+    onCustom: (() -> Unit)? = null, onChange: (T) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth().settingsSearchAnchor(title)) {
+        Row(Modifier.fillMaxWidth().combinedClickable(role = Role.Button, onClick = { expanded = true })
+            .semantics { contentDescription = title }.padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                Text(label(selected), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+            }
+            Icon(Icons.Outlined.ArrowDropDown, null)
+        }
+        FastDropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            for (option in options) {
+                DropdownMenuItem(text = { Text(label(option)) }, onClick = {
+                    expanded = false
+                    onChange(option)
+                })
+            }
+            if (onCustom != null) DropdownMenuItem(text = { Text("Custom…") }, onClick = {
+                expanded = false
+                onCustom()
+            })
+        }
+    }
+}
+
+@Composable
+private fun OperationHistoryLimit(limit: Int?, onChange: (Int?) -> Unit) {
+    var custom by rememberSaveable(limit) { mutableStateOf<String?>(null) }
+    AdvancedMenu("Operation history limit", limit, listOf(null, 25, 50, 100, 250, 500),
+        label = { if (it == null) "Keep all" else "Keep latest $it" },
+        onCustom = { custom = limit?.toString().orEmpty() }) {
+        custom = null
+        onChange(it)
+    }
+    custom?.let { text ->
+        val range = OPERATION_HISTORY_LIMIT_RANGE
+        val count = text.toIntOrNull()?.takeIf { it in range }
+        OutlinedTextField(value = text, onValueChange = { custom = it },
+            modifier = Modifier.fillMaxWidth(), label = { Text("Entries") },
+            placeholder = { Text("${range.first}–${range.last}") },
+            singleLine = true, isError = text.isNotEmpty() && count == null,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(onClick = { custom = null }) { Text("Cancel") }
+            TextButton(enabled = count != null, onClick = {
+                custom = null
+                onChange(requireNotNull(count))
+            }) { Text("Apply") }
+        }
     }
 }
 

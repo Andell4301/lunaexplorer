@@ -2,6 +2,8 @@ package com.lunaexplorer.app.data
 
 import android.app.Application
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
 import androidx.test.core.app.ApplicationProvider
 import com.lunaexplorer.app.model.ProcedureSchedule
 import com.lunaexplorer.app.model.ProcedureScheduleKind
@@ -14,7 +16,15 @@ import com.lunaexplorer.core.ProcedureStep
 import com.lunaexplorer.core.ProcedureCondition
 import com.lunaexplorer.core.ProcedureConditionTest
 import com.lunaexplorer.core.ProcedureControl
+import com.lunaexplorer.core.MemoryStorageProvider
+import com.lunaexplorer.core.OperationEngine
+import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.ProcedureCopyChanges
+import com.lunaexplorer.core.ProcedureExecution
+import com.lunaexplorer.core.ProcedurePlanner
+import com.lunaexplorer.core.ProviderRegistry
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -139,5 +149,42 @@ class ProcedureStoreTest {
         store.dispatchDue(now.plusSeconds(60)) { _, at -> runs += at }
         assertEquals(listOf(now.toEpochMilli()), runs)
         assertFalse(store.hasScheduled())
+    }
+
+    @Test fun `an upgraded store keeps existing procedures and remembers verified backups across runs`() = runBlocking {
+        val legacy = StoredProcedure(name = "Legacy", steps = listOf(step))
+        store.close()
+        object : SQLiteOpenHelper(context, databaseName, null, 1) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL("CREATE TABLE procedures (id TEXT PRIMARY KEY, payload TEXT NOT NULL, next_run INTEGER)")
+            }
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = error("Unexpected upgrade")
+        }.use { old ->
+            old.writableDatabase.execSQL("INSERT INTO procedures(id,payload) VALUES(?,?)",
+                arrayOf(legacy.id, Json.encodeToString(legacy)))
+        }
+        reopen()
+        assertEquals(legacy, store.get(legacy.id))
+
+        val storage = MemoryStorageProvider("test")
+        val registry = ProviderRegistry(listOf(storage))
+        val source = storage.folder(storage.root, "Source")
+        val destination = storage.folder(storage.root, "Backup")
+        val file = storage.file(source, "data.txt", "original")
+        val backup = ProcedureStep(sources = listOf(ProcedureSource(ProcedureLocation(source))),
+            destination = ProcedureLocation(destination), copyChanges = ProcedureCopyChanges())
+        val procedure = StoredProcedure(name = "Backup", steps = listOf(backup))
+        store.save(procedure)
+
+        suspend fun run() = ProcedureExecution(ProcedurePlanner(registry, copyHistory = store), OperationEngine(registry))
+            .run(OperationRequest(type = OperationType.PROCEDURE, procedureId = procedure.id, steps = procedure.steps),
+                onStep = { _, _ -> }, onEvent = {})
+        assertTrue(run().successful)
+        store.replace(listOf(requireNotNull(store.get(legacy.id)), procedure.copy(name = "Renamed")))
+        reopen()
+        storage.setText(file, "changed")
+
+        assertTrue(run().successful)
+        assertEquals("changed", storage.text(requireNotNull(storage.childRef(destination, "data.txt"))))
     }
 }

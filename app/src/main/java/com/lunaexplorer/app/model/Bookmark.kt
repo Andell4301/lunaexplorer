@@ -16,6 +16,7 @@ data class Bookmark(
     val id: String = UUID.randomUUID().toString(),
     // Older vault bookmarks infer this from their original folder or connection label.
     val followVaultName: Boolean? = null,
+    val saveFavorite: Boolean = false,
 )
 
 @Serializable
@@ -71,3 +72,16 @@ enum class BookmarkList(val label: String) { SIDEBAR("Sidebar"), HOME("Home") }
 
 internal val Bookmark.inFileVault: Boolean get() =
     (destination as? Destination.Place)?.location?.crumbs?.any { it.ref.isVaultEntry } == true
+
+internal val Bookmark.canFavoriteForSaving: Boolean get() {
+    val place = destination as? Destination.Place ?: return false
+    return !place.file && !inFileVault && (!place.path.isNullOrEmpty() || place.location?.crumbs?.isNotEmpty() == true)
+}
+
+internal fun BrowserState.saveFavorites(): List<Bookmark> = buildList {
+    for (bookmark in bookmarks + homeBookmarks) {
+        if (bookmark.saveFavorite && bookmark.canFavoriteForSaving && none { it.destination.sameAs(bookmark.destination) }) {
+            add(bookmark)
+        }
+    }
+}

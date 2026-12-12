@@ -328,8 +328,6 @@ internal fun SelectionBar(
             }
         }
     }
-    dialogs.cleanShare?.let { ShareWithoutMetadataDialog(it, viewModel) { dialogs.cleanShare = null } }
-    dialogs.editingMetadata?.let { MediaMetadataDialog(it, viewModel) { dialogs.editingMetadata = null } }
     dialogs.mergingPdfs?.let { PdfMergeDialog(it, viewModel) { dialogs.mergingPdfs = null } }
 }
 

@@ -34,6 +34,7 @@ import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Digest
 import com.lunaexplorer.core.EditableTag
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.FileAnnotation
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.core.FolderTotals
@@ -56,6 +57,7 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
     var facts by remember(entries) { mutableStateOf<FileFacts?>(null) }
     var message by remember(entries) { mutableStateOf<String?>(null) }
     var editingMetadata by remember(entries) { mutableStateOf(false) }
+    var editingFileTags by remember(entries) { mutableStateOf(false) }
     var manifest by remember(entries) { mutableStateOf<Pair<NodeRef, Pair<Entry, String>?>?>(null) }
     var preparingManifest by remember(entries) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -69,6 +71,10 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
     LaunchedEffect(entries) {
         if (!measurable) return@LaunchedEffect
         try { viewModel.files.measure(entries.map { it.ref }).collect { totals = it } } finally { measuring = false }
+    }
+    if (editingFileTags) {
+        FileTagsDialog(entries, viewModel) { editingFileTags = false }
+        return
     }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false,
@@ -90,6 +96,9 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
                     }
                 }
                 Column(Modifier.weight(1f).fastVerticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
+                    if (entries.isNotEmpty() && entries.all { viewModel.fileAnnotations.canAnnotate(it.ref) }) {
+                        ItemAnnotations(entries, viewModel, onEditTags = { editingFileTags = true })
+                    }
                     if (single == null) {
                         SelectionFacts(entries, totals, measuring)
                     } else {
@@ -127,6 +136,82 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
     if (editingMetadata && single != null) MediaMetadataDialog(single, viewModel) { editingMetadata = false }
     manifest?.let { (base, destination) ->
         ChecksumManifestSave(entries, base, destination, viewModel) { manifest = null }
+    }
+}
+
+@Composable
+private fun ItemAnnotations(entries: List<Entry>, viewModel: BrowserViewModel, onEditTags: () -> Unit) {
+    val store = viewModel.fileAnnotations
+    val refs = remember(entries) { entries.map { it.ref }.distinct() }
+    val revision by store.revision.collectAsState()
+    var items by remember(refs) { mutableStateOf<Map<NodeRef, FileAnnotation>?>(null) }
+    var error by remember(refs) { mutableStateOf<String?>(null) }
+    LaunchedEffect(refs, revision) {
+        try {
+            items = store.get(refs)
+            error = null
+        } catch (_: Exception) {
+            ensureActive()
+            error = "Could not read file annotations"
+        }
+    }
+
+    Group("File tags")
+    val loaded = items
+    if (loaded != null) {
+        val tags = loaded.values.flatMap { it.tags }.distinct().sorted()
+        if (tags.isNotEmpty()) {
+            Text(tags.joinToString(", "), style = MaterialTheme.typography.bodyMedium,
+                maxLines = 4, overflow = TextOverflow.Ellipsis)
+        }
+    }
+    TextButton(onClick = onEditTags) { Text("Edit file tags") }
+    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+
+    val single = refs.singleOrNull()
+    if (single != null && loaded != null) {
+        Group("Comment")
+        ItemComment(single, loaded[single]?.comment) { comment -> store.setComment(single, comment) }
+    }
+}
+
+@Composable
+private fun ItemComment(ref: NodeRef, comment: String?, onSave: suspend (String?) -> Unit) {
+    var draft by remember(ref) { mutableStateOf<String?>(null) }
+    var saving by remember(ref) { mutableStateOf(false) }
+    var failure by remember(ref) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val text = draft
+    if (text == null) {
+        comment?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 5, overflow = TextOverflow.Ellipsis)
+        }
+        TextButton(onClick = { draft = comment.orEmpty() }) { Text("Edit comment") }
+        return
+    }
+    OutlinedTextField(text, { draft = it }, label = { Text("Comment") }, enabled = !saving,
+        minLines = 3, maxLines = 6, modifier = Modifier.fillMaxWidth())
+    if (failure) Text("Could not save comment", color = MaterialTheme.colorScheme.error)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        TextButton(enabled = !saving, onClick = {
+            failure = false
+            draft = null
+        }) { Text("Cancel") }
+        TextButton(enabled = !saving && text != comment.orEmpty(), onClick = {
+            saving = true
+            failure = false
+            scope.launch {
+                try {
+                    onSave(text.ifEmpty { null })
+                    draft = null
+                } catch (_: Exception) {
+                    ensureActive()
+                    failure = true
+                } finally {
+                    saving = false
+                }
+            }
+        }) { Text("Save") }
     }
 }
 

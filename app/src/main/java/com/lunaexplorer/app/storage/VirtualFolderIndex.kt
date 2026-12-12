@@ -12,6 +12,7 @@ import com.lunaexplorer.app.model.VirtualRuleMode
 import com.lunaexplorer.app.model.VirtualRuleOperator
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
+import com.lunaexplorer.core.FileAnnotation
 import com.lunaexplorer.core.LocalPathComparison
 import com.lunaexplorer.core.NaturalOrder
 import com.lunaexplorer.core.NodeRef
@@ -199,7 +200,9 @@ internal class VirtualFolderIndex(context: Context, private val registry: Provid
         }
     }
 
-    suspend fun indexedSearch(sources: List<VirtualFolderSource>, root: NodeRef, filter: SearchFilter): List<Entry>? =
+    suspend fun indexedSearch(
+        sources: List<VirtualFolderSource>, root: NodeRef, filter: SearchFilter, annotations: Map<NodeRef, FileAnnotation> = emptyMap(),
+    ): List<Entry>? =
         withContext(Dispatchers.IO) {
             if (filter.text.isNotEmpty() || requiresExplicitRefresh(root)) return@withContext null
             val source = sources.firstOrNull { it.ref == root } ?: return@withContext null
@@ -213,7 +216,8 @@ internal class VirtualFolderIndex(context: Context, private val registry: Provid
                 buildList {
                     index.rows(source, emptySet(), includeHidden = filter.includeHidden) { row ->
                         active()
-                        if (filter.matches(row.match.entry) && seen.add(row.match.entry.ref)) add(row.match.entry)
+                        val entry = row.match.entry
+                        if (filter.matches(entry, annotations[entry.ref]) && seen.add(entry.ref)) add(entry)
                         size < filter.maxResults
                     }
                 }.takeIf { currentVaultIndex(root, VaultIndex(provider, index)) }
@@ -224,7 +228,10 @@ internal class VirtualFolderIndex(context: Context, private val registry: Provid
             }
         }
 
-    suspend fun query(sources: List<VirtualFolderSource>, folder: VirtualFolder, includeHidden: Boolean = false): VirtualFolderResults = withContext(Dispatchers.IO) {
+    suspend fun query(
+        sources: List<VirtualFolderSource>, folder: VirtualFolder, includeHidden: Boolean = false,
+        annotations: Map<NodeRef, FileAnnotation> = emptyMap(),
+    ): VirtualFolderResults = withContext(Dispatchers.IO) {
         val known = sources.associateBy { it.ref }
         val included = folder.roots.mapNotNull(known::get)
         val order = matchOrder(folder)
@@ -246,7 +253,7 @@ internal class VirtualFolderIndex(context: Context, private val registry: Provid
             }
             val flags = flagsOf(source, provider)
             try {
-                val matcher = VirtualRuleMatcher(folder.rule, now, flags) { phrase ->
+                val matcher = VirtualRuleMatcher(folder.rule, now, flags, annotations) { phrase ->
                     textHits.getOrPut(Triple(index, phrase, flags and TEXT_MASK)) { index.textHits(phrase, flags, active) }
                 }
                 index.rows(source, exclusions, includeHidden) { row ->
@@ -533,7 +540,8 @@ private const val DAY_MILLIS = 86_400_000L
 private data class VirtualRuleOutcome(val matches: Boolean?, val hit: VirtualTextHit? = null)
 
 private class VirtualRuleMatcher(
-    rule: VirtualFolderRule, private val now: Long, private val flags: Int, private val hits: (String) -> Map<Long, VirtualTextHit>,
+    rule: VirtualFolderRule, private val now: Long, private val flags: Int,
+    private val annotations: Map<NodeRef, FileAnnotation>, private val hits: (String) -> Map<Long, VirtualTextHit>,
 ) {
     private val compiled = compile(rule)
 
@@ -567,6 +575,9 @@ private class VirtualRuleMatcher(
     }
 
     private fun compilePredicate(rule: VirtualFolderRule.Predicate): (VirtualIndexRow) -> VirtualRuleOutcome {
+        if (rule.field == VirtualRuleField.TAG) return { row ->
+            VirtualRuleOutcome(annotations[row.match.entry.ref]?.tags?.contains(rule.value) == true)
+        }
         if (rule.field == VirtualRuleField.CONTENT) {
             val matches = hits(rule.value)
             return { row ->

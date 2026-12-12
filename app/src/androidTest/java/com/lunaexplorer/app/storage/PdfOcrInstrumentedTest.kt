@@ -12,6 +12,8 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.PDFDocument
+import com.lunaexplorer.app.storage.pdfworker.WorkerPdfEditReader
+import com.lunaexplorer.app.storage.pdfworker.WorkerPdfOcrTarget
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -32,13 +34,15 @@ class PdfOcrInstrumentedTest {
                 val provider = LocalStorageProvider(listOf(LocalRoot("ocr", "OCR fixture", context.cacheDir)))
                 val ref = requireNotNull(provider.refFor(input.absolutePath))
                 PdfEditSource.stage(context.cacheDir, provider, ref, null).use { source ->
-                    PdfEditFile(source.openDescriptor()).use { reader ->
+                    WorkerPdfEditReader.open(context, source.openDescriptor(), null).use { reader ->
                         PdfOcr(context).use { ocr ->
                             val result = ocr.recognize(reader, 0)
                             assertTrue(result.text.contains("LUNA", ignoreCase = true))
                             assertTrue(result.words.any { it.text.equals("EXPLORER", ignoreCase = true) })
                             ParcelFileDescriptor.open(output, ParcelFileDescriptor.MODE_READ_WRITE).use { descriptor ->
-                                ocr.writeSearchablePdf(source, reader, PdfEditOutput(descriptor), null, {}, { _, _ -> })
+                                WorkerPdfOcrTarget.open(context, source.openDescriptor(), null).use { target ->
+                                    ocr.writeSearchablePdf(target, reader, PdfEditOutput(descriptor), {}, { _, _ -> })
+                                }
                             }
                         }
                     }

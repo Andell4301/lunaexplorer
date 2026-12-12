@@ -46,7 +46,17 @@ interface B2Bucket {
     /** The current version of exactly [key], or null. */
     fun stat(key: String): B2Item?
     /** Every stored version of exactly [key], newest first, hide markers included. */
-    fun versions(key: String): List<B2Version>
+    fun versions(key: String): List<B2Version> = buildList {
+        var after = B2VersionCursor(key)
+        while (true) {
+            val page = listVersions(key, after, 1000)
+            addAll(page.versions.takeWhile { it.key == key })
+            val next = page.next?.takeIf { it.key == key } ?: break
+            if (next == after) throw B2Failure(StorageError.IO, "Version listing did not advance")
+            after = next
+        }
+    }
+    fun listVersions(prefix: String, after: B2VersionCursor?, limit: Int): B2VersionPage
     /** The whole object from [from] on, as one response body. */
     fun open(item: B2Item, from: Long = 0): InputStream
     fun openReader(item: B2Item): B2Reader
@@ -83,7 +93,17 @@ data class B2Item(
 )
 
 /** [hidden] marks a hide marker rather than stored bytes. */
-data class B2Version(val key: String, val fileId: String, val hidden: Boolean = false)
+data class B2Version(
+    val key: String,
+    val fileId: String,
+    val hidden: Boolean = false,
+    val item: B2Item? = null,
+    val storedAt: Long = 0,
+)
+
+data class B2VersionCursor(val key: String, val fileId: String? = null)
+
+data class B2VersionPage(val versions: List<B2Version>, val next: B2VersionCursor?)
 
 /** HTTP has no open handle to keep, so a reader holds the object's address, not a socket. */
 interface B2Reader : RemoteReader

@@ -126,6 +126,77 @@ class ArchiveOperationTest {
         assertTrue(events.filterIsInstance<OperationEvent.Progress>().all { it.totalItems == 0 })
     }
 
+    @Test fun `a new extraction folder is journalled even when the zip cannot be opened`() = runBlocking {
+        val archive = storage.file(destination, "broken.zip", "invalid zip")
+        val request = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = destination, name = "broken", deleteAfterArchive = true)
+        val events = mutableListOf<OperationEvent>()
+        assertFalse(engine.run(request) { events += it }.successful)
+        assertTrue(storage.exists(archive))
+        val folder = storage.childRef(destination, "broken")
+        if (folder != null) assertTrue(events.filterIsInstance<OperationEvent.Journal>().any {
+            it.phase == JournalPhase.IN_PLACE && it.artifact == folder
+        })
+    }
+
+    @Test fun `an existing extraction folder waits for merge before changing any files or deleting the zip`() = runBlocking {
+        assertTrue(engine.run(createRequest(sources(2))).successful)
+        val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
+        val existing = storage.folder(destination, "bundle")
+        val retained = storage.file(existing, "keep.txt", "unrelated")
+        val collision = storage.file(existing, "file1.txt", "old")
+        val request = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = destination, name = "bundle", deleteAfterArchive = true)
+
+        val waiting = engine.run(request).outcomes.single()
+        assertEquals(ItemStatus.CONFLICT, waiting.status)
+        assertTrue(waiting.sourceDirectory)
+        assertEquals("bundle", waiting.conflictName)
+        assertEquals(archive, waiting.source)
+        assertEquals("old", storage.text(collision))
+        assertNull(storage.childRef(existing, "file2.txt"))
+        assertTrue(storage.exists(archive))
+
+        val merged = engine.run(request.copy(conflictPolicy = ConflictPolicy.MERGE)).outcomes.single()
+        assertEquals(ItemStatus.SUCCESS, merged.status)
+        assertEquals(existing, merged.destination)
+        assertEquals("contents 1", storage.text(requireNotNull(storage.childRef(existing, "file1.txt"))))
+        assertEquals("contents 2", storage.text(requireNotNull(storage.childRef(existing, "file2.txt"))))
+        assertEquals("unrelated", storage.text(retained))
+        assertFalse(storage.exists(archive))
+    }
+
+    @Test fun `a file in place of an extraction folder allows a new name without offering a merge`() = runBlocking {
+        assertTrue(engine.run(createRequest(sources(1))).successful)
+        val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
+        val existing = storage.file(destination, "bundle", "keep")
+        val request = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = destination, name = "bundle", deleteAfterArchive = true)
+        val blocked = engine.run(request).outcomes.single()
+        assertEquals(ItemStatus.CONFLICT, blocked.status)
+        assertFalse(blocked.canMerge)
+        assertTrue(blocked.sourceDirectory)
+        assertEquals("bundle", blocked.conflictName)
+        assertTrue(storage.exists(archive))
+        assertEquals("keep", storage.text(existing))
+        assertTrue(engine.run(request.copy(name = "other")).successful)
+        assertEquals("keep", storage.text(existing))
+    }
+
+    @Test fun `keep both and skip apply to the requested extraction folder`() = runBlocking {
+        assertTrue(engine.run(createRequest(sources(1))).successful)
+        val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
+        val existing = storage.folder(destination, "bundle")
+        val request = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = destination, name = "bundle", deleteAfterArchive = true)
+        assertEquals(ItemStatus.SKIPPED, engine.run(request.copy(conflictPolicy = ConflictPolicy.SKIP)).outcomes.single().status)
+        assertTrue(storage.exists(archive))
+        assertTrue(engine.run(request.copy(conflictPolicy = ConflictPolicy.KEEP_BOTH)).successful)
+        assertNull(storage.childRef(existing, "file1.txt"))
+        val other = requireNotNull(storage.childRef(destination, "bundle (1)"))
+        assertEquals("contents 1", storage.text(requireNotNull(storage.childRef(other, "file1.txt"))))
+    }
+
     @Test fun `vault extraction keeps the existing member when a replacement write fails`() = runBlocking {
         val vault = MemoryStorageProvider("vault-test")
         registry.register(vault)
@@ -356,6 +427,52 @@ class ArchiveOperationTest {
         assertFalse(result.successful)
         assertEquals("one", storage.text(flat))
         assertEquals("two", storage.text(nested))
+    }
+
+    @Test fun `extract and overwrite verifies the unpacked files before erasing the archive`() = runBlocking {
+        assertTrue(engine.run(createRequest(sources(1))).successful)
+        val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(storage.openRead(archive).use { it.readBytes() })
+        var checked = false
+        var erased = false
+        val provider = object : StorageProvider by storage, OverwriteDeletion {
+            override suspend fun checkOverwrite(entry: Entry) {
+                assertEquals(archive, entry.ref)
+                checked = true
+            }
+            override suspend fun overwriteAndDelete(entry: Entry, expectedDigest: ByteArray?, active: () -> Boolean) {
+                assertTrue(checked)
+                assertArrayEquals(digest, expectedDigest)
+                assertEquals(archive, entry.ref)
+                val folder = requireNotNull(storage.childRef(destination, "unpacked"))
+                assertEquals("contents 1", storage.text(requireNotNull(storage.childRef(folder, "file1.txt"))))
+                erased = true
+                storage.delete(entry.ref)
+            }
+        }
+        val request = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = destination, name = "unpacked", deleteAfterArchive = true, overwriteSource = true)
+        val unsupported = engine.run(request)
+        assertEquals(StorageError.UNSUPPORTED, unsupported.outcomes.single().error)
+        assertNull(storage.childRef(destination, "unpacked"))
+        assertTrue(storage.exists(archive))
+
+        val supported = OperationEngine(ProviderRegistry(listOf(provider)))
+        val failure = runCatching {
+            supported.run(request.copy(name = "changed")) { event ->
+                if (event is OperationEvent.Journal && event.phase == JournalPhase.PUBLISHED) {
+                    val changed = requireNotNull(storage.childRef(destination, "changed"))
+                    storage.delete(requireNotNull(storage.childRef(changed, "file1.txt")))
+                }
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is StorageException)
+        assertFalse(erased)
+        assertTrue(storage.exists(archive))
+        assertTrue(supported.run(request).successful)
+        assertTrue(erased)
+        assertFalse(storage.exists(archive))
     }
 
     @Test fun `duplicate extracted members retain the archive`() = runBlocking {

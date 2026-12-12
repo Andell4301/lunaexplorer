@@ -30,6 +30,29 @@ import org.robolectric.shadows.ShadowDialog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class VaultOverviewTest {
+    @Test fun `a locked app reveals only the composed PiP picture and restores the cover on exit`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        val overview = VaultOverview(activity.get())
+        fun covered() = ShadowDialog.getLatestDialog()?.isShowing == true
+        try {
+            overview.appLock(enabled = true, locked = true)
+            assertTrue(covered())
+            overview.pipVideo(true)
+            assertTrue(covered())
+            overview.pipVideo(false)
+            activity.get().enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().build())
+            assertTrue(covered())
+            overview.pipVideo(true)
+            assertFalse(covered())
+            assertTrue(activity.get().window.attributes.flags and LayoutParams.FLAG_SECURE != 0)
+            overview.pipVideo(false)
+            assertTrue(covered())
+        } finally {
+            overview.close()
+            activity.pause().stop().destroy()
+        }
+    }
+
     @Implements(WindowId::class)
     class WindowFocus {
         var focused = false

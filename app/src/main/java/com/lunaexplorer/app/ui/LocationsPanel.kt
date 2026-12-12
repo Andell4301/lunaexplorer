@@ -35,10 +35,11 @@ internal fun LocationsPanel(
     onRenameBookmark: (Bookmark, BookmarkList) -> Unit,
     onNavigated: () -> Unit,
 ) {
+    val pickingFiles = actions.filePicker != null
     var disconnect by remember { mutableStateOf<StorageRoot?>(null) }
     val screenshots = LocalVaultScreenshots.current
     val categories = state.preferences.sidebarCategories
-    val tools = state.preferences.sidebarTools
+    val tools = state.preferences.sidebarTools.takeUnless { pickingFiles }.orEmpty()
     val virtual = (state.view as? View.VirtualFolder)?.takeIf { state.screen == Screen.BROWSER }
     val trashDetail: (@Composable () -> Unit)? = if (state.trashCount > 0) ({
         Text("${state.trashCount} ${if (state.trashCount == 1) "item" else "items"}",
@@ -52,7 +53,7 @@ internal fun LocationsPanel(
             Icon(Icons.Outlined.NightlightRound, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
             Spacer(Modifier.width(10.dp))
             Text("Luna", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-            ToolIcon(Icons.Outlined.Tune, "Customize sidebar") {
+            if (!pickingFiles) ToolIcon(Icons.Outlined.Tune, "Customize sidebar") {
                 onNavigated()
                 viewModel.showOverlay(Overlay.SidebarSettings)
             }
@@ -83,9 +84,9 @@ internal fun LocationsPanel(
                             }
                         }
                     }
-                    if (root.ref.isVaultEntry) {
+                    if (!pickingFiles && root.ref.isVaultEntry) {
                         ToolIcon(Icons.Outlined.Lock, "Lock ${root.title}", onClick = { viewModel.lockFileVaults(root.ref.provider) })
-                    } else if (root.removable) {
+                    } else if (!pickingFiles && root.removable) {
                         ToolIcon(Icons.Outlined.LinkOff, "Disconnect ${root.title}",
                             onClick = { disconnect = root })
                     }
@@ -104,12 +105,17 @@ internal fun LocationsPanel(
                     verticalAlignment = Alignment.CenterVertically) {
                     Text("BOOKMARKS", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary)
-                    TextButton(onClick = onAddBookmark,
+                    if (!pickingFiles) TextButton(onClick = onAddBookmark,
                         contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Add") }
                 }
             }
-            if (state.bookmarks.isNotEmpty()) {
-                itemsIndexed(state.bookmarks, key = { _, it -> "bookmark:${it.id}" }) { index, bookmark ->
+            val bookmarks = if (pickingFiles) state.bookmarks.filter(Bookmark::isFilePickerLocation) else state.bookmarks
+            if (pickingFiles) {
+                items(bookmarks, key = { "bookmark:${it.id}" }) { bookmark ->
+                    FilePickerBookmarkRow(bookmark, state, viewModel, onNavigated)
+                }
+            } else {
+                itemsIndexed(bookmarks, key = { _, it -> "bookmark:${it.id}" }) { index, bookmark ->
                     BookmarkRow(
                         bookmark = bookmark,
                         title = screenshots.concealedTitle((bookmark.destination as? Destination.Place)?.location, state.roots) ?: bookmark.title,
@@ -130,7 +136,7 @@ internal fun LocationsPanel(
             items(pinned, key = { "virtual:${it.id}" }) { folder ->
                 VirtualFolderRow(folder, viewModel, selected = virtual?.id == folder.id, onOpen = onNavigated)
             }
-            item { ManageVirtualFoldersRow { onNavigated(); viewModel.openVirtualFolderSettings() } }
+            if (!pickingFiles) item { ManageVirtualFoldersRow { onNavigated(); viewModel.openVirtualFolderSettings() } }
             if (categories.isNotEmpty()) {
                 item { SectionLabel("ON THIS DEVICE") }
                 item {
@@ -163,16 +169,18 @@ internal fun LocationsPanel(
                 }
             }
         }
-        HorizontalDivider()
-        Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { onNavigated(); onQueue() }, modifier = Modifier.weight(1f)) {
-                BadgedBox(badge = { if (state.activeOperations > 0) Badge { Text(state.activeOperations.toString()) } }) {
-                    Icon(Icons.Outlined.SyncAlt, null, Modifier.size(18.dp))
+        if (!pickingFiles) {
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { onNavigated(); onQueue() }, modifier = Modifier.weight(1f)) {
+                    BadgedBox(badge = { if (state.activeOperations > 0) Badge { Text(state.activeOperations.toString()) } }) {
+                        Icon(Icons.Outlined.SyncAlt, null, Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text("Operations")
                 }
-                Spacer(Modifier.width(10.dp))
-                Text("Operations")
+                ToolIcon(Icons.Outlined.Settings, "Settings", onClick = { onNavigated(); onSettings() })
             }
-            ToolIcon(Icons.Outlined.Settings, "Settings", onClick = { onNavigated(); onSettings() })
         }
         Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
     }
@@ -183,6 +191,25 @@ internal fun LocationsPanel(
             dismissButton = { TextButton(onClick = { disconnect = null }) { Text("Cancel") } },
         )
     }
+}
+
+internal fun Bookmark.isFilePickerLocation(): Boolean = when (val target = destination) {
+    is Destination.Place -> !target.file
+    is Destination.Vault, is Destination.RemoteVault -> true
+    else -> false
+}
+
+@Composable
+internal fun FilePickerBookmarkRow(bookmark: Bookmark, state: BrowserState, viewModel: BrowserViewModel, onOpen: () -> Unit = {}) {
+    val place = bookmark.destination as? Destination.Place
+    val title = LocalVaultScreenshots.current.concealedTitle(place?.location, state.roots) ?: bookmark.title
+    val icon = when (bookmark.destination) {
+        is Destination.Vault, is Destination.RemoteVault -> Icons.Outlined.Lock
+        else -> Icons.Outlined.BookmarkBorder
+    }
+    LocationRow(title, icon, Hue.ACCENT,
+        selected = state.view is View.Folder && state.location?.ref?.let { it == place?.location?.ref } == true,
+        onClick = { viewModel.openBookmark(bookmark); onOpen() })
 }
 
 @Composable

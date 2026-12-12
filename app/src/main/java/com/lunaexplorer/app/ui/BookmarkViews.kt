@@ -61,6 +61,13 @@ internal fun BookmarkRow(
                     onClick = { menu = false; viewModel.bookmarks.move(index, index + 1, list) })
                 DropdownMenuItem(text = { Text("Add to ${other.label.lowercase()}") },
                     onClick = { menu = false; viewModel.bookmarks.copyTo(bookmark, other) })
+                if (bookmark.canFavoriteForSaving) {
+                    val label = if (bookmark.saveFavorite) "Unpin from Save with Luna" else "Pin for Save with Luna"
+                    DropdownMenuItem(text = { Text(label) }, onClick = {
+                        menu = false
+                        viewModel.bookmarks.favoriteForSaving(bookmark, list, !bookmark.saveFavorite)
+                    })
+                }
                 DropdownMenuItem(text = { Text("Remove") },
                     onClick = { menu = false; viewModel.bookmarks.remove(bookmark, list) })
             }

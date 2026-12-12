@@ -26,10 +26,15 @@ data class SearchFilter(
     val caseSensitive: Boolean = false,
     /** Text a file must hold, read as UTF-8. A pattern when [regex] is set, matched a line at a time. Only files can match. */
     val text: String = "",
+    val tag: String = "",
+    val comment: String = "",
 ) {
     /** Compiled once. An invalid pattern throws from the constructor. */
     private val pattern: Regex? = compiled(query)
     private val textPattern: Regex? = compiled(text)
+    private val commentPattern: Regex? = compiled(comment)
+
+    val usesAnnotations: Boolean get() = tag.isNotEmpty() || comment.isNotEmpty()
 
     private fun compiled(source: String): Regex? = if (!regex || source.isEmpty()) null else runCatching {
         Regex(source, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
@@ -50,13 +55,18 @@ data class SearchFilter(
     }
 
     /** Everything but [text], which takes reading the file. */
-    fun matches(entry: Entry): Boolean =
+    fun matches(entry: Entry, annotation: FileAnnotation? = null): Boolean =
         (includeHidden || !entry.hidden) && nameMatches(entry.name) &&
         (type == SearchType.ANY || (type == SearchType.FOLDERS) == entry.directory) &&
         (minSize == null || entry.size?.let { it >= minSize } == true) &&
         (maxSize == null || entry.size?.let { it <= maxSize } == true) &&
         (modifiedAfter == null || entry.modified?.let { it >= modifiedAfter } == true) &&
-        (modifiedBefore == null || entry.modified?.let { it <= modifiedBefore } == true)
+        (modifiedBefore == null || entry.modified?.let { it <= modifiedBefore } == true) &&
+        (tag.isEmpty() || annotation?.tags?.contains(tag) == true) &&
+        (comment.isEmpty() || annotation?.comment?.let(::commentMatches) == true)
+
+    private fun commentMatches(value: String): Boolean =
+        commentPattern?.containsMatchIn(value) ?: value.contains(comment, ignoreCase = !caseSensitive)
 
     /** Whether the bytes of [input] hold [text]. [stillWanted] is called between blocks and throws to give up. */
     fun textIn(input: InputStream, stillWanted: () -> Unit): Boolean =
@@ -129,7 +139,9 @@ sealed interface SearchEvent {
  * and the walk continues. A provider with [DeepListing] is asked for the whole tree at once instead.
  */
 class SearchEngine(private val registry: ProviderRegistry) {
-    fun search(root: NodeRef, filter: SearchFilter): Flow<SearchEvent> = flow {
+    fun search(
+        root: NodeRef, filter: SearchFilter, annotations: Map<NodeRef, FileAnnotation> = emptyMap(),
+    ): Flow<SearchEvent> = flow {
         val pending = ArrayDeque<NodeRef>()
         val seen = HashSet<NodeRef>()
         var batch = ArrayList<Entry>(64)
@@ -156,7 +168,7 @@ class SearchEngine(private val registry: ProviderRegistry) {
 
         suspend fun consider(entry: Entry) {
             visited++
-            if (!filter.matches(entry) || !holdsText(entry)) return
+            if (!filter.matches(entry, annotations[entry.ref]) || !holdsText(entry)) return
             batch.add(entry)
             matches++
             if (batch.size == 64 || matches == filter.maxResults) {

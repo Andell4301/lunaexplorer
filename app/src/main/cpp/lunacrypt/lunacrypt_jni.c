@@ -25,6 +25,7 @@ extern int32_t lcrypt_add(int64_t, const uint16_t *, size_t, int64_t, void *, Re
 extern int32_t lcrypt_move(int64_t, const uint16_t *, size_t, const uint16_t *, size_t);
 extern int32_t lcrypt_remove(int64_t, const uint16_t *, size_t);
 extern int64_t lcrypt_available(int64_t);
+extern int32_t lcrypt_details(int64_t, jlong *, size_t);
 extern int64_t lcrypt_open_reader(int64_t, const uint16_t *, size_t);
 extern int64_t lcrypt_reader_read(int64_t, int64_t, int32_t, void *, CopyRead);
 extern int32_t lcrypt_close_reader(int64_t);
@@ -137,6 +138,18 @@ JNIEXPORT jbyteArray JNICALL JNI_NAME(passwordConfig)(JNIEnv *env, jobject self,
     ConfigSink sink = { .env = env };
     failure(env, lcrypt_password_config(handle, &sink, copy_config));
     return sink.bytes;
+}
+
+JNIEXPORT jlongArray JNICALL JNI_NAME(details)(JNIEnv *env, jobject self, jlong handle) {
+    jlong values[12];
+    int32_t status = lcrypt_details(handle, values, sizeof(values) / sizeof(values[0]));
+    if (status != 0) {
+        failure(env, status);
+        return NULL;
+    }
+    jlongArray result = (*env)->NewLongArray(env, sizeof(values) / sizeof(values[0]));
+    if (result) (*env)->SetLongArrayRegion(env, result, 0, sizeof(values) / sizeof(values[0]), values);
+    return result;
 }
 
 JNIEXPORT jboolean JNICALL JNI_NAME(namesEqual)(JNIEnv *env, jobject self, jstring left, jstring right) {

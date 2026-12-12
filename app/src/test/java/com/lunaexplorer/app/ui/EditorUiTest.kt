@@ -42,6 +42,18 @@ class EditorUiTest : RobolectricBrowserUiTest() {
         viewModel.state.value.overlay == null && compose.onAllNodesWithTag("editorText").fetchSemanticsNodes().isEmpty()
     }
 
+    @Test fun backDismissesTheOverflowAndKeepsTheEditorOpen() {
+        openEditor()
+        val editorWindow = ShadowDialog.getLatestDialog() as OnBackPressedDispatcherOwner
+        compose.onNodeWithContentDescription("More").performTouchInput { click() }
+        compose.onNodeWithText("File info").assertIsDisplayed()
+
+        compose.runOnUiThread { editorWindow.onBackPressedDispatcher.onBackPressed() }
+
+        compose.onNodeWithText("File info").assertDoesNotExist()
+        editor().assertTextEquals(file.readText())
+    }
+
     @Test fun toolbarCloseAndAndroidBackAskBeforeDiscardingTheDraft() {
         openEditor()
         val original = file.readBytes()

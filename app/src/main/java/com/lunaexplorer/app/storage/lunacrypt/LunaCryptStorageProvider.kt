@@ -41,6 +41,22 @@ internal enum class LunaCryptCipher(internal val nativeCode: Int) {
     XCHACHA20_POLY1305(0), AES_256_GCM_SIV(1), CASCADE(2),
 }
 
+internal data class LunaCryptVaultDetails(
+    val title: String,
+    val path: String,
+    val readOnly: Boolean,
+    val cipher: LunaCryptCipher,
+    val capacity: Long,
+    val used: Long,
+    val free: Long,
+    val catalogCapacity: Long,
+    val catalogUsed: Long,
+    val chunkSize: Long,
+    val entries: Long,
+    val needsRepair: Boolean,
+    val argon2id: LunaCryptArgon2id,
+)
+
 internal class LunaCryptStorageProvider private constructor(
     override val backingFile: File,
     private val readOnly: Boolean,
@@ -74,6 +90,25 @@ internal class LunaCryptStorageProvider private constructor(
 
     override suspend fun configContents(): ByteArray = fail(StorageError.UNSUPPORTED, "This vault has no separate configuration file")
     override suspend fun passwordConfig(): ByteArray = io { native { NativeLunaCrypt.passwordConfig(mount) } }
+
+    suspend fun details(): LunaCryptVaultDetails = io {
+        val values = native { NativeLunaCrypt.details(mount) }
+        LunaCryptVaultDetails(
+            title = vaultTitle,
+            path = backingFile.path,
+            readOnly = readOnly,
+            cipher = LunaCryptCipher.entries.first { it.nativeCode.toLong() == values[8] },
+            capacity = values[0],
+            used = values[1],
+            free = values[2],
+            catalogCapacity = values[3],
+            catalogUsed = values[4],
+            chunkSize = values[5],
+            entries = values[6],
+            needsRepair = values[7] != 0L,
+            argon2id = LunaCryptArgon2id(values[9].toInt(), values[10].toInt(), values[11].toInt()),
+        )
+    }
 
     override suspend fun lockAll() {
         closing = true
@@ -464,6 +499,7 @@ private fun LunaCryptNativeException.storageFailure(creating: Boolean = false): 
         LunaCryptNativeException.CORRUPT -> StorageError.IO to "Vault data is damaged or unsupported"
         LunaCryptNativeException.AUTHENTICATION -> StorageError.AUTH to "Cannot unlock vault"
         LunaCryptNativeException.CREDENTIAL_CHANGED -> StorageError.AUTH to "Vault configuration changed. Enter the vault password."
+        LunaCryptNativeException.KDF -> StorageError.UNSUPPORTED to "This device cannot use the vault’s Argon2id settings"
         LunaCryptNativeException.UNAVAILABLE -> StorageError.DISCONNECTED to "Vault unavailable. Lock and reopen it."
         LunaCryptNativeException.COMMIT_UNCERTAIN -> StorageError.IO to
             if (creating) "The vault file may have been created. Check the destination before retrying."

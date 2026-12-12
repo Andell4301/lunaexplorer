@@ -55,10 +55,12 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
-internal fun TextEditor(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Unit, code: Boolean = false) {
+internal fun TextEditor(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Unit, code: Boolean = false,
+    onShowTree: ((Entry) -> Unit)? = null) {
     val session = remember(viewModel, entry.ref) { viewModel.editorSession(entry, code) }
     TextEditorScreen(session, code, onDismiss,
-        onScheme = { viewModel.setPreferences(viewModel.state.value.preferences.copy(syntaxScheme = it)) }, viewModel)
+        onScheme = { viewModel.setPreferences(viewModel.state.value.preferences.copy(syntaxScheme = it)) }, viewModel,
+        onShowTree = onShowTree)
 }
 
 /** A session with no file (a manifest) gets Copy instead of the file actions. */
@@ -71,6 +73,7 @@ internal fun TextEditorScreen(
     viewModel: BrowserViewModel? = null,
     copySubject: String = "manifest",
     vaultId: String? = session.file?.ref?.takeIf { it.isVaultEntry }?.provider,
+    onShowTree: ((Entry) -> Unit)? = null,
     controls: @Composable ColumnScope.() -> Unit = {},
 ) {
     val file = session.file
@@ -118,7 +121,15 @@ internal fun TextEditorScreen(
                 if (vaultId != null) VaultViewerLabel(vaultId)
                 ViewerBar(session.title, ::requestClose, entry = file, viewModel = viewModel,
                     // Renaming/deleting the file while its draft is open would invalidate the save.
-                    fileActionsEnabled = !changed && !saving, closeOnRename = true) {
+                    fileActionsEnabled = !changed && !saving, closeOnRename = true, preserveInputFocus = true,
+                    menuItems = { dismiss ->
+                        if (onShowTree != null && file != null) {
+                            DropdownMenuItem(text = { Text("Tree view") }, onClick = {
+                                dismiss()
+                                onShowTree(file)
+                            })
+                        }
+                    }) {
                     TextButton(onClick = { session.wrap = !wrap }) { Text(if (wrap) "No wrap" else "Wrap") }
                     // An icon: a third text button beside Wrap and Copy leaves the title no width.
                     IconButton(onClick = { if (find.open) find.hide() else find.show(anchor()) }) {

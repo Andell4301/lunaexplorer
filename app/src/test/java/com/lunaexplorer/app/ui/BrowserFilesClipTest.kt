@@ -47,4 +47,23 @@ class BrowserFilesClipTest {
             file.delete()
         }
     }
+
+    @Test fun `overwriting a video queues a guarded move to its original name`() = runBlocking {
+        val original = harness.directory.resolve("original.mp4").apply { writeText("original bytes") }
+        val ref = requireNotNull(harness.graph.local.referenceTo(original.absolutePath))
+        val entry = harness.graph.providers.provider(ref).stat(ref)
+        val files = harness.viewModel.files
+        val replacement = files.captureOriginalReplacement(entry)
+        val rendered = files.createClipFile().apply { writeText("clip bytes") }
+        val destination = harness.graph.local.root("harness")
+        val id = files.saveClip(rendered, destination, entry.name, expectedReplacement = replacement)
+
+        val request = requireNotNull(harness.graph.database.request(id))
+        assertEquals(OperationType.MOVE, request.type)
+        assertEquals(ConflictPolicy.REPLACE, request.conflictPolicy)
+        assertEquals(entry.name, request.name)
+        assertEquals(replacement, request.expectedReplacement)
+        assertEquals("original bytes", original.readText())
+        assertFalse(rendered.exists())
+    }
 }

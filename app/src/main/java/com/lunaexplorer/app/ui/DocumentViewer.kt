@@ -3,6 +3,8 @@
 package com.lunaexplorer.app.ui
 
 import android.content.ClipData
+import android.content.Context
+import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -30,11 +32,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.model.PdfDirection
 import com.lunaexplorer.app.model.PdfPageLayout
@@ -57,6 +61,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
+
+internal val LocalOpenPdf = staticCompositionLocalOf<suspend (Context, ParcelFileDescriptor) -> PdfReader> {
+    ::openWorkerPdfReader
+}
 
 internal fun documentExtension(entry: Entry): String? {
     val extension = entry.name.substringAfterLast('.', "").lowercase()
@@ -84,7 +92,9 @@ internal fun DocumentViewer(
     onEditorChange: (Boolean) -> Unit = {},
     initialPage: Int = 0,
 ) {
-    var pdf by remember(entry.ref) { mutableStateOf<PdfReadingFile?>(null) }
+    val application = LocalContext.current.applicationContext
+    val openPdf = LocalOpenPdf.current
+    var pdf by remember(entry.ref) { mutableStateOf<PdfReader?>(null) }
     var book by remember(entry.ref) { mutableStateOf<ReadingDocument?>(null) }
     var failure by remember(entry.ref) { mutableStateOf<String?>(null) }
     var pdfRevision by remember(entry.ref) { mutableIntStateOf(0) }
@@ -92,7 +102,7 @@ internal fun DocumentViewer(
     val browserState by viewModel.state.collectAsState()
     val extension = remember(entry, asPdf) { if (asPdf) "pdf" else documentExtension(entry) }
     if (extension == "pdf" && !editorOpen) SystemBars(shown = !fullScreen)
-    LaunchedEffect(entry.ref, extension, pdfRevision) {
+    LaunchedEffect(application, openPdf, entry.ref, extension, pdfRevision) {
         var staged: File? = null
         var opened: Closeable? = null
         failure = null
@@ -100,19 +110,19 @@ internal fun DocumentViewer(
             // Assign inside the IO block: withContext drops its result if cancelled on return, which
             // would leak the open renderer or archive.
             withContext(Dispatchers.IO) {
-                val context = currentCoroutineContext()
                 if (entry.ref.isVaultEntry && extension == "pdf") {
-                    opened = PdfReadingFile(viewModel.files.vaultPdf(entry)) { context.ensureActive() }
+                    opened = openPdf(application, viewModel.files.vaultPdf(entry))
                 } else {
                     val limit = if (extension == "pdf") PDF_EDIT_FILE_LIMIT else ReadingDocument.MAX_FILE_BYTES
                     val local = viewModel.files.stageForViewer(entry, limit).getOrThrow()
                     staged = local
-                    opened = if (extension == "pdf") PdfReadingFile(local) { context.ensureActive() }
+                    opened = if (extension == "pdf") openPdf(application,
+                        ParcelFileDescriptor.open(local, ParcelFileDescriptor.MODE_READ_ONLY))
                         else ReadingDocument.open(local, extension.orEmpty())
                 }
             }
             when (val ready = opened) {
-                is PdfReadingFile -> pdf = ready
+                is PdfReader -> pdf = ready
                 is ReadingDocument -> book = ready
             }
             viewModel.awaitViewerClose(entry.ref)
@@ -120,7 +130,7 @@ internal fun DocumentViewer(
             throw cancelled
         } catch (error: Exception) {
             failure = when (error) {
-                is SecurityException -> "This PDF requires a password or cannot be opened by this device’s PDF renderer."
+                is SecurityException -> PDF_OPEN_SECURITY_ERROR
                 is ZipException -> "This file could not be read as EPUB, DOCX or PPTX. Password-protected Office files need another app."
                 else -> error.message ?: "This document could not be opened."
             }
@@ -192,7 +202,6 @@ internal fun ReadingPages(
     var contents by remember { mutableStateOf(false) }
     var jump by remember { mutableStateOf<ReadingPosition?>(null) }
     var textSize by rememberSaveable { mutableIntStateOf(100) }
-    var fontMenu by remember { mutableStateOf(false) }
     val external = remember(book) { DocumentExternalContent(book, fetch) }
     LaunchedEffect(external, section, external.request) { external.read(section) }
     Column(modifier.fillMaxWidth()) {
@@ -210,14 +219,7 @@ internal fun ReadingPages(
             else if (external.canReview) IconButton(onClick = external::review) {
                 Icon(Icons.Outlined.Language, "External content")
             }
-            Box {
-                IconButton(onClick = { fontMenu = true }) { Icon(Icons.Outlined.FormatSize, "Text size") }
-                FastDropdownMenu(fontMenu, onDismissRequest = { fontMenu = false }) {
-                    listOf(80, 100, 120, 150, 180, 220).forEach { size ->
-                        DropdownMenuItem(text = { Text("$size%") }, onClick = { textSize = size; fontMenu = false })
-                    }
-                }
-            }
+            ReadingTextSizeMenu { textSize = it }
         }
         external.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 16.dp)) }
         OfflineReadingSection(book, section, textSize, external.revision, jump, onJump = { position ->
@@ -225,7 +227,9 @@ internal fun ReadingPages(
                 jump = position
                 section = position.section
             }
-        }, onJumpHandled = { jump = null }, Modifier.weight(1f))
+        }, onJumpHandled = { jump = null }, Modifier.weight(1f)) { width, height, checkActive ->
+            ReadingLayout.open(book, section, width, height, textSize, checkActive)
+        }
     }
     DocumentResourcePrompt(external)
     if (contents) AlertDialog(onDismissRequest = { contents = false }, title = { Text("Contents") }, text = {
@@ -240,16 +244,33 @@ internal fun ReadingPages(
 }
 
 @Composable
-private fun OfflineReadingSection(
-    book: ReadingDocument, section: Int, textSize: Int, revision: Int, jump: ReadingPosition?,
+internal fun ReadingTextSizeMenu(onChange: (Int) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }) { Icon(Icons.Outlined.FormatSize, "Text size") }
+        FastDropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            listOf(80, 100, 120, 150, 180, 220).forEach { size ->
+                DropdownMenuItem(text = { Text("$size%") }, onClick = {
+                    onChange(size)
+                    expanded = false
+                })
+            }
+        }
+    }
+}
+
+@Composable
+internal fun OfflineReadingSection(
+    subject: Any, section: Int, textSize: Int, revision: Int, jump: ReadingPosition?,
     onJump: (ReadingPosition) -> Unit, onJumpHandled: () -> Unit, modifier: Modifier,
+    open: (width: Int, height: Int, checkActive: () -> Unit) -> ReadingLayout,
 ) {
-    var progress by rememberSaveable(book, section) { mutableFloatStateOf(0f) }
+    var progress by rememberSaveable(subject, section) { mutableFloatStateOf(0f) }
     BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         val width = maxWidth.value.roundToInt()
         val height = maxHeight.value.roundToInt()
         if (width <= 0 || height <= 0) return@BoxWithConstraints
-        key(book, section, textSize, width, height, revision) {
+        key(subject, section, textSize, width, height, revision) {
             var layout by remember { mutableStateOf<ReadingLayout?>(null) }
             var failure by remember { mutableStateOf<String?>(null) }
             LaunchedEffect(Unit) {
@@ -257,10 +278,13 @@ private fun OfflineReadingSection(
                 try {
                     withContext(Dispatchers.IO) {
                         val context = currentCoroutineContext()
-                        opened = ReadingLayout.open(book, section, width, height, textSize) { context.ensureActive() }
+                        opened = open(width, height) { context.ensureActive() }
                     }
                     layout = opened
                     awaitCancellation()
+                } catch (_: LinkageError) {
+                    currentCoroutineContext().ensureActive()
+                    failure = "The document renderer is unavailable."
                 } catch (error: Exception) {
                     currentCoroutineContext().ensureActive()
                     failure = error.message ?: "This document could not be opened."
@@ -313,7 +337,7 @@ internal fun ReadingViewport(layout: ReadingLayout, viewport: PdfViewportState, 
         }
     }
     Box(Modifier.fillMaxSize()) {
-        val gestures = Modifier.readingSelection(viewport, layout.pageSize, { range }, { highlights[it] }, { range = it })
+        val gestures = Modifier.readingSelection(viewport, { range }, { highlights[it] }, { range = it })
         PdfViewport(viewport, tapToTurn = false, swipeToTurn = true, Modifier.fillMaxSize().then(gestures).background(Color.White)) { index ->
             val selection = range
             LaunchedEffect(selection) {
@@ -321,7 +345,7 @@ internal fun ReadingViewport(layout: ReadingLayout, viewport: PdfViewportState, 
                     highlights.remove(index)
                     return@LaunchedEffect
                 }
-                val (from, to) = selection.points(index, layout.pageSize)
+                val (from, to) = selection.points(index, viewport.sourceSize(index))
                 try {
                     val part = withContext(Dispatchers.IO) { layout.select(index, from, to, selection.word) }
                     if (part == null) {
@@ -339,18 +363,19 @@ internal fun ReadingViewport(layout: ReadingLayout, viewport: PdfViewportState, 
                 }
             }
             DisposableEffect(index) { onDispose { highlights.remove(index) } }
-            val size = layout.pageSize
             val scale = when {
                 viewport.zoom > 3 -> 6f
                 viewport.zoom > 1.5f -> 3f
                 else -> 1.5f
             }
-            val renderWidth = (viewport.fittedSize(index).width * scale).roundToInt()
+            val renderWidth = (viewport.fittedPageWidth(index) * scale).roundToInt()
             var frame by remember(layout, index) { mutableStateOf<ReadingFrame?>(null) }
             LaunchedEffect(layout, index, renderWidth) {
                 if (renderWidth <= 0) return@LaunchedEffect
                 try {
-                    frame = layout.render(index, renderWidth)
+                    val rendered = layout.render(index, renderWidth)
+                    viewport.showPageOverflow(index, rendered.width)
+                    frame = rendered
                 } catch (error: Exception) {
                     currentCoroutineContext().ensureActive()
                     failure = error.message ?: "This page could not be read."
@@ -358,6 +383,7 @@ internal fun ReadingViewport(layout: ReadingLayout, viewport: PdfViewportState, 
             }
             val ready = frame
             if (ready != null) {
+                val size = IntSize(ready.width, layout.pageSize.height)
                 Box(Modifier.fillMaxSize()) {
                     PdfSelectablePage(remember(ready) { ready.bitmap.asImageBitmap() }, index + 1, size.width, size.height,
                         textSelectable = false, selection = highlights[index], onSelect = { _, _, _ -> },
@@ -368,7 +394,7 @@ internal fun ReadingViewport(layout: ReadingLayout, viewport: PdfViewportState, 
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
                                     val up = waitForUpOrCancellation() ?: return@awaitEachGesture
-                                    val point = PdfPageCoordinates(layout.pageSize.width, layout.pageSize.height, this.size).toPage(up.position)
+                                    val point = PdfPageCoordinates(size.width, size.height, this.size).toPage(up.position)
                                     val link = ready.links.firstOrNull { it.bounds.contains(point) } ?: return@awaitEachGesture
                                     follow(link)
                                 }

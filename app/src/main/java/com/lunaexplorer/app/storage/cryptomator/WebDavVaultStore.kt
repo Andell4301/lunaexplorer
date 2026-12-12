@@ -1,5 +1,7 @@
 package com.lunaexplorer.app.storage.cryptomator
 
+import com.lunaexplorer.app.storage.webdav.asFolder
+import com.lunaexplorer.app.storage.webdav.parseWebDavProperties
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail
@@ -39,8 +41,7 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
 
     private fun properties(path: String, children: Boolean): List<CipherEntry>? {
         val target = url(path)
-        val base = target.pathSegments.dropLastWhile(String::isEmpty)
-        val container = if (target.encodedPath.endsWith('/')) target else target.newBuilder().addPathSegment("").build()
+        val container = target.asFolder()
         val original = if (children) container else target
         fun get(targetUrl: HttpUrl) = request("PROPFIND", targetUrl, mapOf("Depth" to if (children) "1" else "0"),
             PROPERTIES, missing = true, accepted = setOf(207, 301, 308))
@@ -53,31 +54,9 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
         return lease.use {
             if (it.response.code == 404) return null
             if (it.response.code != 207) throw IOException("Invalid WebDAV listing")
-            val result = mutableListOf<CipherEntry>()
-            var sawTarget = false
-            listingXml(it.response.body!!.byteStream(), "multistatus", "DAV:") { response ->
-                if (response.name != "response") return@listingXml
-                val href = response.child("href")?.text ?: throw IOException("Missing WebDAV resource")
-                val resolved = container.resolve(href) ?: throw IOException("Invalid WebDAV resource")
-                if (resolved.scheme != folder.scheme || resolved.host != folder.host || resolved.port != folder.port) return@listingXml
-                val parts = resolved.pathSegments.dropLastWhile(String::isEmpty)
-                val self = parts == base
-                if (!self && (parts.size != base.size + 1 || parts.dropLast(1) != base || !validSegment(parts.last()))) return@listingXml
-                if (self) sawTarget = true
-                val properties = response.children("propstat").filter {
-                    it.child("status")?.text?.split(' ')?.getOrNull(1) == "200"
-                }.mapNotNull { it.child("prop") }
-                fun prop(key: String) = properties.firstNotNullOfOrNull { p -> p.child(key) }
-                val type = prop("resourcetype") ?: throw IOException("WebDAV resource type unavailable")
-                val directory = type.child("collection") != null
-                if (self && children && !directory) throw IOException("Expected a WebDAV folder")
-                if (children == self) return@listingXml
-                val size = if (directory) null else prop("getcontentlength")?.text?.toLongOrNull()
-                val modified = prop("getlastmodified")?.text?.let(::httpTime)
-                result += CipherEntry(parts.lastOrNull().orEmpty(), directory, size, modified, prop("getetag")?.text?.takeIf(::strongETag))
+            parseWebDavProperties(it.response.body!!.byteStream(), target, children).map { item ->
+                CipherEntry(item.name, item.directory, item.size, item.modified, item.etag?.takeIf(::strongETag))
             }
-            if (!sawTarget || !children && result.size != 1) throw IOException("Incomplete WebDAV listing")
-            result
         }
     }
 

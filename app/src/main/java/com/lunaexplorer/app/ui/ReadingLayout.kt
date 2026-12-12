@@ -10,13 +10,17 @@ import com.artifex.mupdf.fitz.DisplayList
 import com.artifex.mupdf.fitz.DisplayListDevice
 import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.FileStream
+import com.artifex.mupdf.fitz.Font
 import com.artifex.mupdf.fitz.Image
 import com.artifex.mupdf.fitz.Matrix
+import com.artifex.mupdf.fitz.Page
 import com.artifex.mupdf.fitz.Path
 import com.artifex.mupdf.fitz.Point
+import com.artifex.mupdf.fitz.Quad
 import com.artifex.mupdf.fitz.Rect as FitzRect
 import com.artifex.mupdf.fitz.Story
 import com.artifex.mupdf.fitz.StructuredText
+import com.artifex.mupdf.fitz.StructuredTextWalker
 import com.artifex.mupdf.fitz.android.AndroidDrawDevice
 import com.lunaexplorer.app.storage.ReadingDocument
 import java.io.Closeable
@@ -31,7 +35,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 internal data class ReadingLink(val bounds: Rect, val target: String, val label: String)
-internal data class ReadingFrame(val bitmap: Bitmap, val text: String, val links: List<ReadingLink>)
+internal data class ReadingFrame(val bitmap: Bitmap, val text: String, val links: List<ReadingLink>, val width: Int)
 internal data class ReadingPosition(val section: Int, val page: Int, val y: Float)
 
 internal class ReadingLayout private constructor(
@@ -41,8 +45,10 @@ internal class ReadingLayout private constructor(
     private val slide: DisplayList?,
     val pageSize: IntSize,
     val pageCount: Int,
+    private val markdown: Boolean = false,
 ) : Closeable {
     private var closed = false
+    private val pageWidths = mutableMapOf<Int, Int>()
 
     suspend fun render(index: Int, pixelWidth: Int): ReadingFrame = coroutineScope {
         val cookie = Cookie()
@@ -62,40 +68,56 @@ internal class ReadingLayout private constructor(
     private fun render(index: Int, pixelWidth: Int, cookie: Cookie, checkActive: () -> Unit): ReadingFrame {
         checkActive()
         check(!closed)
-        val width = pageSize.width.toFloat()
-        val height = pageSize.height.toFloat()
-        val scale = minOf(pixelWidth.coerceAtLeast(1) / width, 4096f / maxOf(width, height),
-            sqrt(4_000_000f / (width * height)))
-        val bitmap = Bitmap.createBitmap(ceil(width * scale).toInt().coerceAtLeast(1),
-            ceil(height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val page = document?.loadPage(section, index)
         try {
-            val page = document?.loadPage(section, index)
+            val structured = page?.readingText(index) ?: slide!!.toStructuredText()
             try {
-                val device = AndroidDrawDevice(bitmap)
+                val width = pageWidth(index, structured, checkActive)
+                val height = pageSize.height
+                val scale = minOf(pixelWidth.coerceAtLeast(1).toFloat() / pageSize.width,
+                    4096f / maxOf(width, height), sqrt(4_000_000f / (width.toFloat() * height)))
+                val bitmap = Bitmap.createBitmap(ceil(width * scale).toInt().coerceAtLeast(1),
+                    ceil(height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
                 try {
-                    val matrix = Matrix(scale)
-                    if (page != null) page.run(device, matrix, cookie) else slide!!.run(device, matrix, cookie)
-                    device.close()
-                } finally { device.destroy() }
-                checkActive()
-                val structured = page?.toStructuredText() ?: slide!!.toStructuredText()
-                try {
+                    val device = AndroidDrawDevice(bitmap)
+                    try {
+                        val matrix = Matrix(scale)
+                        if (page != null) page.run(device, matrix, cookie) else slide!!.run(device, matrix, cookie)
+                        device.close()
+                    } finally { device.destroy() }
+                    checkActive()
                     val links = page?.links.orEmpty()
                     val localLinks = try {
                         links.mapNotNull { link ->
                             checkActive()
-                            val bounds = link.bounds.toRect().intersect(Rect(0f, 0f, width, height))
+                            val bounds = link.bounds.toRect().intersect(Rect(0f, 0f, width.toFloat(), height.toFloat()))
                             if (bounds.isEmpty || !bounds.isFinite || link.isExternal || link.uri.startsWith("//")) return@mapNotNull null
                             val label = structured.copy(Point(bounds.left, bounds.center.y), Point(bounds.right, bounds.center.y)).trim()
                             ReadingLink(bounds, link.uri, label.ifEmpty { link.uri })
                         }
                     } finally { links.forEach { it.destroy() } }
-                    return ReadingFrame(bitmap, structured.asText(), localLinks)
-                } finally { structured.destroy() }
-            } finally { page?.destroy() }
-        } catch (error: Throwable) {
-            bitmap.recycle()
-            throw error
+                    return ReadingFrame(bitmap, structured.asText(), localLinks, width)
+                } catch (error: Throwable) {
+                    bitmap.recycle()
+                    throw error
+                }
+            } finally { structured.destroy() }
+        } finally { page?.destroy() }
+    }
+
+    private fun Page.readingText(index: Int): StructuredText = when {
+        !markdown -> toStructuredText()
+        index in pageWidths -> toStructuredText("clip=no")
+        // HTML pages can paint overflowing tables beyond their reported bounds.
+        else -> toStructuredText("clip=no,vectors=yes")
+    }
+
+    private fun pageWidth(index: Int, text: StructuredText, checkActive: () -> Unit): Int {
+        if (!markdown) return pageSize.width
+        return pageWidths.getOrPut(index) {
+            val edge = ReadingRightEdge(pageSize.width.toFloat(), checkActive)
+            text.walk(edge)
+            if (edge.right > pageSize.width + 1f) ceil(edge.right + 8f).toInt() else pageSize.width
         }
     }
 
@@ -112,7 +134,8 @@ internal class ReadingLayout private constructor(
         check(!closed)
         val page = document?.loadPage(section, index)
         try {
-            val text = page?.toStructuredText() ?: slide!!.toStructuredText()
+            val text = page?.let { if (markdown) it.toStructuredText("clip=no") else it.toStructuredText() }
+                ?: slide!!.toStructuredText()
             try {
                 val from = Point(start.x, start.y)
                 val to = Point(end.x, end.y)
@@ -132,11 +155,11 @@ internal class ReadingLayout private constructor(
         return buildString {
             for (index in range.first.page..range.last.page) {
                 checkActive()
-                val (from, to) = range.points(index, pageSize)
                 val page = document?.loadPage(section, index)
                 try {
-                    val structured = page?.toStructuredText() ?: slide!!.toStructuredText()
+                    val structured = page?.readingText(index) ?: slide!!.toStructuredText()
                     val part = try {
+                        val (from, to) = range.points(index, IntSize(pageWidth(index, structured, checkActive), pageSize.height))
                         val a = Point(from.x, from.y)
                         val b = Point(to.x, to.y)
                         if (range.word) structured.snapSelection(a, b, StructuredText.SELECT_WORDS)
@@ -172,22 +195,73 @@ internal class ReadingLayout private constructor(
             try {
                 document = Document.openDocument(stream, "application/epub+zip")
                 check(document.countChapters() == book.sections.size) { "A chapter could not be read." }
-                document.style(true, "")
-                // Adjust the layout width as well as em so absolute sizes from publisher CSS scale too.
-                val scale = 100f / textSize
-                document.layout(width * scale, height * scale, 16f)
-                checkActive()
-                val count = document.countPages(section)
-                require(count in 1..100_000) { "This section is too large to preview." }
-                val page = document.loadPage(section, 0)
-                val size = try { page.bounds.toSize() } finally { page.destroy() }
-                return ReadingLayout(section, document, stream, null, size, count)
+                return paginate(document, section, width, height, textSize, checkActive, stream)
             } catch (error: Throwable) {
                 try { document?.destroy() } finally { stream.close() }
                 throw error
             }
         }
+
+        fun open(bytes: ByteArray, mimeType: String, width: Int, height: Int, textSize: Int,
+            checkActive: () -> Unit): ReadingLayout {
+            checkActive()
+            // Fitz 1.28.5 treats the archive argument as an accelerator byte array.
+            val document = Document.openDocument(bytes, mimeType)
+            try {
+                require(document.isReflowable && document.countChapters() == 1) { "This document could not be opened." }
+                return paginate(document, 0, width, height, textSize, checkActive, markdown = mimeType == "text/markdown")
+            } catch (error: Throwable) {
+                document.destroy()
+                throw error
+            }
+        }
+
+        private fun paginate(document: Document, section: Int, width: Int, height: Int, textSize: Int,
+            checkActive: () -> Unit, stream: FileStream? = null, markdown: Boolean = false): ReadingLayout {
+            document.style(true, if (markdown) MARKDOWN_TABLE_CSS else "")
+            // Scaling the layout width also scales absolute sizes from publisher CSS.
+            val scale = 100f / textSize
+            document.layout(width * scale, height * scale, 16f)
+            checkActive()
+            val count = document.countPages(section)
+            require(count in 1..100_000) { "This section is too large to preview." }
+            val page = document.loadPage(section, 0)
+            val size = try { page.bounds.toSize() } finally { page.destroy() }
+            return ReadingLayout(section, document, stream, null, size, count, markdown)
+        }
     }
+}
+
+private const val MARKDOWN_TABLE_CSS = """
+    table { border-collapse: collapse; margin: .65em 0; page-break-inside: auto; }
+    th, td { border: 1pt solid #ccc; padding: .35em .55em; vertical-align: top; }
+    th { background-color: #eef0f3; text-align: left; }
+    th[align="center"], td[align="center"] { text-align: center; }
+    th[align="right"], td[align="right"] { text-align: right; }
+"""
+
+private class ReadingRightEdge(initial: Float, private val checkActive: () -> Unit) : StructuredTextWalker {
+    var right = initial
+        private set
+    private var characters = 0
+
+    private fun include(bounds: FitzRect) {
+        checkActive()
+        if (bounds.x1.isFinite()) right = maxOf(right, bounds.x1)
+    }
+
+    override fun beginTextBlock(bounds: FitzRect, flags: Int) = include(bounds)
+    override fun onVector(bounds: FitzRect, info: StructuredTextWalker.VectorInfo, argb: Int) = include(bounds)
+    override fun onImageBlock(bounds: FitzRect, transform: Matrix, image: Image) = Unit
+    override fun endTextBlock() = Unit
+    override fun beginLine(bounds: FitzRect, wmode: Int, direction: Point) = Unit
+    override fun endLine() = Unit
+    override fun onChar(c: Int, origin: Point, font: Font, size: Float, quad: Quad, argb: Int, flags: Int, bidi: Int) {
+        font.destroy()
+        if (++characters % 1024 == 0) checkActive()
+    }
+    override fun beginStruct(standard: String, raw: String, index: Int) = Unit
+    override fun endStruct() = Unit
 }
 
 private fun FitzRect.toRect(): Rect = Rect(x0, y0, x1, y1)

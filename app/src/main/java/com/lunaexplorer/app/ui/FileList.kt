@@ -52,6 +52,9 @@ import com.lunaexplorer.app.storage.SystemNames
 import com.lunaexplorer.app.storage.VirtualFolderMatch
 import com.lunaexplorer.core.*
 import com.lunaexplorer.app.model.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun BrowserContent(
@@ -60,13 +63,19 @@ internal fun BrowserContent(
     actions: LunaActions,
     onOpen: (Entry) -> Unit,
     onPackage: (Entry) -> Unit,
+    pickedFiles: Set<NodeRef> = emptySet(),
+    onPick: (Entry) -> Unit = {},
 ) {
+    val picker = actions.filePicker
     val tabScrollState = rememberSaveableStateHolder()
     val archives = LocalArchives.current
     val virtual = state.view as? View.VirtualFolder
     val listingLocation = (state.view as? View.Folder)?.listingLocation
-    val openEntry: (Entry) -> Unit = remember(viewModel, archives, state.selected.isEmpty(), listingLocation) { { entry ->
+    val pickEntry by rememberUpdatedState(onPick)
+    val openEntry: (Entry) -> Unit = remember(viewModel, archives, state.selected.isEmpty(), listingLocation, picker != null) { { entry ->
         when {
+            picker != null && entry.directory -> viewModel.openFolder(entry, listingLocation)
+            picker != null -> pickEntry(entry)
             state.selected.isNotEmpty() -> viewModel.toggleSelection(entry.ref)
             entry.directory -> viewModel.openFolder(entry, listingLocation)
             viewModel.packages.isPackage(entry) -> onPackage(entry)
@@ -74,6 +83,17 @@ internal fun BrowserContent(
             else -> onOpen(entry)
         }
     } }
+    val selected = if (picker != null) pickedFiles else state.selected
+    val rows = state.entries
+    val sections = state.rowSections
+    val (visibleRows, visibleSections) = remember(rows, sections, picker?.canPick) {
+        if (picker == null) rows to sections else filePickerRows(rows, sections, picker.canPick)
+    }
+    fun selectionFor(entry: Entry): (() -> Unit)? = when {
+        picker == null -> ({ viewModel.toggleSelection(entry.ref) })
+        !entry.directory -> ({ pickEntry(entry) })
+        else -> null
+    }
     val density = LocalDensity.current
     val rowThumb = remember(density) { with(density) { 40.dp.roundToPx() } }
     val tileThumb = remember(density) { with(density) { 108.dp.roundToPx() } }
@@ -135,7 +155,7 @@ internal fun BrowserContent(
     val hereHovered = areaHover.value != null && areaHover.value?.ref == state.dropHere?.ref
 
     // Background stays present (transparent when idle) so the modifier chain doesn't change mid-drag.
-    Box(Modifier.fillMaxSize().lunaDropTarget(areaTarget)
+    Box(Modifier.fillMaxSize().then(if (picker == null) Modifier.lunaDropTarget(areaTarget) else Modifier)
         .background(if (hereHovered) MaterialTheme.colorScheme.tertiaryContainer else Color.Transparent)) {
         when {
             !state.ready -> EmptyState(Icons.Outlined.NightlightRound, "Opening", null)
@@ -163,6 +183,11 @@ internal fun BrowserContent(
                     actions.unlockVault { proved -> if (proved && viewModel.vault.open()) viewModel.reopen() }
                 },
                 secondary = "Try again" to { viewModel.refresh() })
+            state.error != null && state.entries.isEmpty() && !state.loading && state.webDavReview != null &&
+                state.webDavReview == state.location?.ref ->
+                key(state.activeTabId, state.webDavReview) {
+                    WebDavFolderCertificateFailure(state.webDavReview, state.error, viewModel)
+                }
             state.error != null && state.entries.isEmpty() -> EmptyState(
                 Icons.Outlined.FolderOff, "Can't open this folder", state.error,
                 primary = if (state.errorReason == StorageError.PERMISSION) {
@@ -175,11 +200,13 @@ internal fun BrowserContent(
             state.entries.isEmpty() && !state.loading && !state.searching ->
                 when {
                     virtual != null -> EmptyState(Icons.Outlined.SearchOff, "No indexed matches", null,
-                        primary = "Edit virtual folder" to { viewModel.openVirtualFolderSettings(virtual.id) })
+                        primary = if (picker == null) "Edit virtual folder" to { viewModel.openVirtualFolderSettings(virtual.id) } else null)
                     state.searchActive -> EmptyState(Icons.Outlined.SearchOff, "Nothing found", null,
                         primary = "Close search" to { viewModel.closeSearch() })
                     else -> EmptyState(Icons.Outlined.FolderOpen, "Empty folder", null)
                 }
+            visibleRows.isEmpty() && !state.loading && !state.searching -> EmptyState(
+                Icons.Outlined.SearchOff, "No matching files", null)
             else -> Column(Modifier.fillMaxSize()) {
                 state.error?.let { error ->
                     Surface(color = MaterialTheme.colorScheme.errorContainer) {
@@ -203,7 +230,7 @@ internal fun BrowserContent(
                             onRefresh = viewModel::pullToRefresh,
                         )) {
                         val mode = laidOut.view
-                        val selecting = state.selected.isNotEmpty()
+                        val selecting = selected.isNotEmpty()
                         if (mode.grid) {
                             val chosen = if (mode == ViewMode.GRID_CUSTOM) laidOut.gridCell else 0
                             val cell = (if (chosen > 0) chosen else mode.cell).dp
@@ -212,17 +239,19 @@ internal fun BrowserContent(
                                 contentPadding = PaddingValues(8.dp, 8.dp, 8.dp, 12.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                val rows = state.entries
-                                val runs = state.rowSections
+                                val rows = visibleRows
+                                val runs = visibleSections
                                 val tile: @Composable (Entry) -> Unit = { entry ->
                                     val match = virtual?.matches?.get(entry.ref)
-                                    FileTile(entry, entry.ref in state.selected, selecting, tileThumb,
+                                    FileTile(entry, entry.ref in selected, selecting, tileThumb,
                                         gallery = mode == ViewMode.GALLERY,
                                         hoveredByArea = areaHover.value?.ref == entry.ref,
-                                        match = match, onMatch = { viewModel.openVirtualPage(entry) }, networkReads = virtual == null,
-                                        onClick = { openEntry(entry) }, onSelect = { viewModel.toggleSelection(entry.ref) },
-                                        onDrag = { viewModel.beginDrag(entry) },
-                                        onDrop = if (entry.directory) ({ items: List<Entry> ->
+                                        match = match, onMatch = if (picker == null) ({ viewModel.openVirtualPage(entry) }) else null,
+                                        networkReads = virtual == null,
+                                        onClick = { openEntry(entry) },
+                                        onSelect = selectionFor(entry),
+                                        onDrag = if (picker == null) ({ viewModel.beginDrag(entry) }) else null,
+                                        onDrop = if (picker == null && entry.directory) ({ items: List<Entry> ->
                                             viewModel.dropOnto(items, entry.ref, entry.name)
                                         }) else null)
                                 }
@@ -243,17 +272,19 @@ internal fun BrowserContent(
                         } else {
                             FastLazyColumn(Modifier.fillMaxSize(), state = listState,
                                 contentPadding = PaddingValues(bottom = 12.dp)) {
-                                val rows = state.entries
-                                val runs = state.rowSections
+                                val rows = visibleRows
+                                val runs = visibleSections
                                 val row: @Composable (Entry) -> Unit = { entry ->
                                     val match = virtual?.matches?.get(entry.ref)
-                                    FileRow(entry, entry.ref in state.selected, selecting, rowThumb,
+                                    FileRow(entry, entry.ref in selected, selecting, rowThumb,
                                         mode = mode,
                                         hoveredByArea = areaHover.value?.ref == entry.ref,
-                                        match = match, onMatch = { viewModel.openVirtualPage(entry) }, networkReads = virtual == null,
-                                        onClick = { openEntry(entry) }, onSelect = { viewModel.toggleSelection(entry.ref) },
-                                        onDrag = { viewModel.beginDrag(entry) },
-                                        onDrop = if (entry.directory) ({ items: List<Entry> ->
+                                        match = match, onMatch = if (picker == null) ({ viewModel.openVirtualPage(entry) }) else null,
+                                        networkReads = virtual == null,
+                                        onClick = { openEntry(entry) },
+                                        onSelect = selectionFor(entry),
+                                        onDrag = if (picker == null) ({ viewModel.beginDrag(entry) }) else null,
+                                        onDrop = if (picker == null && entry.directory) ({ items: List<Entry> ->
                                             viewModel.dropOnto(items, entry.ref, entry.name)
                                         }) else null)
                                 }
@@ -285,6 +316,21 @@ internal fun BrowserContent(
     }
 }
 
+private fun filePickerRows(rows: List<Entry>, sections: List<SectionRun>, canPick: (Entry) -> Boolean): Pair<List<Entry>, List<SectionRun>> {
+    val visible = { entry: Entry -> entry.directory || canPick(entry) }
+    if (sections.isEmpty()) return rows.filter(visible) to emptyList()
+    val entries = ArrayList<Entry>()
+    val filteredSections = buildList {
+        for (section in sections) {
+            val start = entries.size
+            rows.subList(section.start, section.end).filterTo(entries, visible)
+            val count = entries.size - start
+            if (count > 0) add(SectionRun(section.label, start, count))
+        }
+    }
+    return entries to filteredSections
+}
+
 /** Opaque so rows do not show through a sticky header as they scroll under it. */
 @Composable
 private fun SectionHeaderRow(label: String) {
@@ -310,12 +356,12 @@ private fun FileRow(
     thumbPx: Int,
     mode: ViewMode,
     onClick: () -> Unit,
-    onSelect: () -> Unit,
-    onDrag: () -> List<Entry>,
+    onSelect: (() -> Unit)?,
+    onDrag: (() -> List<Entry>)?,
     onDrop: ((List<Entry>) -> Unit)?,
     hoveredByArea: Boolean,
     match: VirtualFolderMatch?,
-    onMatch: () -> Unit,
+    onMatch: (() -> Unit)?,
     networkReads: Boolean,
 ) {
     val compact = mode == ViewMode.COMPACT
@@ -337,6 +383,9 @@ private fun FileRow(
     val scale = LocalDensity.current.density
     val direction = LocalLayoutDirection.current
     val colours = dragColours()
+    val drag = if (onDrag != null) Modifier.lunaDragSource(view, entry.ref, scale, direction, colours) {
+        DragPickup(onDrag(), visual.value)
+    } else Modifier
     Row(Modifier.fillMaxWidth()
         .background(when {
             hovered -> MaterialTheme.colorScheme.tertiaryContainer
@@ -346,25 +395,27 @@ private fun FileRow(
         .then(if (onDrop != null) Modifier.lunaDropTarget(target) else Modifier)
         // No onLongClick: it would compete with the drag source's long press and prevent pickup.
         .combinedClickable(onClick = onClick, role = Role.Button)
-        .lunaDragSource(view, entry.ref, scale, direction, colours) { DragPickup(onDrag(), visual.value) }
+        .then(drag)
         .semantics {
             this.selected = selected
             // Accessibility long-click; the pointer long press belongs to the drag source.
-            onLongClick(label = "Select ${entry.name}") { onSelect(); true }
+            if (onSelect != null) onLongClick(label = "Select ${entry.name}") { onSelect(); true }
         }
         .heightIn(min = if (compact) 40.dp else if (detailed) 66.dp else 58.dp)
         .padding(start = 6.dp, end = 14.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(if (compact) 32.dp else 44.dp)
-            .combinedClickable(onClick = onSelect, role = Role.Checkbox), contentAlignment = Alignment.Center) {
+            .then(if (onSelect != null) Modifier.combinedClickable(onClick = onSelect, role = Role.Checkbox) else Modifier),
+            contentAlignment = Alignment.Center) {
+            val selectLabel = "Select ${entry.name}".takeIf { onSelect != null }
             when {
                 selected -> Icon(Icons.Outlined.CheckCircle, "Deselect ${entry.name}", tint = MaterialTheme.colorScheme.primary)
-                selecting -> Icon(Icons.Outlined.RadioButtonUnchecked, "Select ${entry.name}", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                thumbnail != null -> Image(thumbnail, "Select ${entry.name}",
+                selecting && onSelect != null -> Icon(Icons.Outlined.RadioButtonUnchecked, selectLabel, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                thumbnail != null -> Image(thumbnail, selectLabel,
                     Modifier.size(38.dp).clip(RoundedCornerShape(5.dp)), contentScale = ContentScale.Crop, alpha = fade)
-                appIcon != null -> Image(appIcon, "Select ${entry.name}",
+                appIcon != null -> Image(appIcon, selectLabel,
                     Modifier.size(if (compact) 24.dp else 30.dp), alpha = fade)
-                else -> KindIcon(kind.icon, kind.hue, "Select ${entry.name}", plainSize = 26.dp,
+                else -> KindIcon(kind.icon, kind.hue, selectLabel, plainSize = 26.dp,
                     badgeSize = if (compact) 26.dp else 36.dp, plainTint = tint, dimmed = entry.capabilities.isEmpty(),
                     label = badgeLabel(entry, kind), fill = badgeFill(entry, kind), modifier = Modifier.alpha(fade))
             }
@@ -384,7 +435,7 @@ private fun FileRow(
             }
             if (match != null) VirtualMatchDetail(match, onMatch.takeUnless { selecting })
         }
-        if (entry.directory && !selecting) {
+        if (entry.directory && (!selecting || onSelect == null)) {
             Icon(Icons.Outlined.ChevronRight, null, Modifier.padding(start = 8.dp).size(16.dp).alpha(textFade),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -406,12 +457,12 @@ private fun FileTile(
     thumbPx: Int,
     gallery: Boolean,
     onClick: () -> Unit,
-    onSelect: () -> Unit,
-    onDrag: () -> List<Entry>,
+    onSelect: (() -> Unit)?,
+    onDrag: (() -> List<Entry>)?,
     onDrop: ((List<Entry>) -> Unit)?,
     hoveredByArea: Boolean,
     match: VirtualFolderMatch?,
-    onMatch: () -> Unit,
+    onMatch: (() -> Unit)?,
     networkReads: Boolean,
 ) {
     val thumbnail = rememberThumbnail(entry, thumbPx, folders = true, networkReads = networkReads)
@@ -430,6 +481,9 @@ private fun FileTile(
     val scale = LocalDensity.current.density
     val direction = LocalLayoutDirection.current
     val colours = dragColours()
+    val drag = if (onDrag != null) Modifier.lunaDragSource(view, entry.ref, scale, direction, colours) {
+        DragPickup(onDrag(), visual.value)
+    } else Modifier
     Column(Modifier.fillMaxWidth()
         .background(when {
             hovered -> MaterialTheme.colorScheme.tertiaryContainer
@@ -438,10 +492,10 @@ private fun FileTile(
         }, RoundedCornerShape(10.dp))
         .then(if (onDrop != null) Modifier.lunaDropTarget(target) else Modifier)
         .combinedClickable(onClick = onClick, role = Role.Button)
-        .lunaDragSource(view, entry.ref, scale, direction, colours) { DragPickup(onDrag(), visual.value) }
+        .then(drag)
         .semantics {
             this.selected = selected
-            onLongClick(label = "Select ${entry.name}") { onSelect(); true }
+            if (onSelect != null) onLongClick(label = "Select ${entry.name}") { onSelect(); true }
         }
         .padding(if (gallery) 2.dp else 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
@@ -453,7 +507,7 @@ private fun FileTile(
                     dimmed = entry.capabilities.isEmpty(), label = badgeLabel(entry, kind), fill = badgeFill(entry, kind),
                     modifier = Modifier.alpha(fade))
             }
-            if (selecting) {
+            if (selecting && onSelect != null) {
                 Box(Modifier.align(Alignment.TopEnd).size(40.dp).combinedClickable(onClick = onSelect, role = Role.Checkbox),
                     contentAlignment = Alignment.Center) {
                     Icon(if (selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
@@ -506,6 +560,31 @@ private fun rowDetail(entry: Entry): String = listOfNotNull(
     entry.modified?.let(::formatDate),
     if (!entry.directory && Capability.READ !in entry.capabilities) "No access" else null,
 ).joinToString("  ·  ")
+
+@Composable
+private fun WebDavFolderCertificateFailure(ref: NodeRef, error: String, viewModel: BrowserViewModel) {
+    val review = rememberWebDavTrustReview(viewModel)
+    val scope = rememberCoroutineScope()
+    var reviewing by remember { mutableStateOf(false) }
+    EmptyState(Icons.Outlined.FolderOff, "Can't open this folder", error,
+        primary = if (reviewing) null else "Review certificate" to {
+            if (!reviewing) {
+                reviewing = true
+                scope.launch {
+                    try {
+                        viewModel.reviewWebDavFolder(ref, review)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        ensureActive()
+                        viewModel.showMessage(failure.message ?: "Could not verify the WebDAV TLS connection")
+                    } finally {
+                        reviewing = false
+                    }
+                }
+            }
+        }, secondary = if (reviewing) null else "Try again" to viewModel::refresh)
+}
 
 @Composable
 private fun EmptyState(

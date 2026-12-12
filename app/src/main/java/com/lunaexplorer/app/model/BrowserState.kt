@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.model
 
 import com.lunaexplorer.app.storage.transfer.TransferAccount
+import com.lunaexplorer.app.storage.webdav.WebDavAccount
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.shizuku.HelperState
 import com.lunaexplorer.app.storage.smb.SmbAccount
@@ -13,6 +14,7 @@ data class ExtractPlan(
     val password: String = "",
     val deleteAfter: Boolean = false,
     val keepBoth: Boolean = false,
+    val overwriteSource: Boolean = false,
 )
 
 /** With [extract] set, the entry is an archive to unpack at the paste target, not a file to copy. */
@@ -20,7 +22,8 @@ data class Clipboard(val entries: List<Entry>, val move: Boolean, val extract: E
     val expectedSources: List<ExpectedOperationSource> = emptyList())
 
 @Serializable
-data class ConflictRow(val ref: NodeRef? = null, val directory: Boolean = false, val name: String = "")
+data class ConflictRow(val ref: NodeRef? = null, val directory: Boolean = false, val name: String = "",
+    val canMerge: Boolean = true)
 
 data class QueueItem(
     val id: String, val title: String, val status: String,
@@ -30,7 +33,8 @@ data class QueueItem(
     val conflicts: List<ConflictRow> = emptyList(),
     val interruptionDismissed: Boolean = false,
 ) {
-    val conflictFolders: Boolean get() = conflicts.any { it.directory }
+    internal val isHistoryEntry: Boolean get() = status.uppercase() !in RUNNING_OPERATIONS && !status.equals("CONFLICT", ignoreCase = true)
+    val conflictFolders: Boolean get() = conflicts.any { it.directory && it.canMerge }
     val conflictFiles: Boolean get() = conflicts.any { !it.directory }
     val conflictNames: List<String> get() = conflicts.map { it.name }
 }
@@ -78,6 +82,7 @@ data class BrowserState(
     /** True only for user-requested refreshes, not initial folder loads. */
     val refreshing: Boolean = false,
     val errorReason: StorageError? = null,
+    val webDavReview: NodeRef? = null,
     val fullAccess: Boolean = false,
     val helper: HelperState = HelperState.OFF,
     val clipboard: Clipboard? = null, val message: String? = null,
@@ -89,6 +94,7 @@ data class BrowserState(
     val smbAccounts: List<SmbAccount> = emptyList(),
     val b2Accounts: List<B2Account> = emptyList(),
     val transferAccounts: List<TransferAccount> = emptyList(),
+    val webDavAccounts: List<WebDavAccount> = emptyList(),
     val webDavCertificates: Map<String, String> = emptyMap(),
     /** Outside [Preferences] because it identifies the vault's encryption key and must survive a preference reset. */
     val vaultLocked: Boolean = false,
@@ -98,6 +104,8 @@ data class BrowserState(
     val vaultShare: List<Entry>? = null,
     val saveIncoming: List<Entry> = emptyList(),
     val operations: List<QueueItem> = emptyList(),
+    val moreOperationHistory: Boolean = false,
+    val queueFocus: String? = null,
 ) {
     val tab: BrowserTab? get() = tabs.find { it.id == activeTabId }
     val inBrowserHistory: Boolean get() = screen == Screen.BROWSER && tab?.let { it.index > it.floor } == true

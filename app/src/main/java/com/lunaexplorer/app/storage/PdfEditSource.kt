@@ -90,8 +90,8 @@ internal class PdfEditSource private constructor(
                     entry.size?.let { it != size } == true || entry.link != after.link) {
                     throw StorageException(StorageError.CONFLICT, "The PDF changed while it was opening")
                 }
-                val parent = if (entry.link) null else replacementFolder(provider, entry)
-                return PdfEditSource(entry, size, parent,
+                val parent = provider.replacementFolder(entry)
+                return PdfEditSource(entry, size, parent?.ref,
                     ExpectedReplacement(ref, entry.modified, entry.version, size, digest.digest().toHexString()), file, memory)
             } catch (failure: Throwable) {
                 try { memory?.close() } finally { file?.delete() }
@@ -99,19 +99,24 @@ internal class PdfEditSource private constructor(
             }
         }
 
-        private suspend fun replacementFolder(provider: StorageProvider, entry: Entry): NodeRef? = try {
-            provider.parentOf(entry.ref)?.takeIf { parent ->
-                val folder = provider.stat(parent)
-                folder.directory && Capability.CREATE in folder.capabilities &&
-                    (Capability.ATOMIC_REPLACE in folder.capabilities || Capability.REPLACE in folder.capabilities &&
-                        Capability.RENAME in entry.capabilities && Capability.DELETE in entry.capabilities)
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            currentCoroutineContext().ensureActive()
-            null
+    }
+}
+
+internal suspend fun StorageProvider.replacementFolder(entry: Entry, parent: NodeRef? = null): Entry? {
+    if (entry.directory || entry.link || Capability.READ !in entry.capabilities) return null
+    return try {
+        val parentRef = parent ?: parentOf(entry.ref) ?: return null
+        val folder = stat(parentRef)
+        folder.takeIf {
+            it.directory && Capability.CREATE in it.capabilities &&
+                (Capability.ATOMIC_REPLACE in it.capabilities || Capability.REPLACE in it.capabilities &&
+                    Capability.RENAME in entry.capabilities && Capability.DELETE in entry.capabilities)
         }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        currentCoroutineContext().ensureActive()
+        null
     }
 }
 

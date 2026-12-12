@@ -119,4 +119,25 @@ class ProcedureQueueTest {
         assertNull(database.claimNext())
         assertEquals(listOf(procedure.id), database.procedureRuns.value.map { it.id })
     }
+
+    @Test fun `clearing history retains a paused schedule and does not replay consumed occurrences`() = runBlocking {
+        val first = request(id = "procedure:clean:1000")
+        val next = request(id = "procedure:clean:900")
+        assertTrue(database.enqueueProcedure(first, "Clean", scheduled = true))
+        assertEquals(first, database.claimNext())
+        database.finish(first.id, "FAILED", "Inspect results")
+        database.clearHistory()
+        reopen()
+        assertFalse(database.enqueueProcedure(next, "Clean", scheduled = true))
+        assertEquals(setOf("clean"), database.pausedProcedureSchedules.value)
+        assertTrue(database.procedureRuns.value.isEmpty())
+
+        val manual = request()
+        assertTrue(database.enqueueProcedure(manual, "Clean"))
+        assertEquals(manual, database.claimNext())
+        database.finish(manual.id, "SUCCEEDED", "Done")
+        database.deleteHistoryEntry(manual.id)
+        assertFalse(database.enqueueProcedure(first, "Clean", scheduled = true))
+        assertTrue(database.enqueueProcedure(next, "Clean", scheduled = true))
+    }
 }

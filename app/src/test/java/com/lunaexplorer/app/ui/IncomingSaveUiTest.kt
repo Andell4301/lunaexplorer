@@ -3,8 +3,12 @@ package com.lunaexplorer.app.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.ui.test.*
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.model.Bookmark
+import com.lunaexplorer.app.model.BookmarkList
+import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.storage.FakeShareProvider
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -47,8 +51,18 @@ class IncomingSaveUiTest : RobolectricBrowserUiTest() {
         assertArrayEquals(bytes, file.readBytes())
     }
 
-    @Test fun shareSheetCopiesSeveralFilesIntoTheSameFolder() {
+    @Test fun shareSheetFavoriteOpensFilenameReviewAndCopiesTheBatch() {
         awaitListing()
+        val destination = File(fixture.directory, "alpha")
+        compose.runOnUiThread {
+            val bookmarks = ViewModelProvider(compose.activity)[BrowserViewModel::class.java].bookmarks
+            val receipts = Bookmark("Receipts", Destination.Place(path = destination.absolutePath))
+            bookmarks.copyTo(receipts, BookmarkList.HOME)
+            val model = ViewModelProvider(compose.activity)[BrowserViewModel::class.java]
+            val saved = model.state.value.homeBookmarks.single { it.title == receipts.title }
+            bookmarks.favoriteForSaving(saved, BookmarkList.HOME, true)
+            bookmarks.copyTo(Bookmark("Other folder", Destination.Place(path = fixture.directory.absolutePath)), BookmarkList.HOME)
+        }
         FakeShareProvider.reset()
         Robolectric.buildContentProvider(FakeShareProvider::class.java).create(FakeShareProvider.AUTHORITY)
         val files = linkedMapOf("first # report.txt" to "first attachment", " second.txt " to "second attachment")
@@ -63,7 +77,13 @@ class IncomingSaveUiTest : RobolectricBrowserUiTest() {
         }
         deliver(Intent(Intent.ACTION_SEND_MULTIPLE).setType("text/plain")
             .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris)))
-        val destination = chooseDestination()
+        val inDialog = hasAnyAncestor(isDialog())
+        val favorite = hasText("Receipts") and inDialog
+        awaitCondition("Pinned destination is available", 15_000) { compose.onAllNodes(favorite).fetchSemanticsNodes().size == 1 }
+        compose.onNode(hasText("Other folder") and inDialog).assertDoesNotExist()
+        compose.onNode(favorite).performClick()
+        awaitText("Save 2 files")
+        compose.onNode(hasText(destination.absolutePath) and inDialog).assertExists()
         compose.onNode(hasText("Save") and hasAnyAncestor(isDialog())).performClick()
         awaitCondition("Published both shared files in one operation", 30_000) {
             files.keys.all { File(destination, it).isFile } &&

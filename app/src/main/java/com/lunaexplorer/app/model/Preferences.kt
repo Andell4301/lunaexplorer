@@ -40,6 +40,7 @@ enum class HomeTool(val label: String) {
 }
 
 const val RECENT_LOCATION_LIMIT = 30
+internal val OPERATION_HISTORY_LIMIT_RANGE = 1..10_000
 
 enum class VideoExitBehavior(val label: String) {
     PICTURE_IN_PICTURE("Picture in picture"),
@@ -104,8 +105,11 @@ data class Preferences(
     val vaultThumbnailOverrides: Map<String, Int> = emptyMap(),
     val vaultLockTimeoutMinutes: Int = 5,
     val blockVaultScreenshots: Boolean = true,
+    val moveOnVaultImport: Boolean = false,
     val appScreenLock: Boolean = false,
-    val playbackWhileAppLocked: Boolean = false,
+    val appScreenLockTimeoutSeconds: Int = 0,
+    val playbackWhileAppLocked: Boolean = true,
+    val pipWhileAppLocked: Boolean = true,
     val networkThumbnails: Map<String, NetworkThumbnails> = emptyMap(),
     val showDeviceRoot: Boolean = false,
     val shizuku: Boolean = false,
@@ -114,6 +118,8 @@ data class Preferences(
     val accentSeed: Int = 0xFF2F6F66.toInt(),
     val confirmDelete: Boolean = true,
     val recycleBin: Boolean = true,
+    val overwriteDeleteDefault: OverwriteDeleteDefault = OverwriteDeleteDefault.VAULT_IMPORTS,
+    val operationHistoryLimit: Int? = null,
     /** Applies even when [confirmDelete] is off. */
     val warnLargeDelete: Boolean = false,
     val largeDeleteGb: Int = 10,
@@ -166,6 +172,8 @@ data class Preferences(
     val requestEmojiFontOnStartup: Boolean = false,
     val explorerMenus: ExplorerMenus = ExplorerMenus(),
 ) {
+    val overwriteBeforeDelete: Boolean get() = overwriteDeleteDefault == OverwriteDeleteDefault.EVERYWHERE
+
     fun thumbnailsOn(provider: String): NetworkThumbnails = networkThumbnails.on(provider)
 
     fun vaultThumbnailBytes(vaultId: String): Long =
@@ -190,5 +198,9 @@ data class SessionChoices(
 )
 
 enum class DropAction(val label: String) { ASK("Ask every time"), COPY("Always copy"), MOVE("Always move") }
+
+enum class OverwriteDeleteDefault(val label: String) {
+    OFF("Off"), VAULT_IMPORTS("Vault imports only"), EVERYWHERE("Everywhere")
+}
 
 enum class VersionedDelete(val label: String) { ASK("Ask every time"), HIDE("Hide, keeping old versions"), PURGE("Delete every version") }

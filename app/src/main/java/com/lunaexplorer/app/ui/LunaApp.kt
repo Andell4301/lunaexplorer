@@ -54,6 +54,14 @@ data class LunaActions(
     val requestNotifications: () -> Unit = { },
     val authenticateFileVault: suspend () -> Boolean = { false },
     val authenticateVaultHub: suspend () -> Boolean = authenticateFileVault,
+    val filePicker: FilePickerActions? = null,
+)
+
+data class FilePickerActions(
+    val allowMultiple: Boolean,
+    val canPick: (Entry) -> Boolean,
+    val isPicking: Boolean,
+    val onCancel: () -> Unit,
 )
 
 internal val LocalPinching = compositionLocalOf { false }
@@ -144,6 +152,20 @@ private fun LunaScaffold(
     actions: LunaActions,
     windowDensity: Density,
 ) {
+    val picker = actions.filePicker
+    var picked by remember(viewModel) { mutableStateOf(emptyMap<NodeRef, Entry>()) }
+    val unlocked by viewModel.unlockedFileVaults.collectAsState()
+    LaunchedEffect(unlocked) {
+        picked = picked.filterKeys { !it.isVaultEntry || it.provider in unlocked }
+    }
+    fun pick(entry: Entry) {
+        if (picker == null || picker.isPicking || !picker.canPick(entry)) return
+        picked = when {
+            entry.ref in picked -> picked - entry.ref
+            picker.allowMultiple -> picked + (entry.ref to entry)
+            else -> mapOf(entry.ref to entry)
+        }
+    }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbars = remember { SnackbarHostState() }
@@ -166,7 +188,10 @@ private fun LunaScaffold(
         }
         scope.launch {
             val remembered = runCatching { viewModel.openWith.defaultFor(entry) }.getOrNull()
-            if (remembered == null) { show(Overlay.Opening(entry)); return@launch }
+            if (remembered == null) {
+                show(Overlay.Opening(entry))
+                return@launch
+            }
             val kind = internalTargets(entry, viewModel.archives).firstOrNull { it.second.key == remembered.target }?.first
             when {
                 kind == ViewerKind.NONE -> viewModel.browseArchive(entry)
@@ -209,9 +234,14 @@ private fun LunaScaffold(
             viewModel.dismissMessage()
         }
     }
-    BackHandler(enabled = procedureBack.available || viewModel.canGoBack() || state.selected.isNotEmpty() || state.openingArchive != null ||
-        (state.screen == Screen.BROWSER && state.searchActive)) {
-        procedureBack.action?.invoke() ?: viewModel.back()
+    val canGoBack = viewModel.canGoBack() || state.selected.isNotEmpty() || state.openingArchive != null ||
+        (state.screen == Screen.BROWSER && state.searchActive)
+    BackHandler(enabled = procedureBack.available || canGoBack || picker != null) {
+        when {
+            procedureBack.available -> procedureBack.action?.invoke()
+            canGoBack -> viewModel.back()
+            else -> picker?.onCancel?.invoke()
+        }
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -248,17 +278,17 @@ private fun LunaScaffold(
                                 onGoToPath = { show(Overlay.GoTo) },
                                 onSystemBrowser = { actions.openSystemBrowser(state.directoryPath) },
                                 onBack = if (procedureBack.available) ({ procedureBack.action?.invoke() }) else null,
-                                selectionMenu = { dismissMenu ->
+                                selectionMenu = if (picker != null) null else { dismissMenu ->
                                     SelectionPopup(state, viewModel, dismissMenu, openSelectedAs, renameSelected,
                                         viewModel::requestDelete, selectedProperties, extractSelected,
                                         onMore = { moreSelectionActions = true }, onArchive = archiveSelected,
                                         dialogs = selectionDialogs)
-                                })
+                                }, pickingFiles = picker != null)
                             AnimatedVisibility(
                                 visible = state.tabs.size > 1,
                                 enter = expandVertically() + fadeIn(),
                                 exit = shrinkVertically() + fadeOut(),
-                            ) { TabsBar(state, viewModel) }
+                            ) { TabsBar(state, viewModel, pickingFiles = picker != null) }
                             val virtual = state.view as? View.VirtualFolder
                             if (virtual != null && state.screen == Screen.BROWSER) {
                                 VirtualFolderStrip(virtual, state, viewModel)
@@ -285,7 +315,7 @@ private fun LunaScaffold(
                             val shownOperation = remember { arrayOfNulls<Pair<QueueItem, Int>>(1) }
                             state.leadOperation?.let { shownOperation[0] = it to state.activeOperations }
                             AnimatedVisibility(
-                                visible = state.leadOperation != null,
+                                visible = picker == null && state.leadOperation != null,
                                 enter = expandVertically() + fadeIn(),
                                 exit = shrinkVertically() + fadeOut(),
                             ) {
@@ -305,8 +335,21 @@ private fun LunaScaffold(
                     },
                     bottomBar = {
                         Column(Modifier.navigationBarsPadding()) {
+                            if (picker != null) {
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = picker.onCancel) { Text("Cancel") }
+                                    Spacer(Modifier.weight(1f))
+                                    if (picked.isNotEmpty()) {
+                                        Text("${picked.size} selected", style = MaterialTheme.typography.labelLarge)
+                                        Spacer(Modifier.width(12.dp))
+                                    }
+                                    Button(enabled = picked.isNotEmpty() && !picker.isPicking,
+                                        onClick = { viewModel.shareEntries(picked.values.toList()) }) { Text("Open") }
+                                }
+                            }
                             AnimatedVisibility(
-                                visible = state.selected.isNotEmpty() && state.screen == Screen.BROWSER,
+                                visible = picker == null && state.selected.isNotEmpty() && state.screen == Screen.BROWSER,
                                 enter = expandVertically() + fadeIn(),
                                 exit = shrinkVertically() + fadeOut(),
                             ) {
@@ -321,7 +364,7 @@ private fun LunaScaffold(
                                     onDismissMore = { moreSelectionActions = false }, dialogs = selectionDialogs)
                             }
                             AnimatedVisibility(
-                                visible = state.clipboard != null && state.screen == Screen.BROWSER,
+                                visible = picker == null && state.clipboard != null && state.screen == Screen.BROWSER,
                                 enter = expandVertically() + fadeIn(),
                                 exit = shrinkVertically() + fadeOut(),
                             ) {
@@ -342,12 +385,13 @@ private fun LunaScaffold(
                                 fullAccess = state.fullAccess, browsing = state.directoryPath)
                             Screen.HOME -> HomeScreen(state, viewModel,
                                 onRenameBookmark = { bookmark, list -> show(Overlay.EditBookmark(bookmark, list)) },
-                                onAddBookmark = { show(Overlay.AddBookmark(viewModel.bookmarks.proposal(state), BookmarkList.HOME)) })
+                                onAddBookmark = { show(Overlay.AddBookmark(viewModel.bookmarks.proposal(state), BookmarkList.HOME)) },
+                                pickingFiles = picker != null)
                             Screen.BROWSER -> BrowserContent(state, viewModel, actions,
                                 onOpen = { beginOpen(it) },
                                 onPackage = { entry ->
                                     viewModel.requireArchivePassword(entry) { show(Overlay.Package(entry)) }
-                                })
+                                }, pickedFiles = picked.keys, onPick = ::pick)
                         }
                     }
                 }
@@ -370,7 +414,7 @@ private fun LunaScaffold(
     // Dialogs use the unscaled window density: Compose recreates a dialog window when its density
     // changes, which would interrupt a UI-size slider mid-drag.
     CompositionLocalProvider(LocalDensity provides windowDensity) {
-    TerminalWorkspace(state, viewModel, actions)
+    if (picker == null) TerminalWorkspace(state, viewModel, actions)
     when (val overlay = state.overlay) {
         null, is Overlay.Terminal -> Unit
         Overlay.VaultHub -> VaultHubDialog(viewModel, authenticate = actions.authenticateVaultHub)
@@ -443,11 +487,16 @@ private fun LunaScaffold(
                 dismiss()
             }
         } else state.selectedEntries.singleOrNull()?.let { archive ->
-            ExtractDialog(archive, onDismiss = dismiss, canExtractHere = state.view !is View.VirtualFolder) {
-                into, password, here, deleteAfter, keepBoth ->
-                if (here) viewModel.operations.extractArchive(archive, into, password, deleteAfter, keepBoth)
+            var eligible by remember(archive.ref) { mutableStateOf<Boolean?>(null) }
+            LaunchedEffect(archive.ref) {
+                eligible = viewModel.operations.canOverwriteFiles(listOf(archive.ref))
+            }
+            ExtractDialog(archive, onDismiss = dismiss, canExtractHere = state.view !is View.VirtualFolder,
+                canOverwrite = eligible,
+                overwriteByDefault = state.preferences.overwriteBeforeDelete) { plan, here ->
+                if (here) viewModel.operations.extractArchive(archive, plan)
                 else {
-                    viewModel.operations.carryExtract(archive, ExtractPlan(into, password, deleteAfter, keepBoth))
+                    viewModel.operations.carryExtract(archive, plan)
                     viewModel.showMessage("Open the folder to extract into, then Extract here")
                 }
                 dismiss()
@@ -459,8 +508,10 @@ private fun LunaScaffold(
         Overlay.GoTo -> GoToPathDialog(state.directoryPath.orEmpty(), onDismiss = dismiss) {
             viewModel.goTo(it); dismiss()
         }
-        Overlay.Search -> SearchDialog(viewModel.searchScope(), viewModel.searchesText(), onDismiss = dismiss) { query, type, min, max, after, regex, matchCase, text ->
-            viewModel.search(query, type, min, max, after, regex, matchCase, text); dismiss()
+        Overlay.Search -> SearchDialog(
+            viewModel.searchScope(), viewModel.searchesText(), viewModel.searchesAnnotations(), onDismiss = dismiss,
+        ) { query, type, min, max, after, regex, matchCase, text, tag, comment ->
+            viewModel.search(query, type, min, max, after, regex, matchCase, text, tag, comment); dismiss()
         }
         Overlay.ViewOptions -> ViewOptionsSheet(
             preferences = state.folderPreferences,
@@ -480,21 +531,43 @@ private fun LunaScaffold(
                 else -> null
             },
             onRecycleBin = { viewModel.showScreen(Screen.RECYCLE_BIN) }, onDismiss = dismiss)
-        Overlay.Queue -> QueueDialog(state.operations,
-            includeExtension = state.preferences.renameIncludesExtension,
-            onRemember = {
-                viewModel.setPreferences(viewModel.state.value.preferences.copy(renameIncludesExtension = it))
-            },
-            onCancel = viewModel.operations::cancelOperation,
-            onConflict = viewModel.operations::resolveConflict,
-            onInspect = { id -> viewModel.inspectOperation(id); dismiss() },
-            onReport = actions.shareReport, onDismiss = dismiss)
+        Overlay.Queue -> {
+            DisposableEffect(viewModel) { onDispose(viewModel.operations::closeHistory) }
+            var savingReport by rememberSaveable { mutableStateOf<String?>(null) }
+            QueueDialog(state.operations,
+                focusId = state.queueFocus, moreHistory = state.moreOperationHistory,
+                onFocusHandled = viewModel.operations::clearQueueFocus,
+                includeExtension = state.preferences.renameIncludesExtension,
+                onRemember = {
+                    viewModel.setPreferences(viewModel.state.value.preferences.copy(renameIncludesExtension = it))
+                },
+                onCancel = viewModel.operations::cancelOperation,
+                onConflict = viewModel.operations::resolveConflict,
+                onInspect = { id -> viewModel.inspectOperation(id); dismiss() },
+                onReport = actions.shareReport, onSaveReport = { savingReport = it },
+                onRemoveHistory = viewModel.operations::deleteHistoryEntry,
+                onClearHistory = viewModel.operations::clearHistory,
+                onShowOlder = viewModel.operations::showOlderHistory,
+                onDismiss = dismiss)
+            savingReport?.let { id ->
+                SaveToFolderDialog(viewModel, "luna-operation-${id.take(8)}.txt",
+                    state.preferences.showHidden, state.session.skipVaultTransferWarning,
+                    onDismiss = { savingReport = null }, failureMessage = "The operation report could not be saved") { folder, name, confirmed ->
+                    viewModel.files.saveOperationReport(id, folder, name, confirmed)
+                }
+            }
+        }
         is Overlay.Overwrite -> OverwriteWarning(
             inVault = overlay.inVault,
             onDismiss = { show(Overlay.Queue) },
             onConfirm = { viewModel.operations.confirmOverwrite(overlay) },
         )
         is Overlay.Properties -> PropertiesScreen(overlay.entries, viewModel, dismiss)
+        is Overlay.FileTags -> FileTagsDialog(overlay.entries, viewModel, dismiss)
+        is Overlay.EditMediaMetadata -> MediaMetadataDialog(overlay.entries, viewModel, dismiss)
+        is Overlay.ShareWithoutMetadata -> ShareWithoutMetadataDialog(overlay.entries, viewModel, dismiss)
+        is Overlay.FileConversion -> FileConversionDialog(overlay.entry, overlay.reduce, viewModel, dismiss)
+        is Overlay.VersionHistory -> VersionHistoryDialog(overlay, state, viewModel, dismiss)
         is Overlay.Viewer -> ViewerScreen(overlay.entry, overlay.kind, viewModel, overlay.initialPage, dismiss)
         is Overlay.Package -> PackageSheet(overlay.entry, viewModel,
             onInstall = { show(Overlay.Install(overlay.entry)) },
@@ -534,21 +607,28 @@ private fun LunaScaffold(
     state.vaultShare?.let { entries ->
         var skip by remember(entries) { mutableStateOf(false) }
         AlertDialog(properties = vaultDialogProperties(), onDismissRequest = viewModel::dismissVaultShare,
-            title = { Text("Share outside vault?") },
+            title = { Text(if (picker == null) "Share outside vault?" else "Open outside vault?") },
             text = {
                 Column(Modifier.fastVerticalScroll(rememberScrollState())) {
                     Text(entries.singleOrNull()?.name ?: "${entries.size} files", maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(if (entries.size == 1) "Opening Android’s share menu can reveal the filename and a decrypted preview before you choose an app. The receiving app can keep a copy."
-                        else "Opening Android’s share menu can reveal filenames and decrypted previews before you choose an app. The receiving app can keep copies.")
-                    SwitchRow("Skip share warnings this session", skip) { skip = it }
+                    if (picker == null) {
+                        Text(if (entries.size == 1) "Opening Android’s share menu can reveal the filename and a decrypted preview before you choose an app. The receiving app can keep a copy."
+                            else "Opening Android’s share menu can reveal filenames and decrypted previews before you choose an app. The receiving app can keep copies.")
+                        SwitchRow("Skip share warnings this session", skip) { skip = it }
+                    } else {
+                        Text(if (entries.size == 1) "The requesting app can read and keep a copy of this file."
+                            else "The requesting app can read and keep copies of these files.")
+                    }
                 }
             },
-            confirmButton = { TextButton(onClick = { viewModel.confirmVaultShare(entries, skip) }) { Text("Share") } },
+            confirmButton = {
+                TextButton(onClick = { viewModel.confirmVaultShare(entries, skip) }) { Text(if (picker == null) "Share" else "Open") }
+            },
             dismissButton = { TextButton(onClick = viewModel::dismissVaultShare) { Text("Cancel") } })
     }
     }
 
-    if (state.ready && !state.preferences.introSeen && !state.fullAccess) {
+    if (picker == null && state.ready && !state.preferences.introSeen && !state.fullAccess) {
         AlertDialog(
             onDismissRequest = { viewModel.setPreferences(state.preferences.copy(introSeen = true)) },
             icon = { Icon(Icons.Outlined.FolderOpen, null) },

@@ -143,6 +143,13 @@ class B2SdkConnectorTest {
         assertEquals(listOf(true, false, false), versions.map { it.hidden })
         assertEquals(listOf(newer, oldest), versions.drop(1).map { it.fileId })
         assertTrue(versions.all { it.key == "notes.txt" })
+        val first = bucket.listVersions("notes.txt", null, 1)
+        assertTrue(first.versions.single().hidden)
+        val second = bucket.listVersions("notes.txt", first.next, 1)
+        assertEquals(newer, second.versions.single().item?.fileId)
+        assertEquals(3L, second.versions.single().item?.size)
+        val pinned = bucket.listVersions("notes.txt", B2VersionCursor("notes.txt", oldest), 1).versions.single()
+        assertEquals(oldest, pinned.item?.fileId)
         assertNull("Hidden from listings", bucket.stat("notes.txt"))
     }
 

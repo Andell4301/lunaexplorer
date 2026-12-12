@@ -47,9 +47,20 @@ internal class CryptomatorInput(
         require(offset >= 0)
         val bytes = ByteArray(headers.headerSize())
         try {
-            val size = if (chunk == 0L && budget == null) {
-                store.read(path, expectedVersion = version).also { stream = it }.fill(bytes, bytes.size)
-            } else fetch(bytes, 0, bytes.size, headerOnly = true)
+            val size = when {
+                offset == 0L && budget?.wholeFile == true -> {
+                    // Reserve the complete response before opening one GET for all encrypted chunks.
+                    if (cipherSize == null || cipherSize !in 1L..Int.MAX_VALUE.toLong()) throw ReadBudgetExceeded(budget.max)
+                    budget.read(cipherSize.toInt()) { allowed ->
+                        if (allowed < cipherSize) throw ReadBudgetExceeded(budget.max)
+                        allowed
+                    }
+                    store.readWhole(path, cipherSize, version).also { stream = it }.fill(bytes, bytes.size)
+                }
+                chunk == 0L && budget == null ->
+                    store.read(path, expectedVersion = version).also { stream = it }.fill(bytes, bytes.size)
+                else -> fetch(bytes, 0, bytes.size, headerOnly = true)
+            }
             if (size != bytes.size) throw EOFException("Incomplete vault file header")
             header = try { headers.decryptHeader(ByteBuffer.wrap(bytes)) }
                 catch (_: AuthenticationFailedException) { invalidVault() }
@@ -60,7 +71,7 @@ internal class CryptomatorInput(
     }
 
     private fun fetch(bytes: ByteArray, from: Long, length: Int, headerOnly: Boolean = false): Int {
-        if (budget != null) {
+        if (budget != null && stream == null) {
             val inRange = from - rangeStart
             if (rangeStart >= 0 && inRange >= 0 && inRange <= range.size - length) {
                 range.copyInto(bytes, 0, inRange.toInt(), inRange.toInt() + length)

@@ -10,6 +10,7 @@ import android.security.keystore.UserNotAuthenticatedException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import com.lunaexplorer.app.storage.transfer.TransferCredentials
+import com.lunaexplorer.app.storage.webdav.WebDavLogin
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -24,6 +25,7 @@ data class Secrets(
     val smbPasswords: Map<String, String> = emptyMap(),
     val b2Keys: Map<String, String> = emptyMap(),
     val transferCredentials: Map<String, TransferCredentials> = emptyMap(),
+    val webDavLogins: Map<String, WebDavLogin> = emptyMap(),
 )
 
 class VaultLocked : Exception("The credential vault is locked")

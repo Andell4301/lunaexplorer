@@ -20,13 +20,12 @@ import com.lunaexplorer.app.model.View
 import com.lunaexplorer.app.storage.metadataFormat
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.PhotoMetadataFormat
 import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.ensureActive
 
 internal class SelectionActionDialogs {
     var movingToVault by mutableStateOf(false)
-    var cleanShare by mutableStateOf<List<Entry>?>(null)
-    var editingMetadata by mutableStateOf<Entry?>(null)
     var mergingPdfs by mutableStateOf<List<Entry>?>(null)
 }
 
@@ -185,7 +184,7 @@ internal fun selectionActionItems(
                 }
             } else null
             SHARE_WITHOUT_METADATA -> if (selection.canShare && entries.all { metadataFormat(it) != null }) {
-                action(id) { viewModel.requireArchivePassword(entries) { dialogs.cleanShare = entries } }
+                action(id) { viewModel.requireArchivePassword(entries) { viewModel.showOverlay(Overlay.ShareWithoutMetadata(entries)) } }
             } else null
             LOOK_INSIDE -> if (single != null && selection.canOpenAs && archives?.canBrowse(single) == true) {
                 action(id) { viewModel.browseArchive(single) }
@@ -200,11 +199,29 @@ internal fun selectionActionItems(
             MERGE_PDFS -> if (selection.resolved && canMergePdfs(entries)) {
                 action(id) { viewModel.requireArchivePassword(entries) { dialogs.mergingPdfs = entries } }
             } else null
-            RENAME -> action(id, selection.canRename, activate = onRename)
-            EDIT_METADATA -> if (single != null) metadataFormat(single)?.let { metadata ->
-                action(id, label = if (metadata.photo != null) "Edit metadata" else "Clear metadata") {
-                    viewModel.requireArchivePassword(single) { dialogs.editingMetadata = single }
+            CONVERT_FILE, REDUCE_FILE_SIZE -> if (single != null && selection.canShare &&
+                (if (id == REDUCE_FILE_SIZE) canConvertImage(single) else canConvertFile(single))) {
+                action(id) {
+                    viewModel.requireArchivePassword(single) {
+                        viewModel.showOverlay(Overlay.FileConversion(single, reduce = id == REDUCE_FILE_SIZE))
+                    }
                 }
+            } else null
+            RENAME -> action(id, selection.canRename, activate = onRename)
+            EDIT_METADATA -> {
+                val metadata = single?.let(::metadataFormat)
+                val batch = single == null && selection.canShare && entries.all { PhotoMetadataFormat.forEntry(it) != null }
+                if (metadata != null || batch) {
+                    action(id, label = if (metadata != null && metadata.photo == null) "Clear metadata" else "Edit metadata") {
+                        viewModel.requireArchivePassword(entries) { viewModel.showOverlay(Overlay.EditMediaMetadata(entries)) }
+                    }
+                } else null
+            }
+            EDIT_FILE_TAGS -> if (selection.resolved && entries.all { viewModel.fileAnnotations.canAnnotate(it.ref) }) {
+                action(id) { viewModel.showOverlay(Overlay.FileTags(entries)) }
+            } else null
+            VERSION_HISTORY -> if (single != null && !single.directory && viewModel.supportsVersionHistory(single)) {
+                action(id) { viewModel.showOverlay(Overlay.VersionHistory(single.ref, single.name)) }
             } else null
             PROPERTIES -> action(id, selection.resolved, activate = onProperties)
             DELETE -> action(id, selection.canDelete, activate = onDelete)

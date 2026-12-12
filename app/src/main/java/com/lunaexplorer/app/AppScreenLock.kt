@@ -1,11 +1,13 @@
 package com.lunaexplorer.app
 
 import android.app.Activity
+import android.app.Application
 import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import androidx.activity.addCallback
@@ -34,19 +36,44 @@ import kotlinx.coroutines.launch
 internal fun hasDeviceScreenLock(context: Context): Boolean =
     context.getSystemService(KeyguardManager::class.java)?.isDeviceSecure == true
 
-internal class AppScreenLock(private val activity: FragmentActivity, private val overview: VaultOverview) : DefaultLifecycleObserver {
+internal data class AppScreenLockSettings(val enabled: Boolean, val timeoutSeconds: Int = 0)
+
+internal val Preferences.appScreenLockSettings: AppScreenLockSettings
+    get() = AppScreenLockSettings(appScreenLock, appScreenLockTimeoutSeconds)
+
+internal class AppScreenLockGrace {
+    private var leftAt: Long? = null
+
+    fun leave() { leftAt = SystemClock.elapsedRealtime() }
+
+    fun clear() { leftAt = null }
+
+    fun resume(timeoutSeconds: Int): Boolean {
+        val left = leftAt ?: return false
+        clear()
+        return SystemClock.elapsedRealtime() - left < timeoutSeconds * 1_000L
+    }
+}
+
+internal class AppScreenLock(private val activity: FragmentActivity, private val overview: VaultOverview,
+    private val grace: AppScreenLockGrace) : DefaultLifecycleObserver {
     var hasOpened by mutableStateOf(false)
         private set
     var canAccess by mutableStateOf(false)
         private set
 
     private val accessObservers = mutableSetOf<() -> Unit>()
-    private var enabled: Boolean? = null
+    private var settings: AppScreenLockSettings? = null
     private var unlocked = false
     private var topResumed = true
+    private var inPip = activity.isInPictureInPictureMode
+    private var pipReturn: Application.ActivityLifecycleCallbacks? = null
+    val returningFromPip: Boolean get() = pipReturn != null
+    val unlockingPip: Boolean get() = returningFromPip && requested
     private var requested = activity.savedStateRegistry.consumeRestoredStateForKey(STATE_KEY)?.getBoolean("requested") == true
     private val launcher = activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         requested = false
+        if (result.resultCode != Activity.RESULT_OK) endPipReturn()
         if (result.resultCode == Activity.RESULT_FIRST_USER) {
             activity.finish()
         } else {
@@ -60,11 +87,50 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
             Bundle().apply { putBoolean("requested", requested) }
         }
         activity.lifecycle.addObserver(this)
+        activity.addOnPictureInPictureModeChangedListener { mode ->
+            val wasInPip = inPip
+            inPip = mode.isInPictureInPictureMode
+            if (inPip) leaving()
+            else {
+                overview.pipVideo(false)
+                if (wasInPip && hasOpened && !canAccess && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    beginPipReturn()
+                }
+                update()
+            }
+        }
     }
 
-    fun configure(enabled: Boolean) {
-        if (this.enabled == enabled) return
-        this.enabled = enabled
+    private fun beginPipReturn() {
+        if (returningFromPip) return
+        // The unlock activity can stop the viewer. Leaving that activity ends the return to the video.
+        val watch = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityStopped(other: Activity) {
+                if (other is AppUnlockActivity && other.taskId == activity.taskId &&
+                    !other.isFinishing && !other.isChangingConfigurations) endPipReturn()
+            }
+            override fun onActivityCreated(other: Activity, state: Bundle?) = Unit
+            override fun onActivityStarted(other: Activity) = Unit
+            override fun onActivityResumed(other: Activity) = Unit
+            override fun onActivityPaused(other: Activity) = Unit
+            override fun onActivitySaveInstanceState(other: Activity, state: Bundle) = Unit
+            override fun onActivityDestroyed(other: Activity) = Unit
+        }
+        pipReturn = watch
+        activity.application.registerActivityLifecycleCallbacks(watch)
+    }
+
+    private fun endPipReturn() {
+        val watch = pipReturn ?: return
+        pipReturn = null
+        activity.application.unregisterActivityLifecycleCallbacks(watch)
+        if (!canAccess) accessObservers.toList().forEach { it() }
+    }
+
+    fun configure(settings: AppScreenLockSettings) {
+        if (this.settings == settings) return
+        this.settings = settings
+        if (!settings.enabled || settings.timeoutSeconds <= 0) grace.clear()
         update()
     }
 
@@ -75,9 +141,16 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
 
     override fun onResume(owner: LifecycleOwner) = update()
 
-    override fun onStop(owner: LifecycleOwner) = leaving()
+    override fun onStop(owner: LifecycleOwner) {
+        if (!requested) endPipReturn()
+        leaving()
+    }
+
+    override fun onDestroy(owner: LifecycleOwner) = endPipReturn()
 
     fun leaving() {
+        val settings = settings
+        if (unlocked && settings != null && settings.enabled && settings.timeoutSeconds > 0) grace.leave()
         unlocked = false
         update(launchUnlock = false)
     }
@@ -88,17 +161,20 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
     }
 
     private fun update(launchUnlock: Boolean = true) {
-        val enabled = enabled ?: return
-        val locked = enabled && !unlocked
-        overview.appLock(enabled, locked && hasOpened)
+        val settings = settings ?: return
+        val interactive = launchUnlock && topResumed && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            !activity.isFinishing && !inPip && !activity.isInPictureInPictureMode
+        if (settings.enabled && !unlocked && interactive && !requested) unlocked = grace.resume(settings.timeoutSeconds)
+        val locked = settings.enabled && !unlocked
+        overview.appLock(settings.enabled, locked && hasOpened)
         val access = !locked
         if (canAccess != access) {
             canAccess = access
+            if (access) endPipReturn()
             accessObservers.toList().forEach { it() }
         }
         if (!locked) hasOpened = true
-        if (locked && launchUnlock && topResumed && !requested && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-            !activity.isFinishing && !activity.isInPictureInPictureMode) {
+        if (locked && interactive && !requested) {
             requested = true
             launcher.launch(Intent(activity, AppUnlockActivity::class.java))
         }

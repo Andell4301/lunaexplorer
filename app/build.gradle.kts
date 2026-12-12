@@ -33,11 +33,12 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 27
-        versionName = "1.16.0"
+        versionCode = 28
+        versionName = "1.17.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
+            arguments += "-DLUNA_MEDIA_SOURCE_CACHE=${layout.buildDirectory.dir("media-sources").get().asFile.absolutePath}"
         }
     }
     buildFeatures { compose = true; aidl = true }
@@ -300,7 +301,7 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         val lunaCryptEntry = "Lcom/lunaexplorer/app/storage/lunacrypt/LunaCryptNativeEntry;"
         val lunaCryptMethods = mapOf(
             "create" to "(Ljava/lang/String;[BJIIJZIII)J", "open" to "(Ljava/lang/String;[BZ[B)J", "close" to "(J)V",
-            "passwordConfig" to "(J)[B",
+            "passwordConfig" to "(J)[B", "details" to "(J)[J",
             "namesEqual" to "(Ljava/lang/String;Ljava/lang/String;)Z", "stat" to "(JLjava/lang/String;)$lunaCryptEntry",
             "list" to "(JLjava/lang/String;)[$lunaCryptEntry", "mkdir" to "(JLjava/lang/String;)V",
             "addFile" to "(JLjava/lang/String;JLjava/io/InputStream;)V", "move" to "(JLjava/lang/String;Ljava/lang/String;)V",
@@ -316,6 +317,13 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         )
         require(assMethods.all { (name, sig) -> hasMethod("Lcom/lunaexplorer/app/ui/LibassNative;", name, sig) }) {
             "Release DEX is missing ASS renderer JNI entry points"
+        }
+        val audioStreams = "Lcom/lunaexplorer/app/storage/AudioConversionStreams;"
+        val audioCallbacks = mapOf("read" to "([BI)I", "write" to "([BI)V", "seekInput" to "(JI)J",
+            "seekOutput" to "(JI)J", "ensureActive" to "()V")
+        require(hasMethod("Lcom/lunaexplorer/app/storage/NativeAudio;", "encode", "(${audioStreams}I)I") &&
+            audioCallbacks.all { (name, sig) -> hasMethod(audioStreams, name, sig) }) {
+            "Release DEX is missing audio converter JNI entry points"
         }
         val documentMethods = listOf(
             Triple("Context", "initNative", "()I"),
@@ -348,6 +356,7 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
             "PDFDocument;.wasPureXFA:",
             "PDFDocument;.addObject:",
             "PDFObject;.push:(Lcom/artifex/mupdf/fitz/PDFObject;)V",
+            "Document;.openDocument:([BLjava/lang/String;Lcom/artifex/mupdf/fitz/Archive;)",
         )
         val unsafeInvocations = mutableSetOf<String>()
         dexes.forEach { dex ->

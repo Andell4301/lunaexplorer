@@ -20,27 +20,31 @@ internal open class MemoryOperationInputs(
     private val label: String,
     private val isUnlocked: (String) -> Boolean = { true },
 ) : StorageProvider {
-    private data class Input(val name: String, val mimeType: String, val bytes: ByteArray, val vault: String?)
+    data class Input(val name: String, val mimeType: String, val bytes: ByteArray, val vault: String?)
     private val inputs = mutableMapOf<NodeRef, Input>()
     private val preparing = mutableSetOf<NodeRef>()
 
-    // The provider owns and wipes the bytes after the request settles.
     suspend fun <T> withQueuedInput(name: String, mimeType: String, bytes: ByteArray, pending: suspend () -> Set<NodeRef>,
-        vault: String? = null, enqueue: suspend (NodeRef) -> T): T {
-        val ref = NodeRef(id, UUID.randomUUID().toString())
+        vault: String? = null, enqueue: suspend (NodeRef) -> T): T =
+        withQueuedInputs(listOf(Input(name, mimeType, bytes, vault)), pending) { enqueue(it.single()) }
+
+    // The provider owns and wipes the bytes after the request settles.
+    suspend fun <T> withQueuedInputs(batch: List<Input>, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (List<NodeRef>) -> T): T {
+        val refs = batch.map { NodeRef(id, UUID.randomUUID().toString()) }
         synchronized(this) {
-            if (vault != null && !isUnlocked(vault)) {
-                bytes.fill(0)
+            if (batch.any { it.vault != null && !isUnlocked(it.vault) }) {
+                batch.forEach { it.bytes.fill(0) }
                 locked()
             }
-            inputs[ref] = Input(name, mimeType, bytes, vault)
-            preparing += ref
+            refs.forEachIndexed { index, ref -> inputs[ref] = batch[index] }
+            preparing.addAll(refs)
         }
         return try {
-            enqueue(ref)
+            enqueue(refs)
         } finally {
             withContext(NonCancellable) {
-                synchronized(this@MemoryOperationInputs) { preparing -= ref }
+                synchronized(this@MemoryOperationInputs) { preparing.removeAll(refs) }
                 discardFinished(pending)
             }
         }

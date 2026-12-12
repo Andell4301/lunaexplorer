@@ -72,6 +72,7 @@ class FolderComparison(
         right: NodeRef,
         includeHidden: Boolean = true,
         verifyContents: Boolean = false,
+        excluded: (List<String>) -> Boolean = { false },
     ): FolderComparisonResult = withContext(dispatcher) {
         val leftProvider = registry.provider(left)
         val rightProvider = registry.provider(right)
@@ -83,8 +84,8 @@ class FolderComparison(
         }
         val leftRoot = leftProvider.stat(left)
         val rightRoot = rightProvider.stat(right)
-        val leftEntries = readTree(leftProvider, leftRoot, includeHidden)
-        val rightEntries = readTree(rightProvider, rightRoot, includeHidden)
+        val leftEntries = readTree(leftProvider, leftRoot, includeHidden, excluded)
+        val rightEntries = readTree(rightProvider, rightRoot, includeHidden, excluded)
         val paths = (leftEntries.keys + rightEntries.keys).sortedBy { it.joinToString("/") }
         val rows = paths.mapNotNull { path ->
             currentCoroutineContext().ensureActive()
@@ -108,7 +109,12 @@ class FolderComparison(
         FolderComparisonResult(leftRoot, rightRoot, rows)
     }
 
-    private suspend fun readTree(provider: StorageProvider, root: Entry, includeHidden: Boolean): Map<List<String>, Entry> {
+    private suspend fun readTree(
+        provider: StorageProvider,
+        root: Entry,
+        includeHidden: Boolean,
+        excluded: (List<String>) -> Boolean,
+    ): Map<List<String>, Entry> {
         require(root.directory && !root.link && Capability.LIST in root.capabilities) { "Choose a readable folder" }
         registry.protectVaultBacking(root.ref)
         val entries = mutableMapOf<List<String>, Entry>()
@@ -123,6 +129,7 @@ class FolderComparison(
                     currentCoroutineContext().ensureActive()
                     if (!includeHidden && child.hidden) continue
                     val path = parentPath + child.name
+                    if (excluded(path)) continue
                     if (entries.put(path, child) != null) {
                         throw StorageException(StorageError.UNSUPPORTED, "Duplicate name: ${path.joinToString("/")}")
                     }
@@ -152,7 +159,7 @@ class FolderComparison(
         return FolderDifference(path, kind, left, right)
     }
 
-    private suspend fun hash(entry: Entry): String {
+    internal suspend fun hash(entry: Entry): String {
         registry.protectVaultBacking(entry.ref)
         val provider = registry.provider(entry.ref)
         val expected = ExpectedOperationSource(entry)

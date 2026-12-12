@@ -15,9 +15,10 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import com.lunaexplorer.app.storage.PdfEditFile
+import com.lunaexplorer.app.storage.PdfEditReader
 import com.lunaexplorer.app.storage.PdfOcr
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.ExpectedReplacement
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.Dispatchers
@@ -26,10 +27,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private data class PdfOcrSave(val id: String, val replacesOriginal: Boolean)
+
 @Composable
-internal fun PdfOcrPanel(entry: Entry, file: PdfEditFile, page: Int?, position: Int, count: Int, viewModel: BrowserViewModel,
-    canSaveSearchable: Boolean, modifier: Modifier = Modifier, onNavigate: (Int) -> Unit,
-    onSave: suspend (NodeRef, String, Boolean, (Int, Int) -> Unit) -> String) {
+internal fun PdfOcrPanel(entry: Entry, file: PdfEditReader, page: Int?, position: Int, count: Int, viewModel: BrowserViewModel,
+    canSaveSearchable: Boolean, replacement: ExpectedReplacement?, modifier: Modifier = Modifier,
+    onNavigate: (Int) -> Unit, onReplaced: () -> Unit,
+    onSave: suspend (NodeRef, String, Boolean, ExpectedReplacement?, (Int, Int) -> Unit) -> String) {
     val context = LocalContext.current.applicationContext
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
@@ -40,12 +44,14 @@ internal fun PdfOcrPanel(entry: Entry, file: PdfEditFile, page: Int?, position: 
     var choosing by remember(file) { mutableStateOf(false) }
     var saving by remember(file) { mutableStateOf(false) }
     var progress by remember(file) { mutableStateOf<Pair<Int, Int>?>(null) }
-    var pending by remember(file) { mutableStateOf<String?>(null) }
-    val status = pending?.let { id -> browser.operations.firstOrNull { it.id == id }?.status }
+    var pending by remember(file) { mutableStateOf<PdfOcrSave?>(null) }
+    val status = pending?.let { save -> browser.operations.firstOrNull { it.id == save.id }?.status }
     LaunchedEffect(status) {
         if (status == null || status == "QUEUED" || status == "RUNNING") return@LaunchedEffect
+        val replaced = status == "SUCCEEDED" && pending?.replacesOriginal == true
         message = if (status == "SUCCEEDED") "Searchable PDF saved" else "Could not save the searchable PDF"
         pending = null
+        if (replaced) onReplaced()
     }
     val busy = recognizing || saving || pending != null
     val text = result
@@ -106,18 +112,28 @@ internal fun PdfOcrPanel(entry: Entry, file: PdfEditFile, page: Int?, position: 
     }
     if (choosing) {
         val baseName = if (entry.name.endsWith(".pdf", ignoreCase = true)) entry.name.dropLast(4) else entry.name
-        SaveToFolderDialog(viewModel, "$baseName-searchable.pdf", browser.preferences.showHidden,
-            browser.session.skipVaultTransferWarning, onDismiss = { choosing = false },
-            failureMessage = "This PDF could not be made searchable", sourceVault = entry.ref.provider.takeIf { entry.ref.isVaultEntry }) {
-                destination, name, confirmed ->
+        suspend fun save(destination: NodeRef, name: String, confirmed: Boolean, expected: ExpectedReplacement?): String {
             saving = true
             message = null
-            try {
-                onSave(destination, name, confirmed) { done, total -> progress = done to total }.also { pending = it }
+            return try {
+                onSave(destination, name, confirmed, expected) { done, total -> progress = done to total }.also {
+                    pending = PdfOcrSave(it, replacesOriginal = expected != null)
+                }
             } finally {
                 progress = null
                 saving = false
             }
+        }
+        val overwrite = replacement?.let { expected ->
+            DestinationOverwrite(entry, revision = { expected }) { folder, revision ->
+                save(folder, entry.name, false, revision)
+            }
+        }
+        SaveToFolderDialog(viewModel, "$baseName-searchable.pdf", browser.preferences.showHidden,
+            browser.session.skipVaultTransferWarning, onDismiss = { choosing = false },
+            failureMessage = "This PDF could not be made searchable", sourceVault = entry.ref.provider.takeIf { entry.ref.isVaultEntry },
+            sourceRefs = listOf(entry.ref), overwrite = overwrite) { destination, name, confirmed ->
+            save(destination, name, confirmed, null)
         }
     }
 }

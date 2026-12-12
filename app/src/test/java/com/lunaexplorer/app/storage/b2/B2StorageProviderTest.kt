@@ -32,9 +32,10 @@ class B2StorageProviderTest {
     private var account = B2Account(id = "cloud", name = "Cloud", keyId = "key-id", bucket = "media",
         options = B2Options(partMegabytes = 0))
     private var unlocked = true
+    private var pageSize = 1000
     private val provider by lazy {
         B2StorageProvider({ listOf(account) }, { if (unlocked) it.copy(applicationKey = "secret") else null },
-            connector, B2ListingCache(temporary.newFolder("listings")), temporary.newFolder("uploads"))
+            connector, B2ListingCache(temporary.newFolder("listings")), temporary.newFolder("uploads"), pageSize)
     }
     private val root = NodeRef("b2", "cloud:media:")
 
@@ -100,6 +101,37 @@ class B2StorageProviderTest {
         assertEquals("A kept delete adds a hide marker above both versions", listOf(true, false, false),
             backend.versionsOf("media", "b.txt").map { it.hidden })
         assertEquals("Either way the name is gone from the folder", emptyList<String>(), names(root))
+    }
+
+    @Test fun `a hidden file spanning pages appears once and current files and folder markers stay out`() = runBlocking {
+        pageSize = 2
+        backend.auth = B2Auth("account", namePrefix = "Project/")
+        val names = listOf("Project/a.txt", "Project/b.txt", "Project/c.txt")
+        val bucket = backend.bucket("media")
+        backend.put("media", "Project/.bzEmpty", "")
+        bucket.hide("Project/.bzEmpty")
+        backend.put("media", names[0], "visible")
+        backend.put("media", names[1], "old")
+        bucket.hide(names[1])
+        bucket.hide(names[1])
+        backend.put("media", names[2], "superseded")
+        bucket.hide(names[2])
+        backend.put("media", names[2], "current")
+        backend.put("media", "Outside.txt", "hidden outside the key prefix")
+        bucket.hide("Outside.txt")
+
+        val first = provider.hiddenVersionFiles(root, null)
+        assertEquals(1, backend.versionListCalls)
+        assertTrue(first.files.isEmpty())
+        val found = first.files.toMutableList()
+        var cursor = first.next
+        while (cursor != null) {
+            val page = provider.hiddenVersionFiles(root, cursor)
+            found += page.files
+            cursor = page.next
+        }
+        assertEquals(listOf("Project/b.txt"), found.map { it.relativePath })
+        assertTrue(backend.versionListCalls > 1)
     }
 
     @Test fun `a key that may not delete hides instead, and is not offered rename`() = runBlocking {

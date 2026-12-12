@@ -8,43 +8,59 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.lunaexplorer.app.AppGraph
 import com.lunaexplorer.app.model.BrowserState
+import com.lunaexplorer.app.model.Crumb
+import com.lunaexplorer.app.model.Location
+import com.lunaexplorer.app.model.View
 import com.lunaexplorer.app.storage.ContentAddressable
 import com.lunaexplorer.app.storage.EDIT_PDF_MIME
+import com.lunaexplorer.app.storage.EncodedAudioFormat
 import com.lunaexplorer.app.storage.FileFacts
 import com.lunaexplorer.app.storage.MediaMetadataFormat
+import com.lunaexplorer.app.storage.MemoryOperationInputs
 import com.lunaexplorer.app.storage.MetadataMemoryChannel
 import com.lunaexplorer.app.storage.PDF_EDIT_FILE_LIMIT
 import com.lunaexplorer.app.storage.PDF_EDIT_MEMORY_LIMIT
 import com.lunaexplorer.app.storage.PdfEditOutput
 import com.lunaexplorer.app.storage.PdfEditPlan
 import com.lunaexplorer.app.storage.PdfEditSource
-import com.lunaexplorer.app.storage.PdfMergeWriter
 import com.lunaexplorer.app.storage.PreparedMetadataShare
+import com.lunaexplorer.app.storage.PrivateAudioOutput
 import com.lunaexplorer.app.storage.ShareStream
 import com.lunaexplorer.app.storage.SqlInput
 import com.lunaexplorer.app.storage.SqlPage
 import com.lunaexplorer.app.storage.SqliteBrowser
 import com.lunaexplorer.app.storage.ViewerFiles
 import com.lunaexplorer.app.storage.anonymousPdfEditFile
+import com.lunaexplorer.app.storage.convertEncodedAudio
 import com.lunaexplorer.app.storage.fileShareChooser
 import com.lunaexplorer.app.storage.metadataFormat
 import com.lunaexplorer.app.storage.readAnonymousPdf
-import com.lunaexplorer.app.storage.writeEditedPdf
+import com.lunaexplorer.app.storage.replacementFolder
+import com.lunaexplorer.app.storage.pdfworker.PDF_MERGER
+import com.lunaexplorer.app.storage.pdfworker.WorkerPdfEditReader
+import com.lunaexplorer.app.storage.pdfworker.WorkerPdfMerger
+import com.lunaexplorer.app.storage.pdfworker.openPdfWorker
 import com.lunaexplorer.app.playback.PlaybackSource
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.nio.channels.Channels
 import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 class BrowserFiles internal constructor(
     private val application: Application,
@@ -115,6 +131,86 @@ class BrowserFiles internal constructor(
         graph.providers.provider(ref).stat(ref).takeIf { it.directory && Capability.CREATE in it.capabilities }
     }
 
+    internal suspend fun sameDestinationFolder(sources: List<NodeRef>, explicitFolder: NodeRef?): Location? =
+        withContext(Dispatchers.IO) {
+            if (sources.isEmpty() && explicitFolder == null) return@withContext null
+            val state = _state.value
+            val listing = state.view as? View.Folder
+            val cachedView = state.view as? View.VirtualFolder
+            val paths = listOfNotNull(listing?.listingLocation, state.location)
+            val listingsHere = listing?.let { view -> view.listingLocation?.takeIf { it.ref == view.listingRef } }
+            try {
+                val parent = explicitFolder ?: sources.map { ref ->
+                    graph.providers.provider(ref).parentOf(ref) ?: cachedView?.matches?.get(ref)?.parent
+                        ?: listingsHere?.ref?.takeIf { state.entries.any { entry -> entry.ref == ref } }
+                        ?: return@withContext null
+                }.distinct().singleOrNull() ?: return@withContext null
+                if (parent.isVaultEntry && parent.provider !in graph.fileVaults.unlocked.value) return@withContext null
+                for (location in paths) {
+                    val index = location.crumbs.indexOfFirst { it.ref == parent }
+                    if (index >= 0) return@withContext Location(location.crumbs.take(index + 1))
+                }
+                val provider = graph.providers.provider(parent)
+                val root = state.roots.firstOrNull { it.ref == parent }
+                val crumb = Crumb(parent, root?.title ?: provider.stat(parent).name)
+                if (root == null) resolver.crumbsTo(parent)?.let { return@withContext Location(it.crumbs + crumb) }
+                Location(listOf(crumb))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                ensureActive()
+                null
+            }
+        }
+
+    internal suspend fun originalReplacementFolder(entry: Entry, parent: NodeRef? = null): Entry? =
+        withContext(Dispatchers.IO) {
+            try {
+                val provider = graph.providers.provider(entry.ref)
+                val live = provider.stat(entry.ref)
+                if (live.name != entry.name || !ExpectedOperationSource(entry).matches(live)) return@withContext null
+                provider.replacementFolder(live, parent)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                ensureActive()
+                null
+            }
+        }
+
+    internal suspend fun captureOriginalReplacement(entry: Entry, snapshot: (() -> InputStream)? = null): ExpectedReplacement =
+        withContext(Dispatchers.IO) {
+            graph.providers.protectVaultBacking(entry.ref)
+            val provider = graph.providers.provider(entry.ref)
+            val before = provider.stat(entry.ref)
+            if (before.directory || before.link || before.name != entry.name || !ExpectedOperationSource(entry).matches(before)) {
+                throw StorageException(StorageError.CONFLICT, "The original file changed while it was open. Save a copy or reopen it.")
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(128 * 1024)
+            var bytes = 0L
+            try {
+                (snapshot?.invoke() ?: provider.openRead(before.ref)).use { input ->
+                    while (true) {
+                        ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (count == 0) throw IOException("The original file stopped returning bytes")
+                        digest.update(buffer, 0, count)
+                        bytes += count
+                    }
+                }
+            } finally {
+                if (entry.ref.isVaultEntry) buffer.fill(0)
+            }
+            val expected = ExpectedReplacement(before.ref, before.modified, before.version, bytes, digest.digest().toHexString())
+            val after = provider.stat(entry.ref)
+            if (after.name != before.name || !expected.matches(after)) {
+                throw StorageException(StorageError.CONFLICT, "The original file changed while it was open. Save a copy or reopen it.")
+            }
+            expected
+        }
+
     internal suspend fun createPickerFolder(parent: NodeRef, name: String): Entry = withContext(Dispatchers.IO) {
         validateName(name)
         val provider = graph.providers.provider(parent)
@@ -145,14 +241,22 @@ class BrowserFiles internal constructor(
         }
     }
 
-    suspend fun saveClip(file: File, destination: NodeRef, name: String, vaultConfirmed: Boolean = false): String = withContext(Dispatchers.IO) {
+    suspend fun saveClip(file: File, destination: NodeRef, name: String, vaultConfirmed: Boolean = false,
+        expectedReplacement: ExpectedReplacement? = null): String = withContext(Dispatchers.IO) {
         validateName(name)
         require(!destination.isVaultEntry || vaultConfirmed) { "Confirm the transfer into the vault" }
         requireNotNull(folderForSaving(destination)) { "This folder is read-only" }
+        if (expectedReplacement != null) {
+            val existing = graph.providers.provider(destination).child(destination, name)
+            if (existing == null || !expectedReplacement.matches(existing)) {
+                throw StorageException(StorageError.CONFLICT, "The original file changed while it was open. Save a copy or reopen it.")
+            }
+        }
         ensureActive()
         val (queuedFile, source) = graph.clipFiles.take(file)
         val request = OperationRequest(type = OperationType.MOVE, sources = listOf(source), destination = destination, name = name,
-            vaultConfirmed = vaultConfirmed)
+            vaultConfirmed = vaultConfirmed, expectedReplacement = expectedReplacement,
+            conflictPolicy = if (expectedReplacement == null) ConflictPolicy.ASK else ConflictPolicy.REPLACE)
         withContext(NonCancellable) {
             try {
                 graph.queue.enqueue(request, "Save clip $name")
@@ -192,6 +296,26 @@ class BrowserFiles internal constructor(
             name = name, vaultConfirmed = vaultConfirmed)
         enqueueCopy(request)
         request.id
+    }
+
+    internal suspend fun saveOperationReport(operationId: String, destination: NodeRef, name: String,
+        vaultConfirmed: Boolean): String = withContext(Dispatchers.IO) {
+        checkSaveDestination(destination, name, null, vaultConfirmed)
+        val destinationVault = destination.provider.takeIf { destination.isVaultEntry }
+        val id = UUID.randomUUID().toString()
+        val enqueue: suspend (NodeRef) -> Unit = { source ->
+            enqueueCopy(OperationRequest(id = id, type = OperationType.COPY, sources = listOf(source),
+                destination = destination, name = name, vaultConfirmed = vaultConfirmed,
+                retryVaults = setOfNotNull(destinationVault)))
+        }
+        val write: suspend (OutputStream) -> Unit = { output ->
+            val writer = output.bufferedWriter(Charsets.UTF_8)
+            graph.database.exportReport(operationId, writer)
+            writer.flush()
+        }
+        if (destinationVault == null) graph.incoming.withGeneratedFile(name, "text/plain", graph.database::pendingSources, enqueue, write)
+        else withGeneratedVaultInput(name, "text/plain", destinationVault, enqueue, write)
+        id
     }
 
     internal suspend fun checksumManifestBase(entries: List<Entry>): NodeRef = withContext(Dispatchers.IO) {
@@ -246,34 +370,299 @@ class BrowserFiles internal constructor(
     }
 
     internal suspend fun saveEditedPhoto(source: Entry, destination: NodeRef, name: String, mimeType: String,
-        confirmed: Boolean, encode: suspend (OutputStream, checkCancelled: () -> Unit) -> Unit): String =
-        queueEditedCopy(source, destination, name, confirmed) { privateVault, enqueue ->
+        confirmed: Boolean, expectedReplacement: ExpectedReplacement? = null,
+        encode: suspend (OutputStream, checkCancelled: () -> Unit) -> Unit): String =
+        queueEditedCopy(source, destination, name, confirmed, expectedReplacement) { privateVault, enqueue ->
             val context = currentCoroutineContext()
             if (privateVault == null) {
                 graph.incoming.withGeneratedImage(mimeType, graph.database::pendingSources, enqueue) {
                     encode(it, context::ensureActive)
                 }
             } else {
-                val buffer = VaultImageBuffer()
-                val bytes = try {
-                    encode(buffer, context::ensureActive)
-                    context.ensureActive()
-                    buffer.toByteArray()
-                } finally {
-                    buffer.clear()
-                }
-                graph.vaultImageInputs.withQueuedInput(name, mimeType, bytes, graph.database::pendingSources, privateVault, enqueue)
+                withGeneratedVaultInput(name, mimeType, privateVault, enqueue) { encode(it, context::ensureActive) }
             }
         }
 
-    internal suspend fun saveEditedPdf(source: PdfEditSource, destination: NodeRef, name: String, plan: PdfEditPlan,
-        password: String? = null, confirmed: Boolean = false, replaceOriginal: Boolean = false): String {
+    private suspend fun withGeneratedVaultInput(name: String, mimeType: String, vault: String, enqueue: suspend (NodeRef) -> Unit,
+        encode: suspend (OutputStream) -> Unit) {
+        val buffer = VaultImageBuffer()
+        val bytes = try {
+            encode(buffer)
+            currentCoroutineContext().ensureActive()
+            buffer.toByteArray()
+        } finally {
+            buffer.clear()
+        }
+        graph.vaultImageInputs.withQueuedInput(name, mimeType, bytes, graph.database::pendingSources, vault, enqueue)
+    }
+
+    internal suspend fun withImageConversionSource(entry: Entry,
+        use: suspend (ImageConversionSource, verify: suspend () -> Unit) -> Unit) {
+        val provider = graph.providers.provider(entry.ref)
+        var staged: File? = null
+        var memory: ByteArray? = null
+        var opened: ImageConversionSource? = null
+        val active = AtomicBoolean(true)
+        try {
+            val original = withContext(Dispatchers.IO) { provider.stat(entry.ref) }
+            require(!original.directory && Capability.READ in original.capabilities) { "Choose a readable image" }
+            suspend fun verify() = withContext(Dispatchers.IO) {
+                check(active.get()) { "Open the image again" }
+                val current = provider.stat(entry.ref)
+                if (current.size != original.size || current.modified != original.modified || current.version != original.version) {
+                    throw StorageException(StorageError.CONFLICT, "This file changed while it was open")
+                }
+            }
+            val source = withContext(Dispatchers.IO) {
+                val cancel = currentCoroutineContext()::ensureActive
+                if (entry.ref.isVaultEntry) {
+                    val bytes = readBytes(original, MAX_PHOTO_BYTES, budgetNetwork = true).getOrThrow()
+                    memory = bytes
+                    verifyConversionLength(original, bytes.size.toLong())
+                    openImageConversion(bytes, cancel)
+                } else {
+                    val file = stagePhotoForEditor(original).getOrThrow()
+                    staged = file
+                    verifyConversionLength(original, file.length())
+                    openImageConversion(file, cancel)
+                }.also { opened = it; verify() }
+            }
+            use(source, ::verify)
+        } finally {
+            active.set(false)
+            withContext(NonCancellable + Dispatchers.IO) {
+                fun discard() { memory?.fill(0); staged?.delete() }
+                val source = opened
+                if (source == null) discard() else source.access.withLock { discard() }
+            }
+        }
+    }
+
+    private fun verifyConversionLength(original: Entry, size: Long) {
+        if (original.size?.let { it != size } == true) {
+            throw StorageException(StorageError.CONFLICT, "This file changed while it was open")
+        }
+    }
+
+    internal suspend fun previewImageConversion(entry: Entry, source: ImageConversionSource, plan: ImageConversionPlan,
+        verify: suspend () -> Unit): ImageConversionPreview {
+        var prepared: ImageConversionPreview? = null
+        try {
+            return withContext(Dispatchers.IO) {
+                val cancel = currentCoroutineContext()::ensureActive
+                val scale = minOf(1.0, 768.0 / maxOf(plan.width, plan.height))
+                val maxPixels = (plan.width * scale).toLong().coerceAtLeast(1) * (plan.height * scale).toLong().coerceAtLeast(1)
+                source.access.withLock {
+                    verify()
+                    val preview = if (entry.ref.isVaultEntry) {
+                        val buffer = VaultImageBuffer(tooLarge = "This image is too large to preview in memory")
+                        try {
+                            source.encode(plan, buffer, cancel)
+                            verify()
+                            val bytes = buffer.toByteArray()
+                            var holdsBytes = false
+                            try {
+                                val photo = openPhotoSource(bytes, maxPixels, retainDetail = true)
+                                holdsBytes = photo.holdsEncodedBytes
+                                ImageConversionPreview(bytes.size.toLong(), photo)
+                            } finally { if (!holdsBytes) bytes.fill(0) }
+                        } finally { buffer.clear() }
+                    } else {
+                        val directory = File(application.cacheDir, "viewers")
+                        check(directory.isDirectory || directory.mkdirs()) { "Could not open the preview cache" }
+                        val file = File.createTempFile("image-preview-", ".${plan.format.extension}", directory)
+                        var kept = false
+                        try {
+                            file.outputStream().buffered().use { source.encode(plan, it, cancel) }
+                            verify()
+                            ImageConversionPreview(file.length(), openPhotoSource(file, maxPixels)) { file.delete() }
+                                .also { kept = true }
+                        } finally { if (!kept) file.delete() }
+                    }
+                    prepared = preview
+                    cancel()
+                    preview
+                }
+            }
+        } catch (error: Throwable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                prepared?.let { preview ->
+                    try { preview.close() } finally { preview.source.preview.recycle() }
+                }
+            }
+            throw error
+        }
+    }
+
+    internal suspend fun saveImageConversion(entry: Entry, source: ImageConversionSource, plan: ImageConversionPlan,
+        destination: NodeRef, name: String, confirmed: Boolean, verify: suspend () -> Unit): String =
+        saveEditedPhoto(entry, destination, name, plan.format.mimeType, confirmed) { output, cancel ->
+            source.access.withLock {
+                verify()
+                source.encode(plan, output, cancel)
+                verify()
+            }
+        }
+
+    internal suspend fun saveTableConversion(entry: Entry, input: TableConversionFormat, output: TableConversionFormat,
+        destination: NodeRef, name: String, confirmed: Boolean): String =
+        saveFileConversion(entry, destination, name, output.mimeType, confirmed, TABLE_CONVERSION_BYTES) { source, target, cancel ->
+            convertTable(source.conversionStream(), input, output, target, cancel)
+        }
+
+    internal suspend fun saveAudioConversion(entry: Entry, input: AudioConversionFormat, output: AudioConversionFormat,
+        destination: NodeRef, name: String, confirmed: Boolean): String =
+        saveFileConversion(entry, destination, name, output.mimeType, confirmed, AUDIO_CONVERSION_BYTES) { source, target, cancel ->
+            convertAudio(source, input, output, target, cancel)
+        }
+
+    internal suspend fun saveEncodedAudio(entry: Entry, output: EncodedAudioFormat, destination: NodeRef,
+        name: String, confirmed: Boolean): String = queueEditedCopy(entry, destination, name, confirmed) { privateVault, enqueue ->
+        val cancel = currentCoroutineContext()::ensureActive
+        val write: suspend (SeekableByteChannel) -> Unit = { target ->
+            withVerifiedFileChannel(entry, AUDIO_CONVERSION_BYTES) { source, _, verify ->
+                verify()
+                convertEncodedAudio(source, target, output, cancel)
+                verify()
+            }
+        }
+        if (privateVault == null) {
+            graph.incoming.withGeneratedFileChannel(name, output.mimeType, graph.database::pendingSources, enqueue, write)
+        } else {
+            val bytes = PrivateAudioOutput(VAULT_MEDIA_BYTES).use {
+                write(it)
+                it.bytes(cancel)
+            }
+            graph.vaultImageInputs.withQueuedInput(name, output.mimeType, bytes, graph.database::pendingSources, privateVault, enqueue)
+        }
+    }
+
+    internal suspend fun saveSubtitleConversion(entry: Entry, input: SubtitleConversionFormat, output: SubtitleConversionFormat,
+        destination: NodeRef, name: String, confirmed: Boolean): String =
+        saveFileConversion(entry, destination, name, output.mimeType, confirmed, SUBTITLE_CONVERSION_BYTES) { source, target, cancel ->
+            convertSubtitle(source.conversionStream(), input, output, target, cancel)
+        }
+
+    internal suspend fun saveJsonFormat(entry: Entry, pretty: Boolean, destination: NodeRef, name: String,
+        confirmed: Boolean): String =
+        saveFileConversion(entry, destination, name, "application/json", confirmed, JsonTreeDocument.MAX_BYTES) { source, target, cancel ->
+            JsonFormatting.write(source, target, pretty, cancel)
+        }
+
+    internal suspend fun queueJsonValueEdit(target: JsonEditTarget, node: JsonTreeNode, original: String, replacement: String): String =
+        withContext(Dispatchers.IO) {
+            val entry = target.entry
+            JsonValueEdit.validate(replacement, currentCoroutineContext()::ensureActive)
+            graph.providers.protectVaultBacking(entry.ref)
+            saveFileConversion(entry, target.destination, entry.name, entry.mimeType, confirmed = false,
+                limit = JsonTreeDocument.MAX_BYTES, expectedReplacement = target.revision) { source, output, cancel ->
+                if (JsonValueEdit.write(source, output, node, original, replacement, cancel) != target.revision.sha256) {
+                    throw StorageException(StorageError.CONFLICT, "The JSON file changed while it was open")
+                }
+            }
+        }
+
+    internal suspend fun awaitJsonValueEdit(target: JsonEditTarget, id: String): Entry = withContext(Dispatchers.IO) {
+        val result = graph.database.queue.map { items -> items.find { it.id == id } }
+            .first { it == null || it.status != "QUEUED" && it.status != "RUNNING" }
+        checkNotNull(result) { "The save result is unavailable" }
+        check(result.status == "SUCCEEDED") { result.results.lastOrNull() ?: result.detail }
+        val provider = graph.providers.provider(target.destination)
+        val saved = provider.child(target.destination, target.entry.name)
+            ?: throw IOException("The JSON was saved, but the updated file could not be opened")
+        provider.stat(saved.ref)
+    }
+
+    private fun SeekableByteChannel.conversionStream(): InputStream = object : FilterInputStream(Channels.newInputStream(this)) {
+        override fun close() = Unit
+    }
+
+    private suspend fun saveFileConversion(entry: Entry, destination: NodeRef, name: String, mimeType: String,
+        confirmed: Boolean, limit: Long, expectedReplacement: ExpectedReplacement? = null,
+        convert: (SeekableByteChannel, OutputStream, () -> Unit) -> Unit): String =
+        queueEditedCopy(entry, destination, name, confirmed, expectedReplacement) { privateVault, enqueue ->
+            val cancel = currentCoroutineContext()::ensureActive
+            val write: suspend (OutputStream) -> Unit = { target ->
+                withVerifiedFileChannel(entry, limit) { channel, _, verify ->
+                    verify()
+                    convert(channel, target, cancel)
+                    verify()
+                }
+            }
+            if (privateVault == null) graph.incoming.withGeneratedFile(name, mimeType, graph.database::pendingSources, enqueue, write)
+            else withGeneratedVaultInput(name, mimeType, privateVault, enqueue, write)
+        }
+
+    internal suspend fun saveEditedPhotos(entries: List<Entry>, destination: NodeRef, names: List<String>,
+        changes: PhotoMetadataChanges, confirmed: Boolean): String = withContext(Dispatchers.IO) {
+        require(entries.isNotEmpty() && entries.size == names.size)
+        names.forEach(::validateName)
+        val formats = entries.map { requireNotNull(metadataFormat(it)?.takeIf { format -> format.photo != null }) }
+        val sourceVaults = entries.map { entry -> entry.ref.takeIf { it.isVaultEntry }?.provider }
+        val destinationVault = destination.provider.takeIf { destination.isVaultEntry }
+        val vaults = (sourceVaults + destinationVault).filterNotNull().toSet()
+        require(confirmed || sourceVaults.all { it == destinationVault }) { "Confirm the vault transfer" }
+        check(graph.fileVaults.unlocked.value.containsAll(vaults)) { "Vault locked" }
+        checkSaveFolder(destination)
+        require(vaults.isEmpty() || destination.provider != graph.insideArchives.id) { "Choose a folder outside the archive" }
+
+        val id = UUID.randomUUID().toString()
+        val cancel = currentCoroutineContext()::ensureActive
+        val enqueue: suspend (List<NodeRef>) -> Unit = { inputs ->
+            cancel()
+            check(graph.fileVaults.unlocked.value.containsAll(vaults)) { "Vault locked" }
+            enqueueCopy(OperationRequest(id = id, type = OperationType.COPY, sources = inputs, destination = destination,
+                vaultConfirmed = vaults.isNotEmpty(), retryVaults = vaults), "Save ${names.size} files")
+        }
+        val encode: suspend (Int, OutputStream) -> Unit = { index, output ->
+            val entry = entries[index]
+            try {
+                writeMediaMetadata(entry, formats[index], changes, output, cancel)
+            } catch (error: Exception) {
+                cancel()
+                throw IOException("${entry.name}: ${error.message ?: "Metadata could not be saved"}", error)
+            } catch (error: OutOfMemoryError) {
+                cancel()
+                throw IOException("${entry.name} is too large to prepare", error)
+            }
+        }
+        if (vaults.isEmpty()) {
+            graph.incoming.withGeneratedImages(names.zip(formats.map { it.mimeType }), graph.database::pendingSources, enqueue, encode)
+        } else {
+            val inputs = ArrayList<MemoryOperationInputs.Input>(entries.size)
+            var bytesLeft = VAULT_MEDIA_BYTES
+            var handedOver = false
+            try {
+                for (index in entries.indices) {
+                    cancel()
+                    val buffer = VaultImageBuffer(bytesLeft, "The selected photos are too large to save in memory")
+                    try {
+                        encode(index, buffer)
+                        val bytes = buffer.toByteArray()
+                        inputs += MemoryOperationInputs.Input(names[index], formats[index].mimeType, bytes,
+                            sourceVaults[index] ?: destinationVault ?: vaults.first())
+                        bytesLeft -= bytes.size
+                    } finally {
+                        buffer.clear()
+                    }
+                }
+                handedOver = true
+                graph.vaultImageInputs.withQueuedInputs(inputs, graph.database::pendingSources, enqueue)
+            } finally {
+                if (!handedOver) inputs.forEach { it.bytes.fill(0) }
+            }
+        }
+        id
+    }
+
+    internal suspend fun saveEditedPdf(source: PdfEditSource, reader: WorkerPdfEditReader, destination: NodeRef,
+        name: String, plan: PdfEditPlan, confirmed: Boolean = false, replaceOriginal: Boolean = false): String {
         val expected = if (replaceOriginal) {
             require(destination == source.replacementFolder && name == source.entry.name) { "Choose Save a copy" }
             source.revision
         } else null
         return queueGeneratedPdf(source.entry, destination, name, confirmed, expected) { output, cancel ->
-            writeEditedPdf(source.openDescriptor(), output, plan, password, cancel)
+            reader.writeTo(output, plan, cancel)
         }
     }
 
@@ -282,7 +671,7 @@ class BrowserFiles internal constructor(
         val source = entries.firstOrNull { it.ref.isVaultEntry } ?: entries.first()
         return queueGeneratedPdf(source, destination, name, confirmed) { output, cancel ->
             val limit = if (source.ref.isVaultEntry || destination.isVaultEntry) PDF_EDIT_MEMORY_LIMIT else PDF_EDIT_FILE_LIMIT
-            PdfMergeWriter(cancel).use { merger ->
+            WorkerPdfMerger(openPdfWorker(application, PDF_MERGER)).use { merger ->
                 var totalSize = 0L
                 for (entry in entries) {
                     cancel()
@@ -290,14 +679,14 @@ class BrowserFiles internal constructor(
                         withPdfEditingSource(entry) { prepared ->
                             totalSize += prepared.size
                             require(totalSize <= limit) { "The PDFs are too large to merge." }
-                            merger.append(prepared.openDescriptor())
+                            merger.append(prepared.openDescriptor(), cancel)
                         }
                     } catch (error: Exception) {
                         cancel()
                         throw IOException("${entry.name}: ${error.message ?: "Could not read this PDF"}", error)
                     }
                 }
-                merger.writeTo(output)
+                merger.writeTo(output, cancel)
             }
         }
     }
@@ -327,30 +716,59 @@ class BrowserFiles internal constructor(
     }
 
     internal suspend fun withPhotoMetadata(entry: Entry,
-        use: suspend (PhotoMetadataDocument, verifySource: suspend () -> Unit) -> Unit) {
+        use: suspend (Entry, PhotoMetadataDocument, verifySource: suspend () -> Unit, revision: suspend () -> ExpectedReplacement) -> Unit) {
         val format = requireNotNull(metadataFormat(entry)?.photo)
-        withMetadataSource(entry) { channel, verify ->
+        withVerifiedFileChannel(entry) { channel, original, verify ->
             val cancel = currentCoroutineContext()::ensureActive
             val document = withContext(Dispatchers.IO) {
                 PhotoMetadataDocument.read(format, channel, cancel).also { it.values }
             }
             withContext(Dispatchers.IO) { verify() }
-            use(document, verify)
+            use(original, document, verify) {
+                withContext(Dispatchers.IO) {
+                    verify()
+                    val position = channel.position()
+                    try {
+                        channel.position(0)
+                        captureOriginalReplacement(original) {
+                            object : FilterInputStream(Channels.newInputStream(channel)) {
+                                override fun close() = Unit
+                            }
+                        }
+                    } finally {
+                        try {
+                            if (channel.isOpen) channel.position(position)
+                        } catch (error: IOException) {
+                            currentCoroutineContext().ensureActive()
+                            throw error
+                        }
+                    }
+                }
+            }
         }
     }
 
-    internal suspend fun saveCleanMedia(entry: Entry, destination: NodeRef, name: String, confirmed: Boolean): String {
+    internal suspend fun saveCleanMedia(entry: Entry, destination: NodeRef, name: String, confirmed: Boolean,
+        expectedReplacement: ExpectedReplacement? = null): String {
         val format = requireNotNull(metadataFormat(entry))
-        return saveEditedPhoto(entry, destination, name, format.mimeType, confirmed) { output, cancel ->
-            writeCleanMedia(entry, format, output, cancel)
+        return saveEditedPhoto(entry, destination, name, format.mimeType, confirmed, expectedReplacement) { output, cancel ->
+            writeMediaMetadata(entry, format, PhotoMetadataChanges(clearAll = true, clearColorProfile = true), output, cancel)
         }
     }
 
-    internal suspend fun prepareMetadataShare(entries: List<Entry>): PreparedMetadataShare {
+    internal suspend fun prepareMetadataShare(entries: List<Entry>, photoChanges: PhotoMetadataChanges?,
+        removeVideoTags: Boolean): PreparedMetadataShare {
         require(entries.isNotEmpty())
+        val formats = entries.map { requireNotNull(metadataFormat(it)) { "Choose media that Luna can clean" } }
+        val removePhotoTags = photoChanges != null && photoChanges.fields.isEmpty() && with(photoChanges) {
+            clearAll || clearLocation || clearExif || clearXmp || clearIptc || clearComments || clearColorProfile
+        }
+        require(formats.all { if (it.photo == null) removeVideoTags else removePhotoTags }) { "Choose metadata to remove" }
         var directory: File? = null
         val vaultUris = mutableListOf<Uri>()
+        val vaultChannels = mutableMapOf<Int, MetadataMemoryChannel>()
         val discard = {
+            vaultChannels.values.forEach(MetadataMemoryChannel::close)
             vaultUris.forEach(graph.vaultShares::revoke)
             directory?.deleteRecursively()
             Unit
@@ -360,29 +778,38 @@ class BrowserFiles internal constructor(
                 val cancel = currentCoroutineContext()::ensureActive
                 if (entries.any { !it.ref.isVaultEntry }) directory = graph.metadataShares.create()
                 var vaultBytesLeft = VAULT_MEDIA_BYTES
-                val streams = entries.mapIndexed { index, entry ->
+                val diskStreams = entries.mapIndexed { index, entry ->
                     cancel()
-                    val format = requireNotNull(metadataFormat(entry)) { "Choose media that Luna can clean" }
+                    val format = formats[index]
                     val exportedEntry = entry.copy(mimeType = format.mimeType)
                     if (entry.ref.isVaultEntry) {
                         val buffer = VaultImageBuffer(vaultBytesLeft, "The selected vault files are too large to share in memory")
                         val bytes = try {
-                            writeCleanMedia(entry, format, buffer, cancel)
+                            writeMediaMetadata(entry, format, photoChanges, buffer, cancel)
                             cancel()
                             buffer.toByteArray()
                         } finally { buffer.clear() }
                         vaultBytesLeft -= bytes.size
-                        val uri = graph.vaultShares.createPrepared(exportedEntry, MetadataMemoryChannel(bytes))
-                        vaultUris += uri
-                        ShareStream(exportedEntry, uri)
+                        vaultChannels[index] = MetadataMemoryChannel(bytes)
+                        null
                     } else {
                         val file = File(requireNotNull(directory), "$index.${format.extension}")
-                        file.outputStream().buffered().use { writeCleanMedia(entry, format, it, cancel) }
+                        file.outputStream().buffered().use { writeMediaMetadata(entry, format, photoChanges, it, cancel) }
                         graph.metadataShares.stream(exportedEntry, file)
                     }
                 }
                 cancel()
                 check(entries.none { it.ref.isVaultEntry && it.ref.provider !in graph.fileVaults.unlocked.value }) { "Vault locked" }
+                val streams = diskStreams.mapIndexed { index, stream ->
+                    stream ?: run {
+                        cancel()
+                        val exportedEntry = entries[index].copy(mimeType = formats[index].mimeType)
+                        val uri = graph.vaultShares.createPrepared(exportedEntry, vaultChannels.getValue(index))
+                        vaultUris += uri
+                        vaultChannels.remove(index)
+                        ShareStream(exportedEntry, uri)
+                    }
+                }
                 directory?.let(graph.metadataShares::expire)
                 PreparedMetadataShare(fileShareChooser(streams), discard)
             }
@@ -392,13 +819,13 @@ class BrowserFiles internal constructor(
         }
     }
 
-    private suspend fun writeCleanMedia(entry: Entry, format: MediaMetadataFormat, output: OutputStream, cancel: () -> Unit) {
-        withMetadataSource(entry) { source, verify ->
+    private suspend fun writeMediaMetadata(entry: Entry, format: MediaMetadataFormat, photoChanges: PhotoMetadataChanges?,
+        output: OutputStream, cancel: () -> Unit) {
+        withVerifiedFileChannel(entry) { source, _, verify ->
             verify()
             val photo = format.photo
             if (photo != null) {
-                PhotoMetadataDocument.read(photo, source, cancel).write(output,
-                    PhotoMetadataChanges(clearAll = true, clearColorProfile = true), cancel)
+                PhotoMetadataDocument.read(photo, source, cancel).write(output, requireNotNull(photoChanges), cancel)
             } else {
                 IsoVideoMetadata.strip(source, output, cancel)
             }
@@ -406,27 +833,30 @@ class BrowserFiles internal constructor(
         }
     }
 
-    private suspend fun <T> withMetadataSource(entry: Entry,
-        use: suspend (SeekableByteChannel, verify: suspend () -> Unit) -> T): T {
+    private suspend fun <T> withVerifiedFileChannel(entry: Entry, limit: Long? = null,
+        use: suspend (SeekableByteChannel, Entry, verify: suspend () -> Unit) -> T): T {
         val provider = graph.providers.provider(entry.ref)
         val context = currentCoroutineContext()
+        val stageLimit = limit ?: MEDIA_STAGE_BYTES
         var staged: File? = null
         var channel: SeekableByteChannel? = null
         try {
             val before = withContext(Dispatchers.IO) {
                 val current = provider.stat(entry.ref)
                 require(!current.directory && Capability.READ in current.capabilities) { "Choose a readable file" }
+                require(limit == null || current.size?.let { it <= limit } != false) { "This file is too large to prepare" }
                 val remote = graph.thumbnails.networkOf(entry.ref) != null
-                val budget = if (remote) ReadBudget(MEDIA_STAGE_BYTES + 1, context::ensureActive) else null
+                val budget = if (remote) ReadBudget(stageLimit + 1, context::ensureActive) else null
                 channel = when {
                     budget == null -> provider.openChannel(entry.ref)
                     entry.ref.isVaultEntry -> (provider as? BudgetedReads)?.openChannel(entry.ref, budget)
                     else -> null
                 }
                 if (channel == null && entry.ref.isVaultEntry) {
-                    channel = MetadataMemoryChannel(readBytes(current, VAULT_MEDIA_BYTES.toLong(), budgetNetwork = true).getOrThrow())
+                    channel = MetadataMemoryChannel(readBytes(current, minOf(stageLimit, VAULT_MEDIA_BYTES.toLong()),
+                        budgetNetwork = true).getOrThrow())
                 } else if (channel == null) {
-                    val copy = ViewerFiles.stage(application.cacheDir, provider, current, MEDIA_STAGE_BYTES,
+                    val copy = ViewerFiles.stage(application.cacheDir, provider, current, stageLimit,
                         "This file is too large to prepare", budget).getOrThrow()
                     staged = copy
                     channel = Files.newByteChannel(copy.toPath())
@@ -435,6 +865,7 @@ class BrowserFiles internal constructor(
             }
             val source = requireNotNull(channel)
             val length = withContext(Dispatchers.IO) { source.size() }
+            require(limit == null || length <= limit) { "This file is too large to prepare" }
             suspend fun verify() {
                 val after = provider.stat(entry.ref)
                 if (before.size != after.size || before.modified != after.modified || before.version != after.version ||
@@ -442,7 +873,7 @@ class BrowserFiles internal constructor(
                     throw StorageException(StorageError.CONFLICT, "This file changed while it was open")
                 }
             }
-            return use(source, ::verify)
+            return use(source, before, ::verify)
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
                 try { channel?.close() } finally { staged?.delete() }
@@ -483,14 +914,18 @@ class BrowserFiles internal constructor(
         val destinationVault = destination.provider.takeIf { destination.isVaultEntry }
         require(sourceVault == destinationVault || vaultConfirmed) { "Confirm the vault transfer" }
         check(sourceVault == null || sourceVault in graph.fileVaults.unlocked.value) { "Vault locked" }
+        checkSaveFolder(destination)
+    }
+
+    private suspend fun checkSaveFolder(destination: NodeRef) {
         requireNotNull(folderForSaving(destination)) { "This folder is read-only" }
         val path = (graph.providers.provider(destination) as? PathAddressable)?.pathOf(destination)
         require(path == null || !graph.incoming.ownsDirectory(path)) { "Choose a folder outside Luna’s temporary files" }
     }
 
-    private suspend fun enqueueCopy(request: OperationRequest) {
+    private suspend fun enqueueCopy(request: OperationRequest, title: String = "Save ${request.name}") {
         try {
-            graph.queue.enqueue(request, "Save ${request.name}")
+            graph.queue.enqueue(request, title)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -531,7 +966,8 @@ class BrowserFiles internal constructor(
     }
 
     internal suspend fun withPsdDocument(entry: Entry,
-        use: suspend (PsdDocument, prepareComposite: suspend () -> Unit, verifyUnchanged: suspend () -> Unit) -> Unit) = coroutineScope {
+        use: suspend (PsdDocument, prepareComposite: suspend () -> Unit, verifyUnchanged: suspend () -> Unit,
+            captureReplacement: suspend () -> ExpectedReplacement) -> Unit) = coroutineScope {
         val limit = Int.MAX_VALUE.toLong()
         val memoryLimit = 64L * 1024 * 1024
         val tooLarge = "This PSD is too large to open"
@@ -541,6 +977,7 @@ class BrowserFiles internal constructor(
         var staged: File? = null
         var channel: SeekableByteChannel? = null
         var memory: ByteArray? = null
+        lateinit var original: Entry
         var openedEntry: Entry? = null
         var openedLength: Long? = null
         var composite: SeekableByteChannel? = null
@@ -562,7 +999,8 @@ class BrowserFiles internal constructor(
                 val vault = entry.ref.isVaultEntry
                 val remote = graph.thumbnails.networkOf(entry.ref) != null
                 val budget = if (remote) ReadBudget(limit + 1, session::ensureActive) else null
-                openedEntry = provider.stat(entry.ref)
+                original = provider.stat(entry.ref)
+                openedEntry = original
                 // Non-vault network sources are copied once to avoid a request for each decoded row.
                 channel = when {
                     budget == null -> provider.openChannel(entry.ref)
@@ -646,7 +1084,14 @@ class BrowserFiles internal constructor(
                     }
                 }
             }
-            use(document, { preparation?.await() }, ::verifyUnchanged)
+            use(document, { preparation?.await() }, ::verifyUnchanged) {
+                withContext(Dispatchers.IO) {
+                    verifyUnchanged()
+                    val snapshot = staged?.let { file -> { file.inputStream() } }
+                        ?: memory?.let { bytes -> { bytes.inputStream() } }
+                    captureOriginalReplacement(original, snapshot).also { verifyUnchanged() }
+                }
+            }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
                 preparation?.cancelAndJoin()
@@ -669,6 +1114,22 @@ class BrowserFiles internal constructor(
 
     internal suspend fun vaultPdf(entry: Entry) = ViewerFiles.vaultPdf(graph.providers.provider(entry.ref), entry)
 
+    internal suspend fun withJsonDocument(entry: Entry, use: suspend (JsonTreeDocument, JsonEditTarget?) -> Unit) =
+        withVerifiedFileChannel(entry, JsonTreeDocument.MAX_BYTES) { source, original, verify ->
+            val (document, target) = withContext(Dispatchers.IO) {
+                val parsed = JsonTreeDocument.open(source, currentCoroutineContext()::ensureActive)
+                verify()
+                val folder = if (original.ref.isVaultEntry && parsed.byteCount > VAULT_MEDIA_BYTES) null
+                    else graph.providers.provider(original.ref).replacementFolder(original)
+                val target = folder?.let {
+                    JsonEditTarget(original, it.ref, ExpectedReplacement(original.ref, original.modified, original.version,
+                        parsed.byteCount, parsed.sha256))
+                }
+                parsed to target
+            }
+            use(document, target)
+        }
+
     internal suspend fun <T> withPdfEditingSource(entry: Entry, use: suspend (PdfEditSource) -> T): T {
         var staged: PdfEditSource? = null
         try {
@@ -688,44 +1149,45 @@ class BrowserFiles internal constructor(
 
     internal fun overNetwork(ref: NodeRef): Boolean = graph.providers.all.any { it.id == ref.provider && Feature.NETWORK in it.features }
 
-    suspend fun readBytes(entry: Entry, limit: Long, budgetNetwork: Boolean = false): Result<ByteArray> = withContext(Dispatchers.IO) {
-        try {
-            val size = entry.size
-            if (size != null && size > limit) {
-                throw StorageException(StorageError.UNSUPPORTED,
-                    "This file is ${formatSize(size)}, too large to open here. Open it with another app instead.")
-            }
-            val provider = graph.providers.provider(entry.ref)
-            val context = currentCoroutineContext()
-            val stream = if (budgetNetwork && graph.thumbnails.networkOf(entry.ref) != null) {
-                val reader = provider as? BudgetedReads
-                    ?: throw StorageException(StorageError.UNSUPPORTED, "This storage cannot limit preview downloads")
-                val readLimit = limit + if (limit < Long.MAX_VALUE) 1 else 0
-                reader.openRead(entry.ref, ReadBudget(readLimit) { context.ensureActive() })
-            } else provider.openRead(entry.ref)
-            val bytes = stream.use { input ->
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(128 * 1024)
-                var total = 0L
-                while (true) {
-                    ensureActive()
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    if (read == 0) throw StorageException(StorageError.IO, "The file stopped returning bytes")
-                    total += read
-                    if (total > limit) {
-                        throw StorageException(StorageError.UNSUPPORTED, "This file is too large to open here")
-                    }
-                    output.write(buffer, 0, read)
+    suspend fun readBytes(entry: Entry, limit: Long, budgetNetwork: Boolean = false,
+        networkBudget: ReadBudget? = null): Result<ByteArray> {
+        val vault = entry.ref.isVaultEntry
+        var pending: ByteArray? = null
+        return try {
+            val bytes = withContext(Dispatchers.IO) {
+                val size = entry.size
+                if (size != null && size > limit) {
+                    throw StorageException(StorageError.UNSUPPORTED,
+                        "This file is ${formatSize(size)}, too large to open here. Open it with another app instead.")
                 }
-                output.toByteArray()
+                val provider = graph.providers.provider(entry.ref)
+                val context = currentCoroutineContext()
+                val stream = if ((budgetNetwork || networkBudget != null) && graph.thumbnails.networkOf(entry.ref) != null) {
+                    val reader = provider as? BudgetedReads
+                        ?: throw StorageException(StorageError.UNSUPPORTED, "This storage cannot limit preview downloads")
+                    val readLimit = limit + if (limit < Long.MAX_VALUE) 1 else 0
+                    reader.openRead(entry.ref, networkBudget ?: ReadBudget(readLimit) { context.ensureActive() })
+                } else provider.openRead(entry.ref)
+                stream.use {
+                    it.readFileBytes(size, limit, vault, context::ensureActive).also { bytes ->
+                        if (vault) pending = bytes
+                    }
+                }
             }
+            currentCoroutineContext().ensureActive()
+            pending = null
             Result.success(bytes)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: OutOfMemoryError) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(StorageException(StorageError.UNSUPPORTED, "Not enough memory to open this file"))
         } catch (error: Exception) {
-            ensureActive()
+            currentCoroutineContext().ensureActive()
             Result.failure(error)
+        } finally {
+            // Cancellation can discard the result between closing the stream and resuming the viewer.
+            pending?.let { withContext(NonCancellable + Dispatchers.Default) { it.fill(0) } }
         }
     }
 
@@ -909,8 +1371,56 @@ class BrowserFiles internal constructor(
     }
 }
 
+internal data class JsonEditTarget(val entry: Entry, val destination: NodeRef, val revision: ExpectedReplacement)
+
 private const val VAULT_MEDIA_BYTES = 64 * 1024 * 1024
 private const val MEDIA_STAGE_BYTES = 16L * 1024 * 1024 * 1024
+private const val TABLE_CONVERSION_BYTES = 256L * 1024 * 1024
+private const val AUDIO_CONVERSION_BYTES = 4L * 1024 * 1024 * 1024
+private const val SUBTITLE_CONVERSION_BYTES = 16L * 1024 * 1024
+
+private fun InputStream.readFileBytes(size: Long?, limit: Long, vault: Boolean, checkActive: () -> Unit): ByteArray {
+    val max = minOf(limit, Int.MAX_VALUE.toLong())
+    val expected = size?.takeIf { it in 1..max }?.toInt()
+    val blockSize = 128 * 1024
+    val blocks = ArrayList<ByteArray>()
+    var total = 0
+    try {
+        // Fill the result directly when the listing is accurate. A stale size still needs an EOF check.
+        read@ while (true) {
+            checkActive()
+            val length = when {
+                total == 0 && expected != null -> expected
+                total == expected -> 1
+                else -> minOf(max - total + 1, blockSize.toLong()).toInt()
+            }
+            val block = ByteArray(length)
+            blocks += block
+            var offset = 0
+            while (offset < length) {
+                checkActive()
+                val count = read(block, offset, minOf(blockSize, length - offset))
+                if (count < 0) break@read
+                if (count == 0) throw StorageException(StorageError.IO, "The file stopped returning bytes")
+                if (count > max - total) throw StorageException(StorageError.UNSUPPORTED, "This file is too large to open here")
+                total += count
+                offset += count
+            }
+        }
+        checkActive()
+        if (total == blocks.first().size) return blocks.removeAt(0)
+        val bytes = ByteArray(total)
+        var at = 0
+        for (block in blocks) {
+            val count = minOf(block.size, total - at)
+            block.copyInto(bytes, at, 0, count)
+            at += count
+        }
+        return bytes
+    } finally {
+        if (vault) blocks.forEach { it.fill(0) }
+    }
+}
 
 private class VaultImageBuffer(private val limit: Int = VAULT_MEDIA_BYTES,
     private val tooLarge: String = "This image is too large to save in memory") : ByteArrayOutputStream() {

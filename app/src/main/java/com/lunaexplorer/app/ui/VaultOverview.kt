@@ -18,6 +18,7 @@ internal class VaultOverview(private val activity: Activity) {
     private var secure = false
     private var appLockEnabled = false
     private var appLocked = false
+    private var showingPipVideo = false
     private var privateDialogs = 0
     private var leaving = false
     private var hadFocus = false
@@ -74,6 +75,12 @@ internal class VaultOverview(private val activity: Activity) {
     fun addDialog() { privateDialogs++; update() }
     fun removeDialog() { privateDialogs--; update() }
 
+    fun pipVideo(visible: Boolean) {
+        if (showingPipVideo == visible) return
+        showingPipVideo = visible
+        update()
+    }
+
     fun leaving(value: Boolean) {
         leaving = value
         if (!value) unfocused = false
@@ -118,7 +125,7 @@ internal class VaultOverview(private val activity: Activity) {
         if (blockScreenshots != (window.attributes.flags and flag != 0)) {
             if (blockScreenshots) window.addFlags(flag) else window.clearFlags(flag)
         }
-        if (!hide) {
+        if (!hide || showingPipVideo && activity.isInPictureInPictureMode) {
             cover?.dismiss()
             cover = null
         } else if (cover == null && !activity.isFinishing && !activity.isDestroyed) {

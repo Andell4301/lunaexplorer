@@ -2,6 +2,7 @@ package com.lunaexplorer.app.ui
 
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.data.SessionCodec
+import com.lunaexplorer.app.model.ExtractPlan
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.ArchiveFormat
@@ -147,12 +148,14 @@ class ArchivePasswordTest {
         assertTrue(harness.awaitUntil { state.ready })
         val archive = encryptedZip()
 
-        viewModel.operations.extractArchive(archive, "unpacked", "hunter2", deleteAfter = true, keepBoth = true)
+        viewModel.operations.extractArchive(archive, ExtractPlan("unpacked", "hunter2", deleteAfter = true,
+            keepBoth = true, overwriteSource = true))
         assertTrue(harness.awaitUntil { state.operations.any { it.title == "Extract locked.zip" } })
         val id = state.operations.single { it.title == "Extract locked.zip" }.id
         val stored = requireNotNull(runBlocking { graph.database.request(id) })
         assertEquals(OperationType.EXTRACT_ARCHIVE, stored.type)
         assertEquals("unpacked", stored.name)
+        assertTrue(stored.overwriteSource)
         assertTrue("Source removal is carried by the queued request", stored.deleteAfterArchive)
         assertTrue("Collision handling is carried by the queued request", stored.archiveKeepBoth)
         assertTrue("The spec must record that a password is needed", requireNotNull(stored.archive).needsPassword)

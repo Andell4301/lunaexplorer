@@ -8,6 +8,7 @@ import androidx.work.WorkManager
 import androidx.work.await
 import com.lunaexplorer.app.data.LunaDatabase
 import com.lunaexplorer.app.model.StoredProcedure
+import com.lunaexplorer.core.ConflictPolicy
 import com.lunaexplorer.core.OperationRequest
 import com.lunaexplorer.core.OperationType
 import kotlinx.coroutines.CancellationException
@@ -45,12 +46,32 @@ class OperationQueue(private val context: Context, private val database: LunaDat
     }
     suspend fun closeVault(providerId: String): Boolean {
         val interrupted = database.closeVault(providerId)
+        for (row in database.queue.value) if (row.status == "INTERRUPTED") forgetSecret(row.id)
         for (id in interrupted) {
             forgetSecret(id)
             running[id]?.cancel(CancellationException("Vault closed"))
         }
         discardFinishedInputs()
         return interrupted.isNotEmpty()
+    }
+
+    internal suspend fun resolveConflict(id: String, policy: ConflictPolicy, name: String?): String? {
+        currentCoroutineContext().ensureActive()
+        return withContext(NonCancellable) {
+            val retryId = java.util.UUID.randomUUID().toString()
+            // A running worker can claim the retry as soon as the database transaction commits.
+            secrets[id]?.let { secrets[retryId] = it }
+            var queued = false
+            try {
+                val retry = database.resolveConflict(id, policy, name, retryId) ?: return@withContext null
+                queued = retry == retryId
+                forgetSecret(id)
+                if (queued) schedule()
+                retry
+            } finally {
+                if (!queued) forgetSecret(retryId)
+            }
+        }
     }
 
     suspend fun enqueueProcedure(procedure: StoredProcedure, due: Long? = null): Boolean {

@@ -67,6 +67,27 @@ class ProcedurePreviewTest {
         assertEquals("existing", storage.text(present))
     }
 
+    @Test fun `preview filters by current tags and identifies earlier tag changes and copied originals`() = runBlocking {
+        val ready = storage.file(input, "ready.txt", "ready")
+        val waiting = storage.file(input, "waiting.txt", "waiting")
+        val tags = object : ProcedureTags {
+            override suspend fun tagged(tag: String) = if (tag == "Ready") setOf(ready) else emptySet()
+            override suspend fun change(refs: List<NodeRef>, tag: String, add: Boolean) = fail("Preview changed tags")
+        }
+        val add = ProcedureStep(sources = listOf(ProcedureSource(ProcedureLocation(waiting))),
+            tagAction = ProcedureTagAction(ProcedureTagChange.ADD, "Ready"))
+        val copy = ProcedureStep(OperationType.COPY, listOf(ProcedureSource(ProcedureLocation(input), "*", tag = "Ready")),
+            ProcedureLocation(output))
+        val remove = ProcedureStep(tagAction = ProcedureTagAction(ProcedureTagChange.REMOVE, "Ready", copy.id))
+
+        val rows = ProcedurePreview(registry, tags).inspect(listOf(add, copy, remove))
+
+        assertEquals(listOf(ready), rows[1].sources.map { it.entry.ref })
+        assertEquals(listOf(1), rows[1].affectedBy)
+        assertEquals(2, rows[2].fromCopyStep)
+        assertNull(storage.childRef(output, "ready.txt"))
+    }
+
     @Test fun `cancelled previews propagate cancellation from the provider`() = runBlocking {
         registry.register(object : StorageProvider by storage {
             override fun list(parent: NodeRef, complete: Boolean) = flow<List<Entry>> {

@@ -5,7 +5,10 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
 import java.util.IdentityHashMap
+import java.util.zip.CRC32
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import net.lingala.zip4j.exception.ZipException as Zip4jException
@@ -21,6 +24,8 @@ import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.archivers.tar.TarFile
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
+import org.apache.commons.compress.archivers.zip.UnicodePathExtraField
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
@@ -40,6 +45,33 @@ internal fun archivePathSegments(name: String): List<String> =
     name.split('/', '\\').filter { it.isNotEmpty() && it != "." && it != ".." }
 
 internal fun normalizedMemberPath(name: String): String = archivePathSegments(name).joinToString("/")
+
+internal const val ZIP_LEGACY_CHARSET = "CP437"
+private val zipJapanese = Charset.forName("windows-31j")
+
+// Robolectric's Android sandbox links the original ZIP-specific method signature.
+@Suppress("DEPRECATION")
+internal fun ZipArchiveInputStream.nextMember(): ZipArchiveEntry? = nextZipEntry
+
+internal fun zipMemberName(entry: ZipArchiveEntry): String {
+    if (entry.generalPurposeBit.usesUTF8ForNames()) return entry.name
+    val raw = entry.rawName ?: return entry.name
+    val unicode = entry.getExtraField(UnicodePathExtraField.UPATH_ID) as? UnicodePathExtraField
+    if (unicode != null && CRC32().apply { update(raw) }.value == unicode.nameCRC32) {
+        unicode.unicodeName.decodeZipName(Charsets.UTF_8)?.let { return it }
+    }
+    raw.decodeZipName(Charsets.UTF_8)?.let { return it }
+    // Single-byte kana also overlaps the default ZIP code page.
+    val japanese = raw.decodeZipName(zipJapanese)
+    if (japanese != null && japanese.any { it in '\u3040'..'\u30ff' || it in '\u3400'..'\u9fff' }) return japanese
+    return entry.name
+}
+
+private fun ByteArray.decodeZipName(charset: Charset): String? = try {
+    charset.newDecoder().decode(ByteBuffer.wrap(this)).toString()
+} catch (_: CharacterCodingException) {
+    null
+}
 
 internal class MemberIndex {
     private val members = LinkedHashMap<String, ArchiveMember>()

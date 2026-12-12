@@ -23,7 +23,7 @@ internal data class ReadingRange(val start: ReadingBoundary, val end: ReadingBou
 }
 
 internal fun Modifier.readingSelection(
-    viewport: PdfViewportState, pageSize: IntSize,
+    viewport: PdfViewportState,
     selection: () -> ReadingRange?, highlights: (Int) -> PdfTextSelection?,
     onChange: (ReadingRange) -> Unit,
 ): Modifier = pointerInput(viewport) {
@@ -36,6 +36,7 @@ internal fun Modifier.readingSelection(
             maxOf(0f, bounds.top - position.y, position.y - bounds.bottom)
         } ?: return null
         val box = viewport.bounds(page)
+        val pageSize = viewport.sourceSize(page)
         if (box.width <= 0 || box.height <= 0) return null
         return ReadingBoundary(page, Offset(
             ((position.x - box.left) * pageSize.width / box.width).coerceIn(0f, pageSize.width.toFloat()),
@@ -45,6 +46,7 @@ internal fun Modifier.readingSelection(
     fun handleCenter(boundary: ReadingBoundary, first: Boolean): Offset? {
         val anchor = highlights(boundary.page)?.handleAnchor(first) ?: return null
         val box = viewport.bounds(boundary.page)
+        val pageSize = viewport.sourceSize(boundary.page)
         return Offset(box.left + anchor.x * box.width / pageSize.width,
             box.top + anchor.y * box.height / pageSize.height + stem)
     }
@@ -60,6 +62,7 @@ internal fun Modifier.readingSelection(
             val moving = if (handle) range.first else range.last
             anchor = if (handle) range.last else range.first
             val box = viewport.bounds(moving.page)
+            val pageSize = viewport.sourceSize(moving.page)
             offset = Offset(box.left + moving.point.x * box.width / pageSize.width,
                 box.top + moving.point.y * box.height / pageSize.height) - down.position
         } else {

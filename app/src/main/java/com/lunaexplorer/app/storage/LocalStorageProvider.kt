@@ -1,10 +1,13 @@
 package com.lunaexplorer.app.storage
 
+import android.os.Build
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
 import java.security.MessageDigest
 import com.lunaexplorer.core.*
+import java.io.Closeable
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
@@ -276,65 +279,91 @@ class LocalStorageProvider(
         fun checkCaller() {
             if (!active()) throw CancellationException("Overwrite cancelled")
         }
-        val path = overwritePath(entry).toString()
+        val target = overwritePath(entry)
+        val path = target.toString()
         val before = Os.lstat(path)
         checkSingleFile(before)
+        fun checkIdentity(info: StructStat) {
+            checkSingleFile(info)
+            if (info.st_dev != before.st_dev || info.st_ino != before.st_ino || info.st_size != before.st_size) {
+                fail(StorageError.CONFLICT, "The source changed during overwriting")
+            }
+        }
         val fd = Os.open(path, OsConstants.O_RDWR or OsConstants.O_NOFOLLOW or OsConstants.O_NONBLOCK, 0)
-        var writing = false
-        try {
-            val opened = Os.fstat(fd)
-            fun checkIdentity(info: StructStat) {
-                checkSingleFile(info)
-                if (info.st_dev != before.st_dev || info.st_ino != before.st_ino || info.st_size != before.st_size) {
-                    fail(StorageError.CONFLICT, "The source changed during overwriting")
-                }
+        val handle = Closeable {
+            try {
+                Os.close(fd)
+            } catch (error: ErrnoException) {
+                throw StorageException(StorageError.IO, "Overwrite stopped before removing the source (${error.message})", error,
+                    errno = StorageErrno(StorageCall.CLOSE, error.errno))
             }
-            checkIdentity(opened)
-            overwritePath(entry)
-            val buffer = ByteArray(128 * 1024)
-            checkCaller()
-            if (expectedDigest != null) {
-                val hash = MessageDigest.getInstance("SHA-256")
+        }
+        // Some filesystems flush on close, so close the writable descriptor before unlink.
+        val (overwritten, legacyModified) = handle.use {
+            var writing = false
+            try {
+                val opened = Os.fstat(fd)
+                checkIdentity(opened)
+                overwritePath(entry)
+                val buffer = ByteArray(128 * 1024)
+                checkCaller()
+                if (expectedDigest != null) {
+                    val hash = MessageDigest.getInstance("SHA-256")
+                    var nextCheck = 0L
+                    var read = 0L
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        if (read >= nextCheck) { checkCaller(); nextCheck = read + CALLER_CHECK_BYTES }
+                        val count = Os.read(fd, buffer, 0, buffer.size)
+                        if (count == 0) break
+                        hash.update(buffer, 0, count)
+                        read += count
+                        if (read > opened.st_size) fail(StorageError.CONFLICT, "The verified source grew")
+                    }
+                    if (!expectedDigest.contentEquals(hash.digest())) fail(StorageError.CONFLICT, "The verified source changed")
+                    buffer.fill(0)
+                }
+                var offset = 0L
                 var nextCheck = 0L
-                var read = 0L
-                while (true) {
+                writing = true
+                while (offset < opened.st_size) {
                     currentCoroutineContext().ensureActive()
-                    if (read >= nextCheck) { checkCaller(); nextCheck = read + CALLER_CHECK_BYTES }
-                    val count = Os.read(fd, buffer, 0, buffer.size)
-                    if (count == 0) break
-                    hash.update(buffer, 0, count)
-                    read += count
-                    if (read > opened.st_size) fail(StorageError.CONFLICT, "The verified source grew")
+                    if (offset >= nextCheck) {
+                        checkCaller()
+                        checkIdentity(Os.lstat(path))
+                        nextCheck = offset + CALLER_CHECK_BYTES
+                    }
+                    val count = Os.pwrite(fd, buffer, 0, minOf(buffer.size.toLong(), opened.st_size - offset).toInt(), offset)
+                    if (count <= 0) fail(StorageError.IO, "Could not finish overwriting")
+                    offset += count
                 }
-                if (!expectedDigest.contentEquals(hash.digest())) fail(StorageError.CONFLICT, "The verified source changed")
-                buffer.fill(0)
+                Os.fsync(fd)
+                val written = Os.fstat(fd)
+                checkIdentity(written)
+                val modified = if (Build.VERSION.SDK_INT < 27) Files.getLastModifiedTime(target, NOFOLLOW_LINKS) else null
+                written to modified
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (writing) fail(StorageError.IO, "Overwrite stopped; the source may be partially overwritten", error)
+                throw error
             }
-            var offset = 0L
-            var nextCheck = 0L
-            writing = true
-            while (offset < opened.st_size) {
-                currentCoroutineContext().ensureActive()
-                if (offset >= nextCheck) {
-                    checkCaller()
-                    checkIdentity(Os.lstat(path))
-                    nextCheck = offset + CALLER_CHECK_BYTES
-                }
-                val count = Os.pwrite(fd, buffer, 0, minOf(buffer.size.toLong(), opened.st_size - offset).toInt(), offset)
-                if (count <= 0) fail(StorageError.IO, "Could not finish overwriting")
-                offset += count
-            }
-            Os.fsync(fd)
-            currentCoroutineContext().ensureActive()
-            checkCaller()
-            checkIdentity(Os.lstat(path))
+        }
+        currentCoroutineContext().ensureActive()
+        checkCaller()
+        val current = Os.lstat(path)
+        checkIdentity(current)
+        val unchanged = if (Build.VERSION.SDK_INT >= 27) {
+            overwritten.st_mtim.compareTo(current.st_mtim) == 0 && overwritten.st_ctim.compareTo(current.st_ctim) == 0
+        } else {
+            overwritten.st_ctime == current.st_ctime && legacyModified == Files.getLastModifiedTime(target, NOFOLLOW_LINKS)
+        }
+        if (!unchanged) fail(StorageError.CONFLICT, "The source changed after overwriting")
+        try {
             Os.remove(path)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            if (writing) fail(StorageError.IO, "Overwrite stopped; the source may be partially overwritten", error)
-            throw error
-        } finally {
-            Os.close(fd)
+        } catch (error: ErrnoException) {
+            throw StorageException(StorageError.IO, "Could not remove the overwritten source (${error.message})", error,
+                errno = StorageErrno(StorageCall.DELETE, error.errno))
         }
     }
 

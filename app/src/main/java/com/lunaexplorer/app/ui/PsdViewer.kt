@@ -12,6 +12,8 @@ import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Compare
 import androidx.compose.material.icons.outlined.DragHandle
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.Fullscreen
+import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.GridOff
 import androidx.compose.material.icons.outlined.GridOn
 import androidx.compose.material.icons.outlined.Restore
@@ -44,6 +46,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.app.storage.decodePsdThumbnail
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.ExpectedReplacement
+import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.PsdBlendMode
 import com.lunaexplorer.core.PsdDocument
 import com.lunaexplorer.core.PsdLayer
@@ -59,7 +63,7 @@ import java.io.IOException
 private const val PSD_PREVIEW_SIZE = 1600
 private const val PSD_HISTORY_LIMIT = 40
 
-private data class PsdSave(val operationId: String, val layers: List<PsdLayer>)
+private data class PsdSave(val operationId: String, val layers: List<PsdLayer>, val replacesOriginal: Boolean)
 private data class PsdOverview(
     val image: ImageBitmap,
     val layers: List<PsdLayer>,
@@ -70,6 +74,7 @@ private class PsdViewerSession(
     val document: PsdDocument,
     val prepareComposite: suspend () -> Unit,
     val verifyUnchanged: suspend () -> Unit,
+    val captureReplacement: suspend () -> ExpectedReplacement,
 )
 
 internal class PsdDraft(val document: PsdDocument) {
@@ -178,8 +183,8 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
     var failure by remember(entry.ref) { mutableStateOf<String?>(null) }
     LaunchedEffect(entry.ref) {
         try {
-            viewModel.files.withPsdDocument(entry) { document, prepareComposite, verifyUnchanged ->
-                session = PsdViewerSession(document, prepareComposite, verifyUnchanged)
+            viewModel.files.withPsdDocument(entry) { document, prepareComposite, verifyUnchanged, captureReplacement ->
+                session = PsdViewerSession(document, prepareComposite, verifyUnchanged, captureReplacement)
                 awaitCancellation()
             }
         } catch (cancelled: CancellationException) {
@@ -200,13 +205,17 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
     var confirmExit by remember(loaded) { mutableStateOf(false) }
     var choosingDestination by remember(loaded) { mutableStateOf(false) }
     var showLayers by remember(loaded) { mutableStateOf(false) }
+    var fullScreen by remember(loaded) { mutableStateOf(false) }
     var soloLayer by remember(loaded) { mutableStateOf<Int?>(null) }
     var pngExport by remember(loaded) { mutableStateOf<PsdOverview?>(null) }
     val browser by viewModel.state.collectAsState()
     val pending = save
     val saveStatus = pending?.let { copy -> browser.operations.firstOrNull { it.id == copy.operationId }?.status }
     LaunchedEffect(pending, saveStatus) {
-        if (saveStatus == "SUCCEEDED") draft?.markSaved(pending.layers)
+        if (saveStatus == "SUCCEEDED") {
+            draft?.markSaved(pending.layers)
+            if (pending.replacesOriginal) dismiss()
+        }
         if (saveStatus != null && saveStatus != "QUEUED" && saveStatus != "RUNNING") save = null
     }
     val changed = draft?.changed == true
@@ -244,12 +253,17 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
         else -> null
     }
     fun requestClose() {
-        if (changed) confirmExit = true else dismiss()
+        when {
+            fullScreen -> fullScreen = false
+            changed -> confirmExit = true
+            else -> dismiss()
+        }
     }
 
     Dialog(onDismissRequest = ::requestClose, properties = DialogProperties(usePlatformDefaultWidth = false,
         decorFitsSystemWindows = false, securePolicy = screenshots.dialog(vaultId))) {
         PrivateVaultContent(vaultId != null) {
+            SystemBars(shown = !fullScreen)
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
                     val focus = LocalFocusManager.current
@@ -262,7 +276,7 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
                         }
                         "${it.width} × ${it.height}$mode"
                     }
-                    ViewerBar(entry.name, ::requestClose, entry = entry, viewModel = viewModel,
+                    if (!fullScreen) ViewerBar(entry.name, ::requestClose, entry = entry, viewModel = viewModel,
                         subtitle = details, fileActionsEnabled = !changed && save == null, closeOnRename = true) {
                         if (loaded?.layers?.isNotEmpty() == true) {
                             TextButton(onClick = {
@@ -281,7 +295,7 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
                             }
                         }
                     }
-                    if (draft != null) {
+                    if (!fullScreen && draft != null) {
                         Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 if (draft.canRename) {
@@ -324,7 +338,11 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
                             preview, requestedLayers, soloLayer, { solo?.isolate(it) != null }, { layer ->
                                 compareOriginal = false
                                 soloLayer = layer
-                            }, mode, Modifier.weight(1f))
+                            }, mode, fullScreen, {
+                                focus.clearFocus()
+                                draft.finishRename()
+                                fullScreen = !fullScreen
+                            }, Modifier.weight(1f))
                         failure != null -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                             Text(requireNotNull(failure), Modifier.padding(24.dp))
                         }
@@ -343,13 +361,11 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
             }
             if (choosingDestination && opened != null && draft != null) {
                 val extension = if (opened.document.largeDocument) "psb" else "psd"
-                SaveToFolderDialog(viewModel, entry.name.substringBeforeLast('.', entry.name) + "-edited.$extension",
-                    browser.preferences.showHidden, browser.session.skipVaultTransferWarning,
-                    onDismiss = { choosingDestination = false }, failureMessage = "The PSD could not be saved", sourceVault = vaultId) {
-                        folder, name, confirmed ->
+                suspend fun saveLayered(folder: NodeRef, name: String, confirmed: Boolean, expected: ExpectedReplacement?): String {
                     val revision = draft.layers
                     val operationId = try {
-                        viewModel.files.saveEditedPhoto(entry, folder, name, "image/vnd.adobe.photoshop", confirmed) { output, checkCancelled ->
+                        viewModel.files.saveEditedPhoto(entry, folder, name, "image/vnd.adobe.photoshop", confirmed,
+                            expectedReplacement = expected) { output, checkCancelled ->
                             opened.verifyUnchanged()
                             opened.document.write(revision, output, checkCancelled)
                             opened.verifyUnchanged()
@@ -358,8 +374,19 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
                         currentCoroutineContext().ensureActive()
                         throw IOException("The edited PSD is too large to save")
                     }
-                    save = PsdSave(operationId, revision)
-                    operationId
+                    save = PsdSave(operationId, revision, replacesOriginal = expected != null)
+                    return operationId
+                }
+                val overwrite = if (entry.name.endsWith(".$extension", ignoreCase = true)) {
+                    DestinationOverwrite(entry, revision = opened.captureReplacement) { folder, expected ->
+                        saveLayered(folder, entry.name, false, expected)
+                    }
+                } else null
+                SaveToFolderDialog(viewModel, entry.name.substringBeforeLast('.', entry.name) + "-edited.$extension",
+                    browser.preferences.showHidden, browser.session.skipVaultTransferWarning,
+                    onDismiss = { choosingDestination = false }, failureMessage = "The PSD could not be saved", sourceVault = vaultId,
+                    sourceRefs = listOf(entry.ref), overwrite = overwrite) { folder, name, confirmed ->
+                    saveLayered(folder, name, confirmed, null)
                 }
             }
             val png = pngExport
@@ -367,7 +394,8 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
                 val suffix = if (png.approximate) "-preview.png" else ".png"
                 SaveToFolderDialog(viewModel, entry.name.substringBeforeLast('.', entry.name) + suffix,
                     browser.preferences.showHidden, browser.session.skipVaultTransferWarning,
-                    onDismiss = { pngExport = null }, failureMessage = "The PNG could not be exported", sourceVault = vaultId) {
+                    onDismiss = { pngExport = null }, failureMessage = "The PNG could not be exported", sourceVault = vaultId,
+                    sourceRefs = listOf(entry.ref)) {
                         folder, name, confirmed ->
                     if (png.layers == opened.document.layers) opened.prepareComposite()
                     try {
@@ -424,7 +452,7 @@ private fun rememberPsdPreview(document: PsdDocument?, layers: List<PsdLayer>?):
 @Composable
 private fun PsdCanvas(session: PsdViewerSession, draft: PsdDraft, name: String, showLayers: Boolean,
     state: PsdPreviewState, visualLayers: List<PsdLayer>, soloLayer: Int?, canSolo: (Int) -> Boolean,
-    onSolo: (Int?) -> Unit, mode: String?, modifier: Modifier) {
+    onSolo: (Int?) -> Unit, mode: String?, fullScreen: Boolean, onToggleFullScreen: () -> Unit, modifier: Modifier) {
     val document = session.document
     val panelState = rememberPsdLayersPanelState(document)
     var panelFraction by remember(document) { mutableFloatStateOf(0.55f) }
@@ -467,7 +495,7 @@ private fun PsdCanvas(session: PsdViewerSession, draft: PsdDraft, name: String, 
     }
     val drawPreview: @Composable (Modifier) -> Unit = { space ->
         preview {
-            PsdPreviewPane(name, document, shown, detail, previewStatus,
+            PsdPreviewPane(name, document, shown, detail, previewStatus, fullScreen, onToggleFullScreen,
                 refreshing = shown?.layers != visualLayers && failure == null, modifier = space)
         }
     }
@@ -477,7 +505,7 @@ private fun PsdCanvas(session: PsdViewerSession, draft: PsdDraft, name: String, 
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val height = constraints.maxHeight.coerceAtLeast(1).toFloat()
         when {
-            !showLayers -> drawPreview(Modifier.fillMaxSize())
+            fullScreen || !showLayers -> drawPreview(Modifier.fillMaxSize())
             maxWidth >= 600.dp -> Row(Modifier.fillMaxSize()) {
                 drawPreview(Modifier.weight(1f).fillMaxHeight())
                 VerticalDivider()
@@ -514,8 +542,9 @@ private fun PsdCanvas(session: PsdViewerSession, draft: PsdDraft, name: String, 
 
 @Composable
 private fun PsdPreviewPane(name: String, document: PsdDocument, shown: PsdOverview?, detail: ZoomImageDetail?,
-    status: String?, refreshing: Boolean, modifier: Modifier) {
+    status: String?, fullScreen: Boolean, onToggleFullScreen: () -> Unit, refreshing: Boolean, modifier: Modifier) {
     var showGrid by remember(document) { mutableStateOf(true) }
+    var controls by remember(fullScreen) { mutableStateOf(true) }
     Box(modifier.clipToBounds().background(MaterialTheme.colorScheme.surfaceContainerLow), contentAlignment = Alignment.Center) {
         if (shown == null) {
             if (status == null) CircularProgressIndicator() else Text(status, Modifier.padding(24.dp))
@@ -533,15 +562,22 @@ private fun PsdPreviewPane(name: String, document: PsdDocument, shown: PsdOvervi
             ShaderBrush(ImageShader(bitmap, TileMode.Repeated, TileMode.Repeated))
         }
         ZoomableImage(remember(shown.image) { BitmapPainter(shown.image) }, name, document, detail = detail,
-            showZoomControls = true, imageBackground = grid.takeIf { showGrid })
+            showZoomControls = controls, imageBackground = grid.takeIf { showGrid },
+            onTap = { if (fullScreen) controls = !controls })
+        if (refreshing) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
+        if (!controls) return@Box
+        val top = if (fullScreen) Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)) else Modifier
+        FilledTonalIconButton(onClick = onToggleFullScreen, modifier = top.align(Alignment.TopEnd).padding(8.dp)) {
+            if (fullScreen) Icon(Icons.Outlined.FullscreenExit, "Exit full screen")
+            else Icon(Icons.Outlined.Fullscreen, "Full screen")
+        }
         Surface(Modifier.align(Alignment.BottomStart).padding(8.dp), shape = MaterialTheme.shapes.small,
             color = MaterialTheme.colorScheme.surfaceContainerHigh, tonalElevation = 2.dp) {
             ToolIcon(if (showGrid) Icons.Outlined.GridOn else Icons.Outlined.GridOff,
                 if (showGrid) "Hide transparency grid" else "Show transparency grid") { showGrid = !showGrid }
         }
-        if (refreshing) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
         if (status != null) {
-            Surface(Modifier.align(Alignment.TopStart).padding(8.dp), shape = MaterialTheme.shapes.small) {
+            Surface(top.align(Alignment.TopStart).padding(start = 8.dp, top = 8.dp, end = 64.dp), shape = MaterialTheme.shapes.small) {
                 Text(status, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall)
             }
         }

@@ -17,6 +17,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.core.*
 import kotlin.math.round
@@ -149,8 +150,13 @@ internal fun VaultOperationDialog(prompt: BrowserOperations.VaultPrompt, state: 
     val incoming = request.destination?.isVaultEntry == true
     val transferWarning = request.crossesVault && !state.session.skipVaultTransferWarning
     val deleteWarning = request.deletesVaultItems && !state.session.skipVaultDeleteWarning
-    var move by remember(prompt) { mutableStateOf(request.type == OperationType.MOVE) }
-    var overwrite by remember(prompt) { mutableStateOf(true) }
+    var move by remember(prompt) {
+        mutableStateOf(if (prompt.chooseImportMode) prompt.importOptions && state.preferences.moveOnVaultImport
+            else request.type == OperationType.MOVE)
+    }
+    var overwrite by remember(prompt) {
+        mutableStateOf(state.preferences.overwriteDeleteDefault != OverwriteDeleteDefault.OFF)
+    }
     var skipTransfer by remember(prompt) { mutableStateOf(false) }
     var skipDelete by remember(prompt) { mutableStateOf(false) }
     val title = when {
@@ -213,7 +219,10 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
     val vault = entries.any { it.ref.isVaultEntry }
     val vaultOnly = vault && entries.all { it.ref.isVaultEntry }
     val warnVault = vault && !state.session.skipVaultDeleteWarning
-    var overwrite by remember(check?.entries) { mutableStateOf(check?.overwriteRequested == true) }
+    val canOverwrite = viewModel.operations.canOverwriteEntries(entries)
+    var overwrite by remember(entries, canOverwrite) {
+        mutableStateOf(canOverwrite && (check?.overwriteRequested == true || state.preferences.overwriteBeforeDelete))
+    }
     val plural = if (count == 1) "item" else "items"
     // Archive members can't be binned: the recycle bin is a move within the same storage.
     val inArchive = viewModel.insideArchive()
@@ -283,7 +292,7 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
                     else -> "Folders and everything inside them go permanently. This cannot be undone."
                 })
                 if (warnVault && !vaultOnly) Text("Vault items bypass the recycle bin and are deleted permanently.")
-                if (viewModel.operations.canOverwriteEntries(entries)) {
+                if (canOverwrite) {
                     SwitchRow("Overwrite contents", overwrite) { overwrite = it }
                     if (overwrite) OverwriteLimit()
                 }
@@ -499,17 +508,21 @@ private enum class SizeUnit(val label: String, val bytes: Long) {
 internal fun SearchDialog(
     scope: String,
     textSearch: Boolean,
+    annotationSearch: Boolean,
     onDismiss: () -> Unit,
-    onSearch: (String, String, Long?, Long?, Long?, Boolean, Boolean, String) -> Unit,
+    onSearch: (String, String, Long?, Long?, Long?, Boolean, Boolean, String, String, String) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var text by rememberSaveable { mutableStateOf("") }
+    var tag by rememberSaveable { mutableStateOf("") }
+    var comment by rememberSaveable { mutableStateOf("") }
     var type by rememberSaveable { mutableStateOf("ALL") }
     var min by rememberSaveable { mutableStateOf("") }
     var max by rememberSaveable { mutableStateOf("") }
     var after by rememberSaveable { mutableStateOf("") }
     var sizeUnit by rememberSaveable { mutableStateOf(SizeUnit.KIB) }
     var advanced by rememberSaveable { mutableStateOf(false) }
+    var annotationsExpanded by rememberSaveable { mutableStateOf(false) }
     var regex by rememberSaveable { mutableStateOf(false) }
     var caseSensitive by rememberSaveable { mutableStateOf(false) }
     val patternError = remember(query, regex) {
@@ -520,6 +533,10 @@ internal fun SearchDialog(
         if (!regex || text.isEmpty()) null
         else runCatching { Regex(text) }.exceptionOrNull()?.message
     }
+    val commentError = remember(comment, regex) {
+        if (!regex || comment.isEmpty()) null
+        else runCatching { Regex(comment) }.exceptionOrNull()?.message
+    }
     val types = linkedMapOf("ALL" to "Anything", "FILE" to "Files", "FOLDER" to "Folders")
     // Bounded by the unit so the multiplication cannot overflow.
     fun bytes(value: String): Long? = value.trim().toLongOrNull()
@@ -527,9 +544,9 @@ internal fun SearchDialog(
     val minBytes = bytes(min)
     val maxBytes = bytes(max)
     val afterDate = remember(after) { parseTimestamp(after) }
-    val valid = (min.isBlank() || minBytes != null) && (max.isBlank() || maxBytes != null) &&
-        (minBytes == null || maxBytes == null || minBytes <= maxBytes) && (after.isBlank() || afterDate != null) &&
-        patternError == null && textError == null
+    val validSizeAndDate = (min.isBlank() || minBytes != null) && (max.isBlank() || maxBytes != null) &&
+        (minBytes == null || maxBytes == null || minBytes <= maxBytes) && (after.isBlank() || afterDate != null)
+    val valid = validSizeAndDate && patternError == null && textError == null && commentError == null
     AlertDialog(properties = vaultDialogProperties(), onDismissRequest = onDismiss, title = { Text("Search") },
         text = vaultDialogContent {
             Column(Modifier.fastVerticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -579,15 +596,36 @@ internal fun SearchDialog(
                     TimestampField(after, { after = it }, label = "Modified on or after",
                         placeholder = "YYYY-MM-DD", optional = true, clearable = true, modifier = Modifier.fillMaxWidth())
                 }
-                if (!valid) {
+                if (!validSizeAndDate) {
                     Text("Check the size range and date format.", color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall)
+                }
+                if (annotationSearch) {
+                    val activeFilters = listOf(tag, comment).count { it.isNotEmpty() }
+                    TextButton(
+                        onClick = { annotationsExpanded = !annotationsExpanded },
+                        modifier = Modifier.semantics { stateDescription = if (annotationsExpanded) "Expanded" else "Collapsed" },
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Icon(if (annotationsExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (activeFilters == 0) "Tags and comments" else "Tags and comments ($activeFilters)",
+                            color = if (commentError == null) LocalContentColor.current else MaterialTheme.colorScheme.error)
+                    }
+                    if (annotationsExpanded) {
+                        OutlinedTextField(tag, { tag = it }, label = { Text("Tag") }, singleLine = true,
+                            modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(comment, { comment = it },
+                            label = { Text(if (regex) "Comment pattern" else "Comment contains") }, singleLine = true,
+                            isError = commentError != null, modifier = Modifier.fillMaxWidth(),
+                            supportingText = { commentError?.let { Text(it) } })
+                    }
                 }
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { onSearch(query.trim(), type, minBytes, maxBytes, afterDate, regex, caseSensitive, text) },
+                onClick = { onSearch(query.trim(), type, minBytes, maxBytes, afterDate, regex, caseSensitive, text, tag, comment) },
                 enabled = valid,
             ) { Text("Search") }
         },

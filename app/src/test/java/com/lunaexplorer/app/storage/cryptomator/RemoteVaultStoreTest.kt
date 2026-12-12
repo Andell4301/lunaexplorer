@@ -431,6 +431,12 @@ class RemoteVaultStoreTest {
         }
     }
 
+    @Test fun `a whole image read rejects an unexpected ciphertext length`() {
+        dav { reply(it, 200, "unexpected") }.use { store ->
+            assertThrows(IOException::class.java) { store.readWhole("payload", 4, null) }
+        }
+    }
+
     @Test fun `a server ignoring Range cannot serve a budgeted read`() {
         dav { reply(it, 200, "unexpected") }.use { store ->
             assertThrows(IOException::class.java) { store.read("payload", 16, 4) }

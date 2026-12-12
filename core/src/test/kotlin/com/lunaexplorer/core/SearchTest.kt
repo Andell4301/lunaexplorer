@@ -106,6 +106,27 @@ class SearchTest {
 
     private fun names(events: List<SearchEvent>) = events.filterIsInstance<SearchEvent.Batch>().flatMap { it.entries }.map { it.name }
 
+    @Test fun `tags and comments combine with file filters without reading contents`() = runTest {
+        val pdf = readable("receipt.pdf")
+        val screenshot = readable("receipt.png")
+        val otherPdf = readable("other.pdf")
+        val unlabelled = readable("unlabelled.pdf")
+        val annotations = mapOf(
+            pdf.ref to FileAnnotation(setOf("To review", "Receipts"), "Reimburse for travel"),
+            screenshot.ref to FileAnnotation(setOf("To review"), "Reimburse for travel"),
+            otherPdf.ref to FileAnnotation(setOf("Reviewed"), "Reimburse for travel"),
+        )
+        val provider = TextProvider(mapOf(root to listOf(pdf, screenshot, otherPdf, unlabelled)), emptyMap())
+        val search = SearchEngine(ProviderRegistry(listOf(provider)))
+
+        assertEquals(listOf("receipt.pdf"),
+            names(search.search(root, SearchFilter(query = ".pdf", tag = "To review", comment = "travel"), annotations).toList()))
+        assertEquals(listOf("receipt.pdf", "receipt.png", "other.pdf"),
+            names(search.search(root, SearchFilter(comment = "reimburse"), annotations).toList()))
+        assertTrue(names(search.search(root, SearchFilter(tag = "to review"), annotations).toList()).isEmpty())
+        assertTrue(provider.opened.isEmpty())
+    }
+
     @Test fun `text is found inside files, whatever its case, and only files the rest of the filter lets through are opened`() = runTest {
         val provider = TextProvider(
             mapOf(root to listOf(readable("notes.txt"), readable("todo.md"), readable("other.txt"), folder("docs"))),

@@ -23,6 +23,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.HideImage
@@ -34,6 +35,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -64,6 +66,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import com.lunaexplorer.app.model.Bookmark
+import com.lunaexplorer.app.model.Destination
+import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Capability
@@ -124,9 +129,12 @@ internal enum class LocalVaultFolder(val message: String, val action: FileVaultA
 @Composable
 internal fun FolderDestinationChooser(viewModel: BrowserViewModel, showHidden: Boolean, onDismiss: () -> Unit,
     sourceVault: String? = null, deviceOnly: Boolean = false,
+    saveFavorites: List<Bookmark> = emptyList(),
+    sameFolder: Location? = null, onOverwrite: (() -> Unit)? = null,
     onChoose: (Entry, String) -> Unit) {
     FolderChooserContent(viewModel, showHidden, onDismiss, pathsOnly = false, sourceVault = sourceVault,
-        deviceOnly = deviceOnly, onChoose = { entry, path ->
+        deviceOnly = deviceOnly, saveFavorites = saveFavorites, sameFolder = sameFolder, onOverwrite = onOverwrite,
+        onChoose = { entry, path ->
             if (entry != null && path != null) onChoose(entry, path)
         })
 }
@@ -175,6 +183,9 @@ private fun FolderChooserContent(
     onChooseReadableFile: ((Entry, String) -> Unit)? = null,
     localContainer: Boolean = false,
     onChooseLunaCryptFile: ((Entry) -> Unit)? = null,
+    saveFavorites: List<Bookmark> = emptyList(),
+    sameFolder: Location? = null,
+    onOverwrite: (() -> Unit)? = null,
 ) {
     // The way down from a storage; empty at the list of storages.
     var trail by remember { mutableStateOf(emptyList<Pair<NodeRef, String>>()) }
@@ -188,6 +199,8 @@ private fun FolderChooserContent(
     val scope = rememberCoroutineScope()
     var path by remember(here) { mutableStateOf<String?>(null) }
     var destination by remember(here) { mutableStateOf<Entry?>(null) }
+    var favorite by remember(here) { mutableStateOf<Bookmark?>(null) }
+    var favoriteFailure by remember(here) { mutableStateOf<String?>(null) }
     var naming by remember(here) { mutableStateOf(false) }
     var inspectingBacking by remember(here) { mutableStateOf(false) }
     var backingError by remember(here) { mutableStateOf<String?>(null) }
@@ -197,6 +210,17 @@ private fun FolderChooserContent(
     val readable = onChooseReadable != null || onChooseReadableFile != null
     val filesOnly = choosingFile || onChooseReadableFile != null
     val unlocked by viewModel.unlockedFileVaults.collectAsState()
+    val browser by viewModel.state.collectAsState()
+    fun destinationAllowed(root: StorageRoot): Boolean = when {
+        sourceVault != null -> root.ref.provider in unlocked && root.ref.provider != sourceVault
+        deviceOnly -> root.kind != RootKind.NETWORK && !root.ref.isVaultEntry
+        else -> true
+    }
+    val sameFolderTrail = sameFolder?.crumbs?.takeIf { crumbs ->
+        val root = crumbs.firstOrNull()?.ref ?: return@takeIf false
+        browser.roots.any { it.ref == root && !it.hidden && destinationAllowed(it) } &&
+            crumbs.none { it.ref.isVaultEntry && it.ref.provider !in unlocked }
+    }?.map { it.ref to it.name }
     val importing = importDestination != null
     var selected by remember(importDestination) { mutableStateOf(emptyMap<NodeRef, PickedImport>()) }
     val ancestors = remember(trail) { trail.map { it.first } }
@@ -215,6 +239,26 @@ private fun FolderChooserContent(
         return
     }
     ProtectDialogOverview(localVault || localContainer || vault && LocalVaultScreenshots.current.block)
+
+    LaunchedEffect(here, favorite) {
+        val requested = favorite ?: return@LaunchedEffect
+        val unavailable = "Cannot save to ${requested.title}"
+        try {
+            check(requested in saveFavorites) { unavailable }
+            val location = checkNotNull(viewModel.bookmarks.saveLocation(requested)) { unavailable }
+            val folder = checkNotNull(viewModel.files.folderForSaving(location.ref)) { unavailable }
+            if (here == null && favorite == requested) {
+                onChoose(folder, viewModel.files.shownPathOf(folder.ref) ?: location.crumbs.joinToString(" / ") { it.name })
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            ensureActive()
+            if (favorite == requested) favoriteFailure = unavailable
+        } finally {
+            if (favorite == requested) favorite = null
+        }
+    }
 
     LaunchedEffect(here, unlocked, showHidden, vaultKind, deviceOnly, readableRoots, localContainer, filesOnly, retry) {
         rows = null; failure = null; path = null; destination = null; vaultFolder = null
@@ -241,13 +285,7 @@ private fun FolderChooserContent(
                     importDestination != null -> viewModel.state.value.roots.filter {
                         !it.hidden && it.ref.provider != importDestination.provider && (!it.ref.isVaultEntry || it.ref.provider in unlocked)
                     }
-                    sourceVault != null -> viewModel.files.destinationRoots().filter {
-                        it.ref.provider in unlocked && it.ref.provider != sourceVault
-                    }
-                    deviceOnly -> viewModel.files.destinationRoots().filter {
-                        it.kind != RootKind.NETWORK && !it.ref.isVaultEntry
-                    }
-                    else -> viewModel.files.destinationRoots()
+                    else -> viewModel.files.destinationRoots().filter(::destinationAllowed)
                 }
                 rows = roots.map { Entry(it.ref, it.title, directory = true) }
             } else {
@@ -369,6 +407,40 @@ private fun FolderChooserContent(
                     else -> listModifier
                 }
                 LazyColumn(pickerModifier) {
+                    if (sameFolderTrail != null && here != sameFolderTrail.last().first) item {
+                        TextButton(onClick = {
+                            favorite = null
+                            trail = sameFolderTrail
+                        }, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Go to same folder") }
+                    }
+                    if (onOverwrite != null) item {
+                        TextButton(onClick = {
+                            favorite = null
+                            onOverwrite()
+                        }, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Overwrite original") }
+                    }
+                    if (here == null && saveFavorites.isNotEmpty()) {
+                        item {
+                            Text("Favorites", Modifier.padding(start = 20.dp, top = 8.dp, bottom = 4.dp),
+                                style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        }
+                        favoriteFailure?.let { note ->
+                            item { Text(note, Modifier.padding(horizontal = 20.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.error) }
+                        }
+                        if (favorite != null) item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) }
+                        items(saveFavorites, key = { "save-favorite:${it.id}" }) { bookmark ->
+                            val place = bookmark.destination as Destination.Place
+                            val detail = place.path ?: place.location?.crumbs?.joinToString(" / ") { it.name }
+                            LocationRow(bookmark.title, Icons.Outlined.BookmarkBorder, selected = favorite == bookmark, onClick = {
+                                favoriteFailure = null
+                                favorite = bookmark
+                            }, detail = detail?.let { path ->
+                                { Text(path, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                                    overflow = TextOverflow.StartEllipsis) }
+                            })
+                        }
+                        item { HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
+                    }
                     items(rows.orEmpty(), key = { it.ref.provider + it.ref.key }) { entry ->
                         val ref = entry.ref
                         val childVault = if (localVault && here != null) produceState<LocalVaultFolder?>(null, ref) {

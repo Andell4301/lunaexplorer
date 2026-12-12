@@ -35,6 +35,8 @@ import java.io.OutputStream
 import java.net.URLConnection
 import java.security.MessageDigest
 import java.nio.channels.SeekableByteChannel
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
 import kotlin.coroutines.resume
@@ -126,13 +128,14 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         queuedFile(ref)?.let { file ->
             if (!file.isFile) fail(StorageError.NOT_FOUND, "The saved input is unavailable")
             val details = ref.key.substringAfter('/')
+            val suppliedName = details.substringAfter('#', "").takeIf { it.isNotEmpty() }?.let(Uri::decode)
             val name = when {
                 ref.key.startsWith(SUBTITLE) -> "Subtitles"
-                ref.key.startsWith(IMAGE) -> "Edited image"
+                ref.key.startsWith(IMAGE) -> suppliedName ?: "Edited image"
                 ref.key.startsWith(PDF) -> "Edited PDF"
                 ref.key.startsWith(PACKAGE) -> "App package"
                 ref.key.startsWith(CHECKSUM_MANIFEST) -> "Checksum manifest"
-                else -> details.substringAfter('#', "").takeIf { it.isNotEmpty() }?.let(Uri::decode) ?: "Shared file"
+                else -> suppliedName ?: "Shared file"
             }
             return@withContext entry(ref, name, file.length(), file.lastModified(), details.substringBefore('#'))
         }
@@ -176,6 +179,28 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         encode: suspend (OutputStream) -> Unit) = withInputFile(IMAGE, mime, pending, enqueue) { file ->
         file.outputStream().buffered().use { encode(it) }
         check(file.length() > 0) { "This image could not be encoded" }
+    }
+
+    internal suspend fun withGeneratedImages(images: List<Pair<String, String>>, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (List<NodeRef>) -> Unit, encode: suspend (Int, OutputStream) -> Unit) {
+        withInputFiles(images.map { (name, mime) -> QueuedInput(IMAGE, mime, name) }, pending, enqueue) { index, file ->
+            file.outputStream().buffered().use { encode(index, it) }
+            check(file.length() > 0) { "This image could not be encoded" }
+        }
+    }
+
+    internal suspend fun withGeneratedFile(name: String, mime: String, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (NodeRef) -> Unit, write: suspend (OutputStream) -> Unit) {
+        withInputFiles(listOf(QueuedInput(SAVED, mime, name)), pending, { enqueue(it.single()) }) { _, file ->
+            file.outputStream().buffered().use { write(it) }
+        }
+    }
+
+    internal suspend fun withGeneratedFileChannel(name: String, mime: String, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (NodeRef) -> Unit, write: suspend (SeekableByteChannel) -> Unit) {
+        withInputFiles(listOf(QueuedInput(SAVED, mime, name)), pending, { enqueue(it.single()) }) { _, file ->
+            Files.newByteChannel(file.toPath(), StandardOpenOption.WRITE).use { write(it) }
+        }
     }
 
     internal suspend fun withGeneratedPdf(pending: suspend () -> Set<NodeRef>, enqueue: suspend (NodeRef) -> Unit,

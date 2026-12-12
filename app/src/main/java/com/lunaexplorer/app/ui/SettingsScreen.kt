@@ -23,6 +23,7 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
 import com.lunaexplorer.app.storage.transfer.TransferAccount
+import com.lunaexplorer.app.storage.webdav.WebDavAccount
 import com.lunaexplorer.core.isVaultEntry
 
 @Composable
@@ -64,6 +65,8 @@ internal fun SettingsScreen(
     var editing by remember { mutableStateOf<Pair<SmbAccount, Boolean>?>(null) }
     var editingB2 by remember { mutableStateOf<Pair<B2Account, Boolean>?>(null) }
     var editingTransfer by remember { mutableStateOf<Pair<TransferAccount, Boolean>?>(null) }
+    var editingWebDav by remember { mutableStateOf<Pair<WebDavAccount, Boolean>?>(null) }
+    val webDavEditor = editingWebDav
     var confirmDiscard by remember { mutableStateOf(false) }
     var viewingLog by remember { mutableStateOf(false) }
     val procedureBack = remember { SettingsEditorBack() }
@@ -76,6 +79,7 @@ internal fun SettingsScreen(
                 searchOrigin = null
                 query = ""
             }
+            webDavEditor != null -> editingWebDav = null
             page == SettingsPage.PROCEDURES && procedureBack.action != null -> procedureBack.action?.invoke()
             page == SettingsPage.VIRTUAL_FOLDERS && virtualFolderBack.action != null -> virtualFolderBack.action?.invoke()
             searchResult?.location == location -> showResults()
@@ -100,6 +104,7 @@ internal fun SettingsScreen(
     val categoriesScroll = rememberScrollState()
     LaunchedEffect(mediaCategories) { if (mediaCategories) categoriesScroll.scrollTo(0) }
     val networkScroll = rememberScrollState()
+    val webDavScroll = remember(webDavEditor) { ScrollState(0) }
     val networkMenuScroll = rememberScrollState()
     val credentialScroll = remember(page, location.networkCredentials) { ScrollState(0) }
     val vaultFormatScroll = rememberScrollState()
@@ -112,7 +117,7 @@ internal fun SettingsScreen(
             viewModel.dismissMessage()
         }
     }
-    val protectWindow = vaultKind != null || page == SettingsPage.CREDENTIALS ||
+    val protectWindow = vaultKind != null || page == SettingsPage.CREDENTIALS || webDavEditor != null ||
         page == SettingsPage.VIRTUAL_FOLDERS && preferences.blockVaultScreenshots &&
         (virtualFolderVault || state.virtualFolders.sources.any { it.ref.isVaultEntry } ||
             state.virtualFolders.folders.any { it.vaultRefs.isNotEmpty() })
@@ -127,12 +132,12 @@ internal fun SettingsScreen(
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = leave)
                     if (searching) SettingsSearchField(query, Modifier.weight(1f)) { query = it }
                     else {
-                        Text(if (location.networkCredentials) "Network credentials" else
+                        Text(if (webDavEditor != null) "WebDAV server" else if (location.networkCredentials) "Network credentials" else
                             explorerSurface?.label ?: location.detail?.title ?: vaultKind?.displayName ?: location.vaultFormat?.title
                                 ?: network?.title ?: page?.title ?: "Settings",
                             Modifier.weight(1f).padding(start = 8.dp),
                             style = MaterialTheme.typography.titleLarge)
-                        if (page != null) ToolIcon(Icons.Outlined.Search, "Search settings", onClick = openSearch)
+                        if (page != null && webDavEditor == null) ToolIcon(Icons.Outlined.Search, "Search settings", onClick = openSearch)
                     }
                 }
                 if (page == null && !searching) SettingsSearchButton(openSearch)
@@ -148,6 +153,7 @@ internal fun SettingsScreen(
                 val pane = if (searching) Modifier.clearAndSetSemantics {}.layout { _, _ -> layout(0, 0) {} }
                     else Modifier.weight(1f)
                 val contentScroll = when {
+                    webDavEditor != null -> webDavScroll
                     searchResult?.location == location -> resultScroll
                     page == null -> homeScroll
                     page == SettingsPage.EXPLORER -> explorerScroll
@@ -161,7 +167,9 @@ internal fun SettingsScreen(
                 SettingsScrollPane(contentScroll, pane) {
                     val anchor = searchResult?.takeIf { it.location == location }?.anchor
                     CompositionLocalProvider(LocalSettingsSearchAnchor provides anchor) {
-                        when (page) {
+                        if (webDavEditor != null) {
+                            WebDavAccountEditor(webDavEditor.first, webDavEditor.second, viewModel, actions) { editingWebDav = null }
+                        } else when (page) {
                             null -> SettingsHome(preferences, recordingLog) { navigate(SettingsLocation(it)) }
 
                             SettingsPage.ACCESS -> StorageAccessSettings(state, viewModel, actions)
@@ -196,18 +204,21 @@ internal fun SettingsScreen(
                             SettingsPage.VAULTS -> if (vaultKind == null) {
                                 VaultSettings(preferences, viewModel, onChange, location, ::navigate)
                             } else key(vaultKind) { RemoteVaultSettings(vaultKind, viewModel, onDismiss) }
-                            SettingsPage.OPEN_WITH -> OpenWithLunaSettings(preferences, onChange)
+                            SettingsPage.OPEN_WITH -> OpenWithLunaSettings(state, viewModel.bookmarks, onChange)
                             SettingsPage.DOCUMENTS -> DocumentProviderSettings(preferences, viewModel, onChange)
                             SettingsPage.CREDENTIALS -> if (location.networkCredentials) {
                                 NetworkCredentialEntries(state, viewModel, actions,
                                     editSmb = { editing = it to false }, editB2 = { editingB2 = it to false },
-                                    editTransfer = { editingTransfer = it to false })
+                                    editTransfer = { editingTransfer = it to false }, editWebDav = { editingWebDav = it to false })
                             } else CredentialVaultSettings(state, viewModel, actions,
                                 manageNetwork = { location = location.copy(networkCredentials = true) }, discard = { confirmDiscard = true })
                             SettingsPage.NETWORK -> when (network) {
                                 null -> NetworkSettings(state) { location = location.copy(network = it) }
                                 NetworkKind.SMB -> SmbSettings(state, onChange, onCredentials) { account, isNew -> editing = account to isNew }
                                 NetworkKind.B2 -> B2Settings(state, viewModel, onCredentials) { account, isNew -> editingB2 = account to isNew }
+                                NetworkKind.WEBDAV -> WebDavSettings(state, viewModel, onCredentials) { account, isNew ->
+                                    editingWebDav = account to isNew
+                                }
                                 NetworkKind.FTP, NetworkKind.SFTP, NetworkKind.SSH -> TransferSettings(requireNotNull(network), state, onChange, onCredentials) {
                                     account, isNew -> editingTransfer = account to isNew
                                 }

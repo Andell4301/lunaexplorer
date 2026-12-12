@@ -125,7 +125,11 @@ class RememberedWebDavVaultTest {
                     compose.onNodeWithText(renamed).performClick()
                     await("WebDAV unlock form") { compose.onAllNodesWithText("Server password").fetchSemanticsNodes().isNotEmpty() }
                 }
-                fun useSaved() = compose.onNodeWithText("Use saved credentials").performScrollTo().performClick()
+                fun useSaved() {
+                    val button = hasText("Use saved credentials") and isEnabled()
+                    await("Saved credentials available") { compose.onAllNodes(button).fetchSemanticsNodes().isNotEmpty() }
+                    compose.onNode(button).performScrollTo().performClick()
+                }
                 val afterEnrollment = authentications
                 lock()
                 harness.vaultKeys.personPresent = true

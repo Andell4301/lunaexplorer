@@ -8,10 +8,19 @@ import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.CachedListings
 import com.lunaexplorer.core.DeepListing
 import com.lunaexplorer.core.Capability
+import com.lunaexplorer.core.ConflictPolicy
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.ExpectedOperationSource
 import com.lunaexplorer.core.Feature
+import com.lunaexplorer.core.FileVersionHistory
+import com.lunaexplorer.core.FolderCopyTarget
+import com.lunaexplorer.core.HiddenVersionCursor
+import com.lunaexplorer.core.HiddenVersionFile
+import com.lunaexplorer.core.HiddenVersionPage
 import com.lunaexplorer.core.KeepVersions
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.RootKind
@@ -20,6 +29,8 @@ import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRun
 import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.StorageVersionHistory
+import com.lunaexplorer.core.StoredFileVersion
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -29,6 +40,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -49,14 +62,161 @@ class B2StorageProvider(
     private val staging: File,
     /** Objects per listing request. B2 allows 10000 but bills each 1000 as one class C call. */
     private val pageSize: Int = 1000,
-) : StorageProvider, BudgetedReads, CachedListings, DeepListing {
+) : StorageProvider, BudgetedReads, CachedListings, DeepListing, StorageVersionHistory {
     override val id = "b2"
     override val features = setOf(Feature.STABLE_KEYS, Feature.RANGE_READ, Feature.NETWORK, Feature.VERSIONED, Feature.PREFIX_FOLDERS)
 
     private val sessions = B2Sessions(connector)
+    val versionFiles: StorageProvider = VersionFiles()
     private val sweepPage = (pageSize * 10).coerceAtMost(LARGEST_PAGE)
     /** Ref key to the id of the empty version [create] uploaded, which the first write then removes. */
     private val placeholders = ConcurrentHashMap<String, String>()
+
+    override fun supportsVersionHistory(ref: NodeRef, directory: Boolean): Boolean =
+        runCatching { place(ref) }.getOrNull()?.let { place ->
+            !place.atAccount && (directory || place.path.isNotEmpty()) &&
+                sessions.known(place.account.id).allows(LIST_FILES)
+        } == true
+
+    override suspend fun versionHistory(ref: NodeRef): FileVersionHistory {
+        val place = place(ref)
+        if (place.path.isEmpty()) fail(StorageError.UNSUPPORTED, "Choose a file")
+        val versions = ArrayList<B2Version>()
+        var after = B2VersionCursor(place.path)
+        var auth: B2Auth? = null
+        do {
+            currentCoroutineContext().ensureActive()
+            val page = reading(place, "list file versions") { bucket, access ->
+                auth = access
+                bucket.listVersions(place.path, after, pageSize)
+            }
+            versions += page.versions.takeWhile { it.key == place.path }
+            val next = page.next?.takeIf { it.key == place.path } ?: break
+            if (next == after) fail(StorageError.IO, "Version listing did not advance")
+            after = next
+        } while (true)
+        val latest = versions.firstOrNull()
+        val current = latest?.item?.let { fileEntry(place, it.listed(), auth) }
+        val pathIsValid = runCatching { place.path.split('/').forEach(::validateName) }.isSuccess
+        val stagingAllowed = auth?.let { access ->
+            access.can(READ_FILES) && access.can(WRITE_FILES) &&
+                (place.parentPath.takeUnless(String::isEmpty)?.plus("/") ?: "").startsWith(access.namePrefix)
+        } == true
+        return FileVersionHistory(ref, versions.mapNotNull { version ->
+            version.item?.let {
+                StoredFileVersion(versionEntry(place, it, auth), version.storedAt, it.fileId == current?.version)
+            }
+        }, current, hidden = latest?.hidden == true, canRestore = stagingAllowed && pathIsValid)
+    }
+
+    private data class HiddenCursor(
+        val folder: NodeRef, val page: B2VersionCursor, val lastKey: String?, val hiddenAt: Long?,
+    ) : HiddenVersionCursor
+
+    override suspend fun hiddenVersionFiles(folder: NodeRef, cursor: HiddenVersionCursor?): HiddenVersionPage {
+        val place = place(folder)
+        val previous = cursor as? HiddenCursor
+        require(cursor == null || previous?.folder == folder) { "Invalid version listing cursor" }
+        val prefix = place.folderPrefix
+        val page = reading(place, "list hidden files") { bucket, auth ->
+            val allowed = when {
+                prefix.startsWith(auth.namePrefix) -> prefix
+                auth.namePrefix.startsWith(prefix) -> auth.namePrefix
+                else -> return@reading B2VersionPage(emptyList(), null)
+            }
+            bucket.listVersions(allowed, previous?.page, pageSize)
+        }
+        if (page.next != null && page.next == previous?.page) fail(StorageError.IO, "Version listing did not advance")
+        var lastKey = previous?.lastKey
+        var hiddenAt = previous?.hiddenAt
+        val hidden = buildList {
+            for (version in page.versions) {
+                if (!version.key.startsWith(prefix) || version.key.endsWith("/") ||
+                    version.key.substringAfterLast('/') == MARKER) continue
+                if (version.key != lastKey) {
+                    lastKey = version.key
+                    hiddenAt = version.storedAt.takeIf { version.hidden }
+                } else if (version.item != null) {
+                    val date = hiddenAt ?: continue
+                    add(HiddenVersionFile(refOf(place.account.id, place.bucket, version.key),
+                        version.key.removePrefix(prefix), date))
+                    hiddenAt = null
+                }
+            }
+        }
+        return HiddenVersionPage(hidden, page.next?.let { HiddenCursor(folder, it, lastKey, hiddenAt) })
+    }
+
+    override fun restoreVersion(history: FileVersionHistory, version: StoredFileVersion): OperationRequest {
+        require(history.canRestore && version in history.versions && !version.current) { "Choose an older file version" }
+        val place = place(history.file)
+        val destination = if (history.hidden) refOf(place.account.id, place.bucket, "")
+            else refOf(place.account.id, place.bucket, place.parentPath)
+        val path = if (history.hidden) place.path.split('/') else listOf(place.name)
+        val expected = history.current?.let(::ExpectedOperationSource)
+        val source = version.entry
+        return OperationRequest(
+            type = OperationType.COPY,
+            sources = listOf(source.ref),
+            destination = destination,
+            conflictPolicy = if (expected == null) ConflictPolicy.ASK else ConflictPolicy.REPLACE,
+            expectedSources = listOf(ExpectedOperationSource(source)),
+            folderCopyTargets = listOf(FolderCopyTarget(source.ref, path, existing = expected)),
+        )
+    }
+
+    @Serializable
+    private data class VersionRef(val file: NodeRef, val fileId: String)
+
+    private fun versionEntry(place: Place, item: B2Item, auth: B2Auth?): Entry =
+        fileEntry(place, item.listed(), auth).let { entry ->
+            entry.copy(
+                ref = NodeRef(versionFiles.id, Json.encodeToString(VersionRef(entry.ref, item.fileId))),
+                capabilities = entry.capabilities.intersect(setOf(Capability.READ, Capability.HIDDEN)),
+            )
+        }
+
+    private inner class VersionFiles : StorageProvider, BudgetedReads {
+        override val id = "b2-versions"
+        override val features = setOf(Feature.NETWORK)
+
+        private suspend fun <T> version(ref: NodeRef, read: (Place, B2Bucket, B2Item, B2Auth) -> T): T {
+            val reference = if (ref.provider != id) null else try {
+                Json.decodeFromString<VersionRef>(ref.key)
+            } catch (_: IllegalArgumentException) { null }
+            val file = reference ?: fail(StorageError.NOT_FOUND, "Invalid file version")
+            val place = place(file.file)
+            return reading(place, "read file version") { bucket, auth ->
+                val found = bucket.listVersions(place.path, B2VersionCursor(place.path, file.fileId), 1).versions
+                    .singleOrNull { it.key == place.path && it.fileId == file.fileId }?.item
+                    ?: fail(StorageError.NOT_FOUND, "That version is no longer stored")
+                read(place, bucket, found, auth)
+            }
+        }
+
+        override suspend fun stat(ref: NodeRef): Entry = version(ref) { place, _, item, auth ->
+            versionEntry(place, item, auth)
+        }
+
+        override suspend fun openRead(ref: NodeRef): InputStream = opened(ref, null)
+
+        override suspend fun openRead(ref: NodeRef, budget: ReadBudget): InputStream = opened(ref, budget)
+
+        private suspend fun opened(ref: NodeRef, budget: ReadBudget?): InputStream = openRemoteHandle {
+            budget?.checkCancelled()
+            version(ref) { _, bucket, item, _ -> Download(bucket.open(item), budget) }
+        }
+
+        private fun readOnly(): Nothing = fail(StorageError.UNSUPPORTED, "Stored versions are read-only")
+
+        override fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow { readOnly() }
+        override suspend fun create(parent: NodeRef, name: String, directory: Boolean, mimeType: String): Entry = readOnly()
+        override suspend fun rename(ref: NodeRef, name: String): Entry = readOnly()
+        override suspend fun delete(ref: NodeRef): Unit = readOnly()
+        override suspend fun openWrite(ref: NodeRef): OutputStream = readOnly()
+        override suspend fun isDescendant(candidate: NodeRef, ancestor: NodeRef) = candidate == ancestor
+        override suspend fun commit(staged: NodeRef, parent: NodeRef, name: String, replace: Entry?, onRetained: RetainedObjects?): Entry = readOnly()
+    }
 
     fun disconnect(accountId: String) = sessions.drop(accountId)
 
@@ -668,6 +828,7 @@ class B2StorageProvider(
         const val CHANNEL_BLOCK = 256 * 1024
         const val MAX_SINGLE_UPLOAD = 5_000_000_000L
         const val READ_FILES = "readFiles"
+        const val LIST_FILES = "listFiles"
         const val WRITE_FILES = "writeFiles"
         const val DELETE_FILES = "deleteFiles"
         val SERIOUS = setOf(StorageError.DISCONNECTED, StorageError.TIMEOUT, StorageError.OFFLINE, StorageError.IO, StorageError.AUTH)

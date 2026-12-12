@@ -40,6 +40,7 @@ const CREATE_FAILED: i32 = 15;
 const LOCKED_KEY: i32 = 16;
 const BACKING_BUSY: i32 = 17;
 const CREDENTIAL_CHANGED: i32 = 18;
+const KDF: i32 = 19;
 
 const PASSWORD_CONFIG_SIZE: usize = 2 * 4096;
 const PASSWORD_DIGEST_SIZE: usize = 32;
@@ -269,6 +270,7 @@ fn mount_error(error: VaultError, default_phase: i32) -> i32 {
         {
             operation_error(COMMIT_UNCERTAIN, SYNC_DIRECTORY, os_error_number(&message))
         }
+        VaultError::KdfError(_) => operation_error(KDF, default_phase, 0),
         error => operation_error(vault_error(error), default_phase, 0),
     }
 }
@@ -924,6 +926,52 @@ extern "C" fn lcrypt_available(id: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn lcrypt_details(id: i64, out: *mut i64, len: usize) -> i32 {
+    status(|| {
+        with_mount(id, |mount| {
+            let info = mount.volume.info().map_err(vault_error)?;
+            let cipher = match info.cipher {
+                CipherId::XChaCha20Poly1305 => 0,
+                CipherId::Aes256GcmSiv => 1,
+                CipherId::Cascade => 2,
+            };
+            let [memory, passes, lanes] = match mount.volume.kdf_params().map_err(vault_error)? {
+                KdfParams::Argon2id {
+                    memory_cost,
+                    time_cost,
+                    parallelism,
+                    ..
+                } => [
+                    i64::from(memory_cost),
+                    i64::from(time_cost),
+                    i64::from(parallelism),
+                ],
+                _ => return Err(UNAVAILABLE),
+            };
+            let details = [
+                i64::try_from(info.data_capacity).map_err(|_| INTERNAL)?,
+                i64::try_from(info.data_used).map_err(|_| INTERNAL)?,
+                i64::try_from(info.free_space).map_err(|_| INTERNAL)?,
+                i64::try_from(info.metadata_capacity).map_err(|_| INTERNAL)?,
+                i64::try_from(info.metadata_used).map_err(|_| INTERNAL)?,
+                i64::from(info.chunk_size),
+                i64::try_from(info.file_count).map_err(|_| INTERNAL)?,
+                i64::from(info.redundancy_degraded),
+                cipher,
+                memory,
+                passes,
+                lanes,
+            ];
+            if out.is_null() || len != details.len() {
+                return Err(INVALID);
+            }
+            unsafe { out.copy_from_nonoverlapping(details.as_ptr(), details.len()) };
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn lcrypt_open_reader(id: i64, name: *const u16, len: usize) -> i64 {
     value(|| {
         with_mount(id, |mount| {
@@ -1108,19 +1156,20 @@ mod tests {
                 lanes,
             )
         };
-        for (memory_kib, passes, lanes) in [(8191, 1, 1), (8192, 7, 1), (8192, 1, 9), (-1, 1, 1)] {
+        for (memory_kib, passes, lanes) in [(8191, 1, 1), (8192, 129, 1), (8192, 1, 33), (-1, 1, 1)]
+        {
             assert_eq!(create(memory_kib, passes, lanes), -i64::from(INVALID));
             assert!(fixture.0.read_dir().unwrap().next().is_none());
         }
 
-        let mount = create(12 * 1024, 1, 3);
+        let mount = create(12 * 1024, 7, 12);
         assert!(mount > 0, "creation failed with {mount}");
         assert_eq!(lcrypt_close(mount), 0);
         let password = Password::new(Box::new(secret.to_vec()));
         let opened = Volume::open_container_read_only(&path, &password).unwrap();
         assert_eq!(
             opened.kdf_params().unwrap(),
-            KdfParams::argon2id(12 * 1024, 1, 3).unwrap()
+            KdfParams::argon2id(12 * 1024, 7, 12).unwrap()
         );
     }
 

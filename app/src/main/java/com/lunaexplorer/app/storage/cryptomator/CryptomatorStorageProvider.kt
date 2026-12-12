@@ -391,6 +391,10 @@ internal class CryptomatorStorageProvider private constructor(
     override suspend fun openRead(ref: NodeRef, budget: ReadBudget) = stream(ref, budget)
 
     private suspend fun stream(ref: NodeRef, budget: ReadBudget?): InputStream = io {
-        VaultReader(readNode(ref, budget), budget).also { it.openInput(); readers.add(it) }
+        VaultReader(readNode(ref, budget), budget).also {
+            // Open speculative downloads on the first read, outside the shared vault guard.
+            if (budget?.wholeFile != true) it.openInput()
+            readers.add(it)
+        }
     }
 }

@@ -4,6 +4,7 @@ import com.lunaexplorer.app.model.*
 import com.lunaexplorer.app.storage.MediaCategory
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -89,6 +90,8 @@ object SettingsRegistry {
         add(remoteVaultCredentials())
         add(flag("vaults.blockVaultScreenshots", "Vaults", "Block screenshots in vaults",
             { it.blockVaultScreenshots }, { p, v -> p.copy(blockVaultScreenshots = v) }))
+        add(flag("vaults.moveOnVaultImport", "Vaults", "Move by default when importing",
+            { it.moveOnVaultImport }, { p, v -> p.copy(moveOnVaultImport = v) }))
         add(int("files.gridCell", "Files and folders", "Custom tile size", 0..512,
             { it.gridCell }, { p, v -> p.copy(gridCell = v) }))
         add(choice("files.dropAction", "Files and folders", "Drag and drop", DropAction.entries,
@@ -230,6 +233,8 @@ object SettingsRegistry {
         add(b2Accounts())
         add(transferAccounts())
         add(transferCredentials())
+        add(webDavAccounts())
+        add(webDavLogins())
         add(networkThumbnails("network.ftpThumbnails", "FTP thumbnails", provider = "ftp"))
         add(networkThumbnails("network.sftpThumbnails", "SFTP thumbnails", provider = "sftp"))
         add(b2Keys())
@@ -255,8 +260,26 @@ object SettingsRegistry {
 
         add(flag("advanced.appScreenLock", "Advanced", "App screen lock",
             { it.appScreenLock }, { p, v -> p.copy(appScreenLock = v) }))
+        add(int("advanced.appScreenLockTimeoutSeconds", "Advanced", "App lock timeout", 0..Int.MAX_VALUE,
+            { it.appScreenLockTimeoutSeconds }, { p, v -> p.copy(appScreenLockTimeoutSeconds = v) }))
         add(flag("advanced.playbackWhileAppLocked", "Advanced", "Allow background playback while Luna is locked",
             { it.playbackWhileAppLocked }, { p, v -> p.copy(playbackWhileAppLocked = v) }))
+        add(flag("advanced.pipWhileAppLocked", "Advanced", "Allow picture in picture while Luna is locked",
+            { it.pipWhileAppLocked }, { p, v -> p.copy(pipWhileAppLocked = v) }))
+        add(choice("advanced.overwriteDeleteDefault", "Advanced", "Overwrite before deleting by default", OverwriteDeleteDefault.entries,
+            { it.overwriteDeleteDefault }, { p, v -> p.copy(overwriteDeleteDefault = v) }))
+        add(unit("advanced.operationHistoryLimit", "Advanced", "Operation history limit",
+            read = { JsonPrimitive(it.preferences.operationHistoryLimit) },
+            write = { value, source ->
+                val json = value.json
+                val limit = (json as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+                when {
+                    json == JsonNull -> applied(source, source.preferences.copy(operationHistoryLimit = null))
+                    limit != null && limit in OPERATION_HISTORY_LIMIT_RANGE ->
+                        applied(source, source.preferences.copy(operationHistoryLimit = limit))
+                    else -> refuse("A whole number from 1 to 10000 or null")
+                }
+            }))
         add(flag("advanced.requestEmojiFontOnStartup", "Advanced", "Request updated emoji font on startup",
             { it.requestEmojiFontOnStartup }, { p, v -> p.copy(requestEmojiFontOnStartup = v) }))
         add(unit("logs.recording", "Debug log", "Record debug log",
@@ -278,6 +301,7 @@ object SettingsRegistry {
         "activeTabId" to "Belongs to tabs.",
         "recent" to "A history, and it rebuilds itself.",
         "preferences" to "The session's wrapper around the fields themselves.",
+        "fileAnnotations" to "Tags and comments belong to files on this device.",
     )
 }
 

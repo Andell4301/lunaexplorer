@@ -5,8 +5,9 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.os.CancellationSignal
 import androidx.exifinterface.media.ExifInterface
-import com.artifex.mupdf.fitz.Document
-import com.artifex.mupdf.fitz.PDFPage
+import com.lunaexplorer.app.storage.pdfworker.INDEX_TEXT_LIMIT_ERROR
+import com.lunaexplorer.app.storage.pdfworker.PDF_INDEX_MAX_BYTES
+import com.lunaexplorer.app.storage.pdfworker.withPdfIndex
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.StorageProvider
@@ -94,7 +95,7 @@ internal class VirtualIndexContent(private val context: Context) : Closeable {
         val active = currentCoroutineContext().job::ensureActive
         return when {
             (fullText || ocr) && (extension == "pdf" || mime == "application/pdf") ->
-                provider.openRead(entry.ref).use { input -> pdf(readBounded(input, DOCUMENT_BYTES, active), ocr, active) }
+                pdf(provider, entry, ocr, active)
             fullText && (extension == "docx" || extension == "epub" || extension == "pptx") ->
                 provider.openRead(entry.ref).use { input -> office(readBounded(input, DOCUMENT_BYTES, active), extension, active) }
             fullText && (mime.startsWith("text/") || extension in textExtensions) ->
@@ -115,38 +116,22 @@ internal class VirtualIndexContent(private val context: Context) : Closeable {
         }
     }
 
-    private fun pdf(bytes: ByteArray, ocr: Boolean, active: () -> Unit): List<VirtualIndexText> = try {
-        val document = Document.openDocument(bytes, "application/pdf")
-        try {
-            if (document.needsPassword()) throw VirtualIndexContentFailure("PDF requires a password")
-            if (!document.hasPermission(Document.PERMISSION_COPY)) throw VirtualIndexContentFailure("PDF restricts text copying")
+    private suspend fun pdf(provider: StorageProvider, entry: Entry, ocr: Boolean, active: () -> Unit): List<VirtualIndexText> =
+        withPdfIndex(context, ocr, active, load = {
+            provider.openRead(entry.ref).use { readBounded(it, PDF_INDEX_MAX_BYTES, active) }
+        }) { document ->
             buildList {
                 var remaining = TEXT_BYTES
-                var recognized = 0
-                for (pageIndex in 0 until document.countPages()) {
+                for (pageIndex in 0 until document.pages) {
                     active()
-                    if (remaining <= 0) throw VirtualIndexContentFailure("Document text exceeds the indexing limit")
-                    val page = document.loadPage(pageIndex) as PDFPage
-                    try {
-                        val text = page.toStructuredText()
-                        try {
-                            val raw = text.asText().orEmpty()
-                            val value = if (!ocr) raw else if (raw.isNotBlank()) "" else {
-                                if (recognized++ >= MAX_OCR_PAGES) {
-                                    throw VirtualIndexContentFailure("PDF exceeds the $MAX_OCR_PAGES-page OCR limit")
-                                }
-                                val bitmap = page.renderPdfRegion(PdfEditBounds(0f, 0f, 1f, 1f), 2400, active)
-                                try { recognize(bitmap, active) } finally { bitmap.recycle() }
-                            }
-                            if (value.length > remaining) throw VirtualIndexContentFailure("Document text exceeds the indexing limit")
-                            if (value.isNotBlank()) add(VirtualIndexText(value, pageIndex))
-                            remaining -= value.length
-                        } finally { text.destroy() }
-                    } finally { page.destroy() }
+                    if (remaining <= 0) throw VirtualIndexContentFailure(INDEX_TEXT_LIMIT_ERROR)
+                    val value = document.page(pageIndex, remaining, active) { recognize(it, active) }
+                    if (value.length > remaining) throw VirtualIndexContentFailure(INDEX_TEXT_LIMIT_ERROR)
+                    if (value.isNotBlank()) add(VirtualIndexText(value, pageIndex))
+                    remaining -= value.length
                 }
             }
-        } finally { document.destroy() }
-    } finally { bytes.fill(0) }
+        }
 
     private fun office(bytes: ByteArray, extension: String, active: () -> Unit): List<VirtualIndexText> = try {
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
@@ -268,7 +253,6 @@ internal class VirtualIndexContent(private val context: Context) : Closeable {
         const val XML_PART_BYTES = 8 * 1024 * 1024
         const val MAX_OFFICE_BYTES = 128L * 1024 * 1024
         const val MAX_PARTS = 20_000
-        const val MAX_OCR_PAGES = 256
         val exifTimestamp = DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT)
         val slideName = Regex("ppt/slides/slide([0-9]+)\\.xml")
         val textExtensions = setOf("txt", "md", "log", "csv", "tsv", "json", "xml", "yaml", "yml", "toml", "ini",

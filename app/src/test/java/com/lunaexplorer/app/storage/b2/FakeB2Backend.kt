@@ -15,6 +15,7 @@ internal class FakeB2Backend(vararg bucketNames: String = arrayOf("media")) {
     }
     var auth = B2Auth("account")
     var listCalls = 0
+    var versionListCalls = 0
     var bytesDownloaded = 0L
     val uploadedParts = ArrayList<Pair<Int, Int>>()
     val cancelledLargeFiles = ArrayList<String>()
@@ -70,8 +71,19 @@ internal class FakeB2Backend(vararg bucketNames: String = arrayOf("media")) {
 
             override fun stat(key: String): B2Item? { trip(); within(key); return current(name, key)?.let { item(key, it) } }
 
-            override fun versions(key: String): List<B2Version> {
-                trip(); return versionsOf(name, key).map { B2Version(key, it.fileId, it.hidden) }
+            override fun listVersions(prefix: String, after: B2VersionCursor?, limit: Int): B2VersionPage {
+                trip(); within(prefix); versionListCalls++
+                val versions = buckets.getValue(name).entries.filter { it.key.startsWith(prefix) }.flatMap { (key, stack) ->
+                    stack.map { stored ->
+                        B2Version(key, stored.fileId, stored.hidden,
+                            item(key, stored).takeUnless { stored.hidden }, storedAt = 1_700_000_000_000L +
+                                stored.fileId.substringAfterLast('-').toLong())
+                    }
+                }
+                val exactStart = after?.fileId?.let { id -> versions.indexOfFirst { it.key == after.key && it.fileId == id } } ?: -1
+                val remaining = if (exactStart >= 0) versions.drop(exactStart)
+                    else versions.dropWhile { it.key < after?.key.orEmpty() }
+                return B2VersionPage(remaining.take(limit), remaining.getOrNull(limit)?.let { B2VersionCursor(it.key, it.fileId) })
             }
 
             override fun open(item: B2Item, from: Long): InputStream {

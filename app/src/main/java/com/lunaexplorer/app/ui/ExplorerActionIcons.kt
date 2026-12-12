@@ -4,6 +4,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
+import androidx.compose.material.icons.automirrored.outlined.Label
 import androidx.compose.material.icons.automirrored.outlined.MergeType
 import androidx.compose.material.icons.automirrored.outlined.NoteAdd
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
@@ -45,4 +46,8 @@ internal val ExplorerAction.actionIcon: ImageVector get() = when (this) {
     ADD_TO_ARCHIVE -> Icons.Outlined.Archive
     MERGE_PDFS -> Icons.AutoMirrored.Outlined.MergeType
     OVERWRITE_DELETE -> Icons.Outlined.DeleteForever
+    EDIT_FILE_TAGS -> Icons.AutoMirrored.Outlined.Label
+    VERSION_HISTORY, RECOVER_HIDDEN_FILES -> Icons.Outlined.History
+    CONVERT_FILE -> Icons.Outlined.SwapHoriz
+    REDUCE_FILE_SIZE -> Icons.Outlined.Compress
 }

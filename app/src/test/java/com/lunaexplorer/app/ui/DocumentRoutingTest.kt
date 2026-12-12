@@ -30,6 +30,14 @@ class DocumentRoutingTest {
         assertEquals(ViewerKind.DOCUMENT, viewerFor(entry("document", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")))
     }
 
+    @Test fun `JSON recommends the JSON editor`() {
+        assertEquals(ViewerKind.JSON, viewerFor(entry("payload.JSON")))
+        assertEquals(ViewerKind.JSON, viewerFor(entry("response", "application/problem+json; charset=utf-8")))
+        assertEquals(ViewerKind.JSON, viewerFor(entry("response", "application/json")))
+        assertEquals(ViewerKind.TEXT, viewerFor(entry("response.jsonl", "text/plain")))
+        assertEquals(ViewerKind.JSON, viewerFor(entry("huge.json").copy(size = 92L * 1024 * 1024)))
+    }
+
     @Test fun `a book opens in the reader although it is also a browsable zip`() {
         val archives = ArchiveEngine(ProviderRegistry(emptyList()))
         assertTrue("The archive browser can still be chosen for it", archives.canBrowse(entry("novel.epub")))

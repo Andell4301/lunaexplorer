@@ -7,6 +7,8 @@ import com.lunaexplorer.app.model.StoredProcedure
 import com.lunaexplorer.app.model.VirtualFolderConfig
 import com.lunaexplorer.app.storage.transfer.TransferAccount
 import com.lunaexplorer.app.storage.transfer.TransferCredentials
+import com.lunaexplorer.app.storage.webdav.WebDavAccount
+import com.lunaexplorer.app.storage.webdav.WebDavLogin
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
@@ -42,6 +44,7 @@ data class TransferSource(
     val smbAccounts: List<SmbAccount> = emptyList(),
     val b2Accounts: List<B2Account> = emptyList(),
     val transferAccounts: List<TransferAccount> = emptyList(),
+    val webDavAccounts: List<WebDavAccount> = emptyList(),
     val webDavCertificates: Map<String, String> = emptyMap(),
     val procedures: List<StoredProcedure> = emptyList(),
     val vaultLocked: Boolean = false,
@@ -52,6 +55,7 @@ data class TransferSource(
     /** B2 application keys by account id, carried under the same condition. */
     val b2Keys: Map<String, String> = emptyMap(),
     val transferCredentials: Map<String, TransferCredentials> = emptyMap(),
+    val webDavLogins: Map<String, WebDavLogin> = emptyMap(),
     val hasVaultPasswords: Boolean = false,
     val vaultPasswords: List<VaultPasswordTransfer> = emptyList(),
     val hasRememberedVaults: Boolean = false,

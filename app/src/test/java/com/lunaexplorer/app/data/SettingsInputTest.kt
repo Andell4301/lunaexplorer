@@ -1,8 +1,10 @@
 package com.lunaexplorer.app.data
 
 import com.lunaexplorer.app.model.BrowserState
+import com.lunaexplorer.app.model.OverwriteDeleteDefault
 import com.lunaexplorer.app.model.Preferences
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
@@ -11,8 +13,48 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsInputTest {
-    @Test fun `an old vault-only playback opt-in does not allow all background playback under app lock`() {
-        val previous = SessionCodec.decode("""{"preferences":{"appScreenLock":true,"vaultPlaybackWhileLocked":true}}""")
+    @Test fun `overwrite preselection survives export import and restart`() {
+        val selected = setOf("advanced.overwriteDeleteDefault")
+        val source = TransferSource(preferences = Preferences(overwriteDeleteDefault = OverwriteDeleteDefault.EVERYWHERE))
+        val current = TransferSource()
+        val document = TransferCodec.export(source, selected, "test", 0)
+        val imported = SettingsPreviewer.apply(SettingsPreviewer.of(document, current), current, selected).source
+        val reopened = SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported.preferences)))
+        assertTrue(reopened.preferences.overwriteBeforeDelete)
+    }
+
+    @Test fun `operation history retention can be imported changed to keep all and reopened`() {
+        val id = "advanced.operationHistoryLimit"
+        val selected = setOf(id)
+        val source = TransferSource(preferences = Preferences(operationHistoryLimit = 250))
+        val current = TransferSource()
+        val document = TransferCodec.export(source, selected, "test", 0)
+        val imported = SettingsPreviewer.apply(SettingsPreviewer.of(document, current), current, selected).source
+        val reopened = SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported.preferences)))
+        assertEquals(250, reopened.preferences.operationHistoryLimit)
+
+        val keepAll = TransferCodec.export(current, selected, "test", 0)
+        assertEquals(JsonNull, keepAll.values[id])
+        val restored = SettingsPreviewer.apply(SettingsPreviewer.of(keepAll, imported), imported, selected).source
+        assertEquals(null, restored.preferences.operationHistoryLimit)
+    }
+
+    @Test fun `invalid operation history retention does not replace the current limit`() {
+        val id = "advanced.operationHistoryLimit"
+        val current = TransferSource(preferences = Preferences(operationHistoryLimit = 50))
+        for (invalid in listOf(JsonPrimitive(0), JsonPrimitive(10_001), JsonPrimitive("50"))) {
+            val document = TransferDocument(luna = TRANSFER_FORMAT, values = mapOf(id to invalid))
+            val preview = SettingsPreviewer.of(document, current)
+            val imported = SettingsPreviewer.apply(preview, current, setOf(id)).source
+            assertEquals(TransferVerdict.UNREADABLE, preview.rows.single().verdict)
+            assertEquals(50, imported.preferences.operationHistoryLimit)
+        }
+        val reopened = SessionCodec.decode("""{"preferences":{"operationHistoryLimit":0}}""")
+        assertEquals(null, reopened.preferences.operationHistoryLimit)
+    }
+
+    @Test fun `an old vault-only playback opt-in cannot override disabled background playback under app lock`() {
+        val previous = SessionCodec.decode("""{"preferences":{"appScreenLock":true,"playbackWhileAppLocked":false,"vaultPlaybackWhileLocked":true}}""")
         assertTrue(previous.preferences.appScreenLock)
         assertFalse(previous.preferences.playbackWhileAppLocked)
 
@@ -30,17 +72,48 @@ class SettingsInputTest {
         assertFalse(imported.playbackWhileAppLocked)
     }
 
-    @Test fun `the app lock playback opt-in survives export and restart`() {
-        val ids = setOf("advanced.playbackWhileAppLocked")
-        val enabled = TransferSource(preferences = Preferences(playbackWhileAppLocked = true))
-        val document = TransferCodec.export(enabled, ids, "test", 0)
+    @Test fun `app lock playback controls can be disabled independently through settings import and restart`() {
+        val background = "advanced.playbackWhileAppLocked"
+        val pip = "advanced.pipWhileAppLocked"
+        val disabled = TransferSource(preferences = Preferences(playbackWhileAppLocked = false, pipWhileAppLocked = false))
+        val document = TransferCodec.export(disabled, setOf(background, pip), "test", 0)
+        val current = TransferSource(preferences = Preferences(appScreenLock = true))
+        val preview = SettingsPreviewer.of(document, current)
+        fun apply(id: String): Preferences {
+            val imported = SettingsPreviewer.apply(preview, current, setOf(id)).source.preferences
+            return SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported))).preferences
+        }
+
+        val audioOff = apply(background)
+        assertTrue(audioOff.appScreenLock)
+        assertFalse(audioOff.playbackWhileAppLocked)
+        assertTrue(audioOff.pipWhileAppLocked)
+        val pipOff = apply(pip)
+        assertTrue(pipOff.playbackWhileAppLocked)
+        assertFalse(pipOff.pipWhileAppLocked)
+    }
+
+    @Test fun `vault import move preference survives selective transfer and restart`() {
+        val ids = setOf("vaults.moveOnVaultImport")
+        val source = TransferSource(preferences = Preferences(moveOnVaultImport = true))
+        val current = TransferSource()
+        val document = TransferCodec.export(source, ids, "test", 0)
+        val imported = SettingsPreviewer.apply(SettingsPreviewer.of(document, current), current, ids).source
+        val reopened = SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported.preferences)))
+        assertTrue(reopened.preferences.moveOnVaultImport)
+    }
+
+    @Test fun `the app lock timeout survives export and restart`() {
+        val ids = setOf("advanced.appScreenLockTimeoutSeconds")
+        val source = TransferSource(preferences = Preferences(appScreenLockTimeoutSeconds = 90))
+        val document = TransferCodec.export(source, ids, "test", 0)
         val current = TransferSource(preferences = Preferences(appScreenLock = true))
         val preview = SettingsPreviewer.of(document, current)
         val imported = SettingsPreviewer.apply(preview, current, ids).source.preferences
         val reopened = SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported)))
 
         assertTrue(reopened.preferences.appScreenLock)
-        assertTrue(reopened.preferences.playbackWhileAppLocked)
+        assertEquals(90, reopened.preferences.appScreenLockTimeoutSeconds)
     }
 
     @Test fun `the emoji font opt-in survives a selective settings import and a restart`() {

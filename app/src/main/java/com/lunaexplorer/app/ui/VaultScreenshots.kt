@@ -61,6 +61,9 @@ internal data class VaultScreenshots(
         return when (val overlay = state.overlay) {
             is Overlay.Viewer -> blocks(overlay.entry.ref)
             is Overlay.Properties -> overlay.entries.any { blocks(it.ref) }
+            is Overlay.EditMediaMetadata -> overlay.entries.any { blocks(it.ref) }
+            is Overlay.ShareWithoutMetadata -> overlay.entries.any { blocks(it.ref) }
+            is Overlay.FileConversion -> blocks(overlay.entry.ref)
             is Overlay.CompareFolders -> blocks(overlay.left) || blocks(overlay.right)
             is Overlay.Terminal -> blocks(overlay.directory) || overlay.entries.any { blocks(it.ref) }
             Overlay.Queue -> state.operations.any { job ->

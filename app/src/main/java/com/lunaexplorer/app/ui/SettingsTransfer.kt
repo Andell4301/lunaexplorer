@@ -74,6 +74,7 @@ class SettingsTransfer(
             smbAccounts = current.smbAccounts,
             b2Accounts = current.b2Accounts,
             transferAccounts = current.transferAccounts,
+            webDavAccounts = current.webDavAccounts,
             webDavCertificates = current.webDavCertificates,
             procedures = graph.procedures.procedures.value,
             vaultLocked = current.vaultLocked,
@@ -87,6 +88,8 @@ class SettingsTransfer(
                 .filterKeys { id -> current.smbAccounts.any { it.id == id } } else emptyMap(),
             transferCredentials = if (withPasswords) graph.vault.secrets.value?.transferCredentials.orEmpty()
                 .filterKeys { id -> current.transferAccounts.any { it.id == id } } else emptyMap(),
+            webDavLogins = if (withPasswords) graph.vault.secrets.value?.webDavLogins.orEmpty()
+                .filter { (id, login) -> current.webDavAccounts.any { it.id == id && it.accepts(login) } } else emptyMap(),
             b2Keys = if (withPasswords) graph.vault.secrets.value?.b2Keys.orEmpty()
                 .filterKeys { id -> current.b2Accounts.any { it.id == id } } else emptyMap(),
         )
@@ -328,12 +331,15 @@ class SettingsTransfer(
                     smbAccounts = after.smbAccounts,
                     b2Accounts = after.b2Accounts,
                     transferAccounts = after.transferAccounts,
+                    webDavAccounts = after.webDavAccounts,
                     webDavCertificates = after.webDavCertificates,
                 )
             }
             accounts.apply()
             b2.apply()
             servers.apply()
+            graph.webDavAccounts = after.webDavAccounts
+            graph.applyWebDavCertificates(after.webDavCertificates)
             // Another key or bucket sees other files, so listings saved under the old one go.
             after.b2Accounts.forEach { arrived ->
                 val held = before.b2Accounts.firstOrNull { it.id == arrived.id }
@@ -409,6 +415,13 @@ class SettingsTransfer(
                 writeSecrets(after.transferCredentials, known, "server") {
                     it.copy(transferCredentials = (it.transferCredentials + after.transferCredentials).filterKeys { id -> id in known })
                 }?.let { refusals += "Stored FTP/SFTP credentials" to it }
+            }
+            if (after.webDavLogins != before.webDavLogins) {
+                val known = state.value.webDavAccounts.associateBy { it.id }
+                writeSecrets(after.webDavLogins, known.keys, "server") {
+                    it.copy(webDavLogins = (it.webDavLogins + after.webDavLogins)
+                        .filter { (id, login) -> known[id]?.accepts(login) == true })
+                }?.let { refusals += "Stored WebDAV passwords" to it }
             }
             // Passwords first, then the lock: relocking rewrites the file the passwords just went into.
             if (after.vaultLocked != before.vaultLocked && !vault.setLocked(after.vaultLocked)) {

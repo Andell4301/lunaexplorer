@@ -12,6 +12,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import com.lunaexplorer.app.model.*
+import com.lunaexplorer.app.storage.VirtualSourcePhase
+import kotlinx.coroutines.runBlocking
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = LunaApplication::class)
@@ -28,6 +30,37 @@ class SearchViewTest {
         assertTrue(harness.awaitUntil { state.ready })
         viewModel.showScreen(Screen.BROWSER)
         assertTrue(harness.awaitUntil { state.view is View.Folder && state.entries.isNotEmpty() })
+    }
+
+    @Test fun `an open virtual folder follows tag changes and search can combine tags and comments`() {
+        browsing()
+        val original = state.entries.single { it.name == "quarry" }.ref
+        val root = requireNotNull(state.location).ref
+        val source = VirtualFolderSource(root, "Harness", periodic = false)
+        val folder = VirtualFolder(title = "To review", roots = listOf(root), rule = VirtualFolderRule.Group(
+            rules = listOf(VirtualFolderRule.Predicate(VirtualRuleField.TAG, VirtualRuleOperator.EQUALS, "To review")),
+        ))
+
+        viewModel.setVirtualFolders(VirtualFolderConfig(listOf(source), listOf(folder)))
+        viewModel.openVirtualFolder(folder.id)
+        assertTrue(harness.awaitUntil(rounds = 1_000) {
+            (state.view as? View.VirtualFolder)?.sources?.singleOrNull()?.phase == VirtualSourcePhase.READY &&
+                !state.searching && state.entries.isEmpty()
+        })
+
+        runBlocking {
+            harness.graph.annotations.changeTags(listOf(original), add = setOf("To review"), remove = emptySet())
+            harness.graph.annotations.setComment(original, "Needs a second look")
+        }
+        assertTrue(harness.awaitUntil { state.entries.map { it.ref } == listOf(original) })
+
+        runBlocking { harness.graph.annotations.changeTags(listOf(original), add = emptySet(), remove = setOf("To review")) }
+        assertTrue(harness.awaitUntil { state.entries.isEmpty() && !state.searching })
+
+        viewModel.closeSearch()
+        runBlocking { harness.graph.annotations.changeTags(listOf(original), add = setOf("To review"), remove = emptySet()) }
+        viewModel.search("quarry", "FOLDER", null, null, null, tag = "To review", comment = "second look")
+        assertTrue(harness.awaitUntil { state.view is View.Search && !state.searching && state.entries.map { it.ref } == listOf(original) })
     }
 
     @Test fun `a search looks through the folder in view, and through storage when there is none`() {

@@ -18,6 +18,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import com.lunaexplorer.app.model.ExtractPlan
 import com.lunaexplorer.core.ArchiveEngine
 import com.lunaexplorer.core.ArchiveFormat
 import com.lunaexplorer.core.archiveFormatOf
@@ -145,7 +146,7 @@ fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, onCreate: (String
 
 @Composable
 fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, canExtractHere: Boolean = true,
-    onExtract: (String?, String, Boolean, Boolean, Boolean) -> Unit) {
+    canOverwrite: Boolean? = false, overwriteByDefault: Boolean = false, onExtract: (ExtractPlan, Boolean) -> Unit) {
     val suggested = remember(archive) {
         archive.name.removeSuffix(".gz").removeSuffix(".xz").removeSuffix(".bz2").removeSuffix(".tar")
             .substringBeforeLast('.').ifBlank { "extracted" }
@@ -157,6 +158,8 @@ fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, canExtractHere: Boolean
     var reveal by rememberSaveable { mutableStateOf(false) }
     var deleteAfter by rememberSaveable { mutableStateOf(false) }
     val canDelete = !archive.ref.isVaultEntry && Capability.DELETE in archive.capabilities
+    var overwrite by rememberSaveable(archive.ref) { mutableStateOf(overwriteByDefault) }
+    val showOverwrite = canDelete && deleteAfter && canOverwrite == true
     val encryptable = remember(archive) {
         (archiveFormatOf(archive.name) ?: ArchiveFormat.ZIP) in ENCRYPTABLE
     }
@@ -192,17 +195,25 @@ fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, canExtractHere: Boolean
                 }
                 ArchiveOption("Rename conflicting files and folders", keepBoth, enabled = true) { keepBoth = it }
                 if (!archive.ref.isVaultEntry) ArchiveOption("Delete archive after extraction", deleteAfter, canDelete) { deleteAfter = it }
+                if (showOverwrite) {
+                    ArchiveOption("Overwrite then delete", overwrite, enabled = true) { overwrite = it }
+                    OverwriteLimit()
+                }
             }
         },
         confirmButton = {
-            val name = { if (intoFolder) folder.trim() else null }
-            val secret = { if (encryptable) password else "" }
-            val ready = !intoFolder || folder.isNotBlank()
+            fun extract(here: Boolean) {
+                val plan = ExtractPlan(intoFolder = if (intoFolder) folder else null,
+                    password = if (encryptable) password else "", deleteAfter = deleteAfter && canDelete,
+                    keepBoth = keepBoth, overwriteSource = showOverwrite && overwrite)
+                onExtract(plan, here)
+            }
+            val ready = (!intoFolder || folder.isNotEmpty()) && (!deleteAfter || !canDelete || canOverwrite != null)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = { onExtract(name(), secret(), false, deleteAfter && canDelete, keepBoth) }, enabled = ready) {
+                TextButton(onClick = { extract(here = false) }, enabled = ready) {
                     Text("Choose folder")
                 }
-                if (canExtractHere) TextButton(onClick = { onExtract(name(), secret(), true, deleteAfter && canDelete, keepBoth) }, enabled = ready) {
+                if (canExtractHere) TextButton(onClick = { extract(here = true) }, enabled = ready) {
                     Text("Extract here")
                 }
             }

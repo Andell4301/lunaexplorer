@@ -1,10 +1,14 @@
 package com.lunaexplorer.app.storage
 
+import kotlinx.serialization.Serializable
+
+@Serializable
 internal enum class PdfInfoField(val key: String, val label: String) {
     TITLE("Title", "Title"), AUTHOR("Author", "Author"), SUBJECT("Subject", "Subject"),
     KEYWORDS("Keywords", "Keywords"), CREATOR("Creator", "Creator"), PRODUCER("Producer", "Producer"),
 }
 
+@Serializable
 internal data class PdfDocumentBookmark(
     val id: Int,
     val title: String,
@@ -13,6 +17,7 @@ internal data class PdfDocumentBookmark(
     val expanded: Boolean = true,
 )
 
+@Serializable
 internal data class PdfDocumentEdits(
     val info: Map<PdfInfoField, String> = emptyMap(),
     val clearInfo: Boolean = false,
@@ -22,6 +27,7 @@ internal data class PdfDocumentEdits(
     val modified get() = info.isNotEmpty() || clearInfo || removeXmp || bookmarks != null
 }
 
+@Serializable
 internal data class PdfDocumentDetails(
     val info: Map<PdfInfoField, String>,
     val hasInfo: Boolean,

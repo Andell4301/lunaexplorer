@@ -93,6 +93,7 @@ class VaultAccess(
                 NetworkCredentialType.SMB -> it.copy(smbPasswords = it.smbPasswords - id)
                 NetworkCredentialType.B2 -> it.copy(b2Keys = it.b2Keys - id)
                 NetworkCredentialType.TRANSFER -> it.copy(transferCredentials = it.transferCredentials - id)
+                NetworkCredentialType.WEBDAV -> it.copy(webDavLogins = it.webDavLogins - id)
             }
         }
     }

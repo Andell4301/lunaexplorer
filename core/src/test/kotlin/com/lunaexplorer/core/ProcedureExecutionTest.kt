@@ -367,6 +367,100 @@ class ProcedureExecutionTest {
         assertTrue(storage.exists(file))
     }
 
+    @Test fun `tag filters select recursively and removing a tag from copied originals leaves skipped files tagged`() = runBlocking {
+        val nested = storage.folder(source, "nested")
+        val copied = storage.file(nested, "copied.txt", "copy me")
+        val skipped = storage.file(source, "skipped.txt", "already backed up")
+        storage.file(source, "unmatched.txt", "leave me")
+        storage.file(destination, "skipped.txt", "existing")
+        val tags = mutableSetOf(copied, skipped)
+        val tagStore = object : ProcedureTags {
+            override suspend fun tagged(tag: String) = tags.toSet()
+            override suspend fun change(refs: List<NodeRef>, tag: String, add: Boolean) {
+                if (add) tags.addAll(refs) else tags.removeAll(refs.toSet())
+            }
+        }
+        val copy = ProcedureStep(OperationType.COPY,
+            listOf(ProcedureSource(ProcedureLocation(source), "*.txt", recursive = true, tag = "To archive")),
+            ProcedureLocation(destination), conflictPolicy = ConflictPolicy.SKIP)
+        val clear = ProcedureStep(tagAction = ProcedureTagAction(ProcedureTagChange.REMOVE, "To archive", copy.id))
+        val request = OperationRequest(type = OperationType.PROCEDURE, steps = listOf(copy, clear))
+
+        val result = ProcedureExecution(ProcedurePlanner(registry, tagStore), OperationEngine(registry))
+            .run(request, onStep = { _, _ -> }, onEvent = {})
+
+        assertTrue(result.successful)
+        assertNotNull(storage.childRef(destination, "copied.txt"))
+        assertNull(storage.childRef(destination, "unmatched.txt"))
+        assertEquals(setOf(skipped), tags)
+        assertEquals(listOf(1, 1), result.steps.map { it.outputCount })
+    }
+
+    @Test fun `later source filters see tags added by an earlier step`() = runBlocking {
+        val file = storage.file(source, "ready.txt", "copy me")
+        val tags = mutableMapOf<String, MutableSet<NodeRef>>()
+        val tagStore = object : ProcedureTags {
+            override suspend fun tagged(tag: String) = tags[tag].orEmpty().toSet()
+            override suspend fun change(refs: List<NodeRef>, tag: String, add: Boolean) {
+                val tagged = tags.getOrPut(tag) { mutableSetOf() }
+                if (add) tagged.addAll(refs) else tagged.removeAll(refs.toSet())
+            }
+        }
+        val tag = ProcedureStep(sources = listOf(exact(file)), tagAction = ProcedureTagAction(ProcedureTagChange.ADD, "Ready"))
+        val copy = ProcedureStep(OperationType.COPY, listOf(ProcedureSource(ProcedureLocation(file), tag = "Ready")),
+            ProcedureLocation(destination))
+        val tagCopies = ProcedureStep(tagAction = ProcedureTagAction(ProcedureTagChange.ADD, "Backed up", copy.id,
+            ProcedureTagTarget.COPIES))
+
+        val result = ProcedureExecution(ProcedurePlanner(registry, tagStore), OperationEngine(registry))
+            .run(OperationRequest(type = OperationType.PROCEDURE, steps = listOf(tag, copy, tagCopies)),
+                onStep = { _, _ -> }, onEvent = {})
+
+        assertTrue(result.successful)
+        assertEquals(setOf(file), tags["Ready"])
+        assertEquals(setOf(storage.childRef(destination, "ready.txt")), tags["Backed up"])
+    }
+
+    @Test fun `tagging copied originals rejects a file recreated at the same address`() = runBlocking {
+        var original = storage.file(source, "file.txt", "original")
+        val replacement = storage.file(storage.root, "file.txt", "replacement")
+        val address = NodeRef(storage.id, "reused address")
+        registry.register(object : StorageProvider by storage {
+            private fun resolve(ref: NodeRef) = if (ref == address) original else ref
+            override suspend fun stat(ref: NodeRef): Entry = storage.stat(resolve(ref)).let {
+                if (ref == address) it.copy(ref = address, size = null, modified = null, version = null) else it
+            }
+            override suspend fun parentOf(ref: NodeRef) = storage.parentOf(resolve(ref))
+            override suspend fun openRead(ref: NodeRef) = storage.openRead(resolve(ref))
+            override suspend fun delete(ref: NodeRef) = storage.delete(resolve(ref))
+            override suspend fun commit(staged: NodeRef, parent: NodeRef, name: String, replace: Entry?, onRetained: RetainedObjects?) =
+                storage.commit(staged, parent, name, replace, onRetained).also {
+                    if (parent == source && name == "file.txt") original = it.ref
+                }
+        })
+        val tagged = mutableSetOf<NodeRef>()
+        val tags = object : ProcedureTags {
+            override suspend fun tagged(tag: String) = tagged.toSet()
+            override suspend fun change(refs: List<NodeRef>, tag: String, add: Boolean) {
+                tagged.addAll(refs)
+            }
+        }
+        val copy = ProcedureStep(OperationType.COPY, listOf(exact(address)), ProcedureLocation(destination))
+        val delete = ProcedureStep(OperationType.DELETE, listOf(exact(address)))
+        val recreate = ProcedureStep(OperationType.COPY, listOf(exact(replacement)), ProcedureLocation(source))
+        val tag = ProcedureStep(tagAction = ProcedureTagAction(ProcedureTagChange.ADD, "Backed up", copy.id))
+
+        val result = ProcedureExecution(ProcedurePlanner(registry, tags), OperationEngine(registry))
+            .run(OperationRequest(type = OperationType.PROCEDURE, steps = listOf(copy, delete, recreate, tag)),
+                onStep = { _, _ -> }, onEvent = {})
+
+        assertEquals(listOf(ItemStatus.SUCCESS, ItemStatus.SUCCESS, ItemStatus.SUCCESS, ItemStatus.FAILED),
+            result.outcomes.map { it.status })
+        assertEquals(StorageError.CONFLICT, result.outcomes.last().error)
+        assertEquals("replacement", storage.text(original))
+        assertTrue(tagged.isEmpty())
+    }
+
     @Test fun `invalid branches are rejected before any earlier mutation`() = runBlocking {
         val file = storage.file(source, "keep.txt", "contents")
         val remove = ProcedureStep(OperationType.DELETE, listOf(exact(file)))

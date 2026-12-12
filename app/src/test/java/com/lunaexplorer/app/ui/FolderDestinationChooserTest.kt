@@ -16,6 +16,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.model.Crumb
+import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.storage.LocalRoot
 import com.lunaexplorer.app.storage.LocalStorageProvider
 import com.lunaexplorer.core.Capability
@@ -52,11 +54,12 @@ class FolderDestinationChooserTest {
     @get:Rule val rules: RuleChain = RuleChain.outerRule(harness).around(compose)
     private var chosen: Pair<Entry, String>? = null
 
-    private fun show() {
+    private fun show(sameFolder: Location? = null, onOverwrite: (() -> Unit)? = null) {
         assertTrue(harness.awaitUntil { harness.state.ready })
         compose.setContent {
             MaterialTheme {
                 FolderDestinationChooser(harness.viewModel, false, onDismiss = {},
+                    sameFolder = sameFolder, onOverwrite = onOverwrite,
                     onChoose = { entry, path -> chosen = entry to path })
             }
         }
@@ -296,5 +299,41 @@ class FolderDestinationChooserTest {
         choose("Choose this folder")
 
         assertEquals(File(harness.directory, "Clips").absolutePath, chosen?.second)
+    }
+
+    @Test fun `the same folder shortcut opens its trail and allows choosing the parent`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val storage = MemoryStorageProvider("shortcut")
+        val shared = storage.folder(storage.root, "Shared media")
+        val clips = storage.folder(shared, "Clips")
+        storage.deniedCapabilities[clips] = setOf(Capability.CREATE)
+        harness.graph.providers.register(object : StorageProvider by storage {
+            override suspend fun roots() = listOf(StorageRoot(storage.root, "NAS"))
+        })
+        harness.viewModel.refreshAccess()
+        assertTrue(harness.awaitUntil { harness.state.roots.any { it.ref == storage.root } })
+        show(Location(listOf(Crumb(storage.root, "NAS"), Crumb(shared, "Shared media"), Crumb(clips, "Clips"))))
+
+        choose("Go to same folder")
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("No folders in here").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("NAS / Shared media / Clips").assertExists()
+        compose.onNodeWithText("Choose this folder").assertIsNotEnabled()
+        assertEquals(null, chosen)
+        compose.onNodeWithContentDescription("Up").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("Clips").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("NAS / Shared media").assertExists()
+        choose("Choose this folder")
+
+        assertEquals(shared, chosen?.first?.ref)
+        assertEquals("NAS / Shared media", chosen?.second)
+    }
+
+    @Test fun `overwrite delegates to the supplied action without choosing a folder`() {
+        var overwrite = false
+        show(onOverwrite = { overwrite = true })
+        choose("Overwrite original")
+
+        assertTrue(overwrite)
+        assertEquals(null, chosen)
     }
 }

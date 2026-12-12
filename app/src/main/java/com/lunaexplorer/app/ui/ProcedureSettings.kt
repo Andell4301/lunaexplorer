@@ -43,6 +43,7 @@ internal fun ProcedureSettings(
 ) {
     val saved by procedures.saved.collectAsState()
     val runs by procedures.runs.collectAsState()
+    val pausedSchedules by procedures.pausedSchedules.collectAsState()
     var history by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<StoredProcedure?>(null) }
     var deleting by remember { mutableStateOf<StoredProcedure?>(null) }
@@ -84,7 +85,7 @@ internal fun ProcedureSettings(
                 procedure.steps.firstOrNull()?.let { ProcedureStepSummary(it, procedures) }
                 procedure.schedule?.takeIf { it.enabled }?.let { schedule ->
                     Text(scheduleSummary(schedule), style = MaterialTheme.typography.bodySmall)
-                    if (latest?.status in setOf("FAILED", "PARTIAL", "INTERRUPTED", "CANCELLED", "CONFLICT")) {
+                    if (procedure.id in pausedSchedules) {
                         Text("Schedule paused", color = MaterialTheme.colorScheme.error)
                     }
                 }
@@ -122,7 +123,7 @@ internal fun ProcedureSettings(
             }
         }
     }
-    previewing?.let { ProcedurePreviewDialog(it.steps, procedures) { previewing = null } }
+    previewing?.let { ProcedurePreviewDialog(it.steps, procedures, it.id) { previewing = null } }
     deleting?.let { procedure ->
         AlertDialog(
             onDismissRequest = { deleting = null },
@@ -195,7 +196,9 @@ private fun ProcedureEditor(
     if (index != null) {
         val clone = clonedStep
         key(index, clone?.id) {
-            ProcedureStepEditor(clone ?: steps.getOrNull(index), index, steps.take(index), state, procedures, onBackChanged,
+            val originalStep = clone ?: steps.getOrNull(index)
+            ProcedureStepEditor(originalStep, index, steps.take(index), state, procedures, onBackChanged,
+                usedByTagAction = clone == null && originalStep != null && steps.any { it.tagAction?.copyStepId == originalStep.id },
                 onClose = { stepIndex = null; clonedStep = null },
                 onSave = { step ->
                     steps = when {
@@ -229,7 +232,8 @@ private fun ProcedureEditor(
             failure = null
             failureStep = null
         } catch (error: IllegalArgumentException) {
-            failure = "A condition must follow the step it checks"
+            failure = if (error.message == "Choose an earlier Copy step") "A tag action must follow the Copy step it uses"
+                else "A condition must follow the step it checks"
             failureStep = steps[from].id
         }
     }
@@ -257,14 +261,14 @@ private fun ProcedureEditor(
                     ToolIcon(Icons.Outlined.ArrowDownward, "Move step ${at + 1} down", enabled = at < steps.lastIndex,
                         onClick = { moveStep(at, at + 1) })
                     ToolIcon(Icons.Outlined.Close, "Remove step ${at + 1}", onClick = {
-                        if (steps.any { candidate -> candidate.conditions.any { it.stepId == step.id } }) {
-                            failure = "Remove conditions that use step ${at + 1} first"
-                            failureStep = step.id
-                        } else {
-                            steps = steps.filterIndexed { position, _ -> position != at }
-                            failure = null
-                            failureStep = null
+                        failure = when {
+                            steps.any { it.tagAction?.copyStepId == step.id } -> "Remove tag actions that use step ${at + 1} first"
+                            steps.any { candidate -> candidate.conditions.any { it.stepId == step.id } } ->
+                                "Remove conditions that use step ${at + 1} first"
+                            else -> null
                         }
+                        failureStep = step.id.takeIf { failure != null }
+                        if (failure == null) steps = steps.filterIndexed { position, _ -> position != at }
                     })
                 }
                 if (failureStep == step.id) failure?.let { ProcedureFailure(it) }
@@ -279,7 +283,7 @@ private fun ProcedureEditor(
         }
         OutlinedButton(enabled = !busy && steps.isNotEmpty(), onClick = { previewing = true }) { Text("Preview") }
     }
-    if (previewing) ProcedurePreviewDialog(steps, procedures) { previewing = false }
+    if (previewing) ProcedurePreviewDialog(steps, procedures, original.id) { previewing = false }
     HorizontalDivider(Modifier.padding(vertical = 12.dp))
     ProcedureScheduleEditor(schedule, onChange = { schedule = it }, onValid = { scheduleValid = it })
     HorizontalDivider(Modifier.padding(vertical = 12.dp))
@@ -318,14 +322,18 @@ private data class ProcedureSourceInput(
     val pattern: String = "*",
     val recursive: Boolean = false,
     val kind: ProcedureEntryKind = ProcedureEntryKind.FILES,
+    val tag: String = "",
 )
 
-private enum class ProcedureAction(val type: OperationType?, val title: String) {
-    COPY(OperationType.COPY, "Copy"), MOVE(OperationType.MOVE, "Move"),
+private enum class ProcedureAction(val type: OperationType?, val title: String, val tagChange: ProcedureTagChange? = null) {
+    COPY(OperationType.COPY, "Copy"), COPY_CHANGES(OperationType.COPY, "Copy changes"), MOVE(OperationType.MOVE, "Move"),
     DELETE(OperationType.DELETE, "Delete permanently"), RENAME(OperationType.RENAME, "Rename"),
     CREATE_FOLDER(OperationType.CREATE_FOLDER, "Create folder"),
     CREATE_ARCHIVE(OperationType.CREATE_ARCHIVE, "Create archive"),
-    EXTRACT_ARCHIVE(OperationType.EXTRACT_ARCHIVE, "Extract archive"), STOP(null, "Stop procedure"),
+    EXTRACT_ARCHIVE(OperationType.EXTRACT_ARCHIVE, "Extract archive"),
+    ADD_TAG(null, ProcedureTagChange.ADD.label, ProcedureTagChange.ADD),
+    REMOVE_TAG(null, ProcedureTagChange.REMOVE.label, ProcedureTagChange.REMOVE),
+    STOP(null, "Stop procedure"),
 }
 
 @Composable
@@ -336,23 +344,36 @@ private fun ProcedureStepEditor(
     state: BrowserState,
     procedures: Procedures,
     onBackChanged: ((() -> Unit)?) -> Unit,
+    usedByTagAction: Boolean,
     onClose: () -> Unit,
     onSave: (ProcedureStep) -> Unit,
 ) {
     val id = remember { original?.id ?: java.util.UUID.randomUUID().toString() }
-    var action by remember { mutableStateOf(if (original?.control == ProcedureControl.STOP) ProcedureAction.STOP
-        else ProcedureAction.entries.first { it.type == (original?.type ?: OperationType.COPY) }) }
+    var action by remember {
+        val change = original?.tagAction?.change
+        mutableStateOf(when {
+            original?.control == ProcedureControl.STOP -> ProcedureAction.STOP
+            original?.copyChanges != null -> ProcedureAction.COPY_CHANGES
+            change != null -> ProcedureAction.entries.first { it.tagChange == change }
+            else -> ProcedureAction.entries.first { it.type == (original?.type ?: OperationType.COPY) }
+        })
+    }
     var label by remember { mutableStateOf(original?.label.orEmpty()) }
     var sources by remember {
         mutableStateOf(original?.sources?.map { source ->
             ProcedureSourceInput(procedures.input(source.location), source.pattern != null,
-                source.pattern ?: "*", source.recursive, source.kind)
+                source.pattern ?: "*", source.recursive, source.kind, source.tag.orEmpty())
         }?.takeIf { it.isNotEmpty() } ?: listOf(ProcedureSourceInput()))
     }
     var destination by remember { mutableStateOf(original?.destination?.let(procedures::input) ?: ProcedurePlaceInput()) }
     var createDestination by remember { mutableStateOf(original?.createDestination ?: false) }
     var ignoreMissingSources by remember { mutableStateOf(original?.ignoreMissingSources ?: false) }
     var name by remember { mutableStateOf(original?.name.orEmpty()) }
+    var tag by remember { mutableStateOf(original?.tagAction?.tag.orEmpty()) }
+    var tagCopyStep by remember { mutableStateOf(original?.tagAction?.copyStepId.orEmpty()) }
+    var tagTarget by remember { mutableStateOf(original?.tagAction?.target ?: ProcedureTagTarget.ORIGINALS) }
+    var exclusions by remember { mutableStateOf(original?.copyChanges?.exclusions.orEmpty().joinToString("\n")) }
+    var verifyContents by remember { mutableStateOf(original?.copyChanges?.verifyContents == true) }
     var conflict by remember { mutableStateOf(original?.conflictPolicy ?: ConflictPolicy.ASK) }
     var keepVersions by remember { mutableStateOf(original?.keepVersions ?: false) }
     var format by remember { mutableStateOf(original?.archive?.format ?: ArchiveFormat.ZIP) }
@@ -367,7 +388,8 @@ private fun ProcedureStepEditor(
     val scope = rememberCoroutineScope()
     val browse = browsing
     if (browse != null) {
-        ProcedureLocationPicker(state, procedures, foldersOnly = browse == -1 || sources.getOrNull(browse)?.matching == true,
+        ProcedureLocationPicker(state, procedures, foldersOnly = browse == -1 || action == ProcedureAction.COPY_CHANGES ||
+            sources.getOrNull(browse)?.matching == true,
             onBackChanged = onBackChanged, onClose = { browsing = null }, onChoose = { ref, selectedLabel ->
                 val location = ProcedureLocation(ref)
                 val chosen = procedures.input(location, selectedLabel)
@@ -383,19 +405,37 @@ private fun ProcedureStepEditor(
     Spacer(Modifier.height(12.dp))
     ProcedureChoice("Action", action, ProcedureAction.entries, { it.title }) { chosen ->
         action = chosen
-        if (chosen.type == OperationType.RENAME || chosen.type == OperationType.EXTRACT_ARCHIVE) {
+        if (chosen == ProcedureAction.COPY_CHANGES || chosen.type == OperationType.RENAME || chosen.type == OperationType.EXTRACT_ARCHIVE) {
             sources = sources.take(1).map { it.copy(matching = false) }
         }
     }
     val type = action.type
+    val copyChanges = action == ProcedureAction.COPY_CHANGES
     val stopped = action == ProcedureAction.STOP
-    val needsSources = !stopped && type != OperationType.CREATE_FOLDER
-    val singleSource = type == OperationType.RENAME || type == OperationType.EXTRACT_ARCHIVE
-    val needsDestination = !stopped && type !in listOf(OperationType.DELETE, OperationType.RENAME)
+    val tagChange = action.tagChange
+    val needsSources = !stopped && type != OperationType.CREATE_FOLDER && (tagChange == null || tagCopyStep.isEmpty())
+    val singleSource = copyChanges || type == OperationType.RENAME || type == OperationType.EXTRACT_ARCHIVE
+    val needsDestination = type != null && type !in listOf(OperationType.DELETE, OperationType.RENAME)
     val needsName = type in listOf(OperationType.RENAME, OperationType.CREATE_FOLDER, OperationType.CREATE_ARCHIVE)
     if (stopped) {
         Text("End the run here. Earlier errors stay in the report.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (tagChange != null) {
+        OutlinedTextField(tag, { tag = it }, label = { Text("Tag") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("procedure-action-tag"))
+        val earlierCopies = preceding.filter { it.isCopyAction }
+        if (earlierCopies.isNotEmpty()) {
+            ProcedureChoice("Use items from", tagCopyStep, listOf("") + earlierCopies.map { it.id }, { stepId ->
+                if (stepId.isEmpty()) "Selected sources" else {
+                    val stepIndex = preceding.indexOfFirst { it.id == stepId }
+                    preceding.getOrNull(stepIndex)?.let { "Step ${stepIndex + 1} · ${stepTitle(it)}" } ?: "Copy step unavailable"
+                }
+            }) { tagCopyStep = it }
+            if (tagCopyStep.isNotEmpty()) {
+                ProcedureChoice("Items", tagTarget, ProcedureTagTarget.entries, ::tagTargetLabel) { tagTarget = it }
+            }
+        }
     }
     if (needsSources) {
         ProcedureLocationGroup("From", destination = false) {
@@ -438,6 +478,10 @@ private fun ProcedureStepEditor(
                             sources = sources.toMutableList().also { it[sourceIndex] = source.copy(recursive = value) }
                         }
                     }
+                    if (!copyChanges) OutlinedTextField(source.tag,
+                        { value -> sources = sources.toMutableList().also { it[sourceIndex] = source.copy(tag = value) } },
+                        label = { Text("Tag filter (optional)") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("procedure-source-tag-$sourceIndex"))
                 }
             }
             if (!singleSource) TextButton(onClick = { sources = sources + ProcedureSourceInput() }) {
@@ -445,7 +489,7 @@ private fun ProcedureStepEditor(
                 Spacer(Modifier.width(8.dp))
                 Text("Add source")
             }
-            SwitchRow("Ignore missing sources", ignoreMissingSources) { ignoreMissingSources = it }
+            if (!copyChanges) SwitchRow("Ignore missing sources", ignoreMissingSources) { ignoreMissingSources = it }
         }
     }
     if (needsDestination) {
@@ -453,9 +497,15 @@ private fun ProcedureStepEditor(
             ProcedureLocationCard {
                 ProcedurePlaceField("Destination", destination, procedures,
                     onChange = { destination = it }, onBrowse = { browsing = -1 })
-                SwitchRow("Create missing folders", createDestination) { createDestination = it }
+                if (!copyChanges) SwitchRow("Create missing folders", createDestination) { createDestination = it }
             }
         }
+    }
+    if (copyChanges) {
+        OutlinedTextField(exclusions, { exclusions = it }, label = { Text("Exclusions (optional)") },
+            supportingText = { Text("One relative path or pattern per line. * and ? match within a name.") },
+            modifier = Modifier.fillMaxWidth().testTag("procedure-copy-exclusions"), maxLines = 5)
+        SwitchRow("Verify SHA-256 for all files", verifyContents) { verifyContents = it }
     }
     if (needsName || type == OperationType.EXTRACT_ARCHIVE) {
         Spacer(Modifier.height(12.dp))
@@ -467,7 +517,7 @@ private fun ProcedureStepEditor(
         if (format.compressible) ProcedureChoice("Compression", compression, CompressionPreset.entries.map { it.level },
             { level -> CompressionPreset.entries.firstOrNull { it.level == level }?.label ?: level.toString() }) { compression = it }
     }
-    if (!stopped && type != OperationType.DELETE) {
+    if (type != null && type != OperationType.DELETE && !copyChanges) {
         Spacer(Modifier.height(8.dp))
         ProcedureChoice("If a name exists", conflict,
             listOf(ConflictPolicy.ASK, ConflictPolicy.SKIP, ConflictPolicy.KEEP_BOTH, ConflictPolicy.REPLACE), ::conflictLabel) { conflict = it }
@@ -501,7 +551,7 @@ private fun ProcedureStepEditor(
     }
     failure?.let { ProcedureFailure(it) }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(enabled = !busy && (!needsName || name.isNotEmpty()), onClick = {
+        Button(enabled = !busy && (!needsName || name.isNotEmpty()) && (tagChange == null || tag.isNotBlank()), onClick = {
             busy = true; failure = null
             scope.launch {
                 try {
@@ -510,20 +560,23 @@ private fun ProcedureStepEditor(
                         type = type ?: OperationType.COPY,
                         control = if (stopped) ProcedureControl.STOP else null,
                         sources = if (!needsSources) emptyList() else sources.map { source ->
-                            ProcedureSource(procedures.resolve(source.place, allowMissing = ignoreMissingSources),
+                            ProcedureSource(procedures.resolve(source.place, allowMissing = !copyChanges && ignoreMissingSources),
                                 if (source.matching && !singleSource) source.pattern else null,
-                                source.recursive && !singleSource, source.kind)
+                                source.recursive && !singleSource, source.kind, source.tag.takeIf { !copyChanges && it.isNotEmpty() })
                         },
-                        ignoreMissingSources = needsSources && ignoreMissingSources,
-                        destination = if (needsDestination) procedures.resolve(destination, createDestination) else null,
-                        createDestination = needsDestination && createDestination,
+                        ignoreMissingSources = needsSources && !copyChanges && ignoreMissingSources,
+                        destination = if (needsDestination) procedures.resolve(destination, !copyChanges && createDestination) else null,
+                        createDestination = needsDestination && !copyChanges && createDestination,
                         name = if (needsName || type == OperationType.EXTRACT_ARCHIVE) name.takeIf { it.isNotEmpty() } else null,
-                        conflictPolicy = if (stopped) ConflictPolicy.ASK else conflict,
+                        conflictPolicy = if (type == null || copyChanges) ConflictPolicy.ASK else conflict,
                         archive = if (type == OperationType.CREATE_ARCHIVE) ArchiveSpec(format = format, level = compression) else null,
                         keepVersions = !stopped && type in listOf(OperationType.DELETE, OperationType.MOVE, OperationType.RENAME) && keepVersions,
                         conditions = conditions, conditionMatch = conditionMatch,
                         onFailure = if (stopped) ProcedureFailurePolicy.STOP else onFailure,
+                        tagAction = tagChange?.let { ProcedureTagAction(it, tag, tagCopyStep.takeIf(String::isNotEmpty), tagTarget) },
+                        copyChanges = if (copyChanges) ProcedureCopyChanges(exclusions.lines().filter(String::isNotEmpty), verifyContents) else null,
                     )
+                    require(!usedByTagAction || step.isCopyAction) { "A tag action uses this Copy step" }
                     validateProcedureSteps(preceding + step)
                     onSave(step)
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -777,11 +830,14 @@ private fun ProcedureStepSummary(step: ProcedureStep, procedures: Procedures) {
     val summary by produceState("", step, procedures) {
         val source = step.sources.take(2).map { selected ->
             val place = procedures.label(selected.location)
-            selected.pattern?.let { "$it in $place" } ?: place
+            val match = selected.pattern?.let { "$it in $place" } ?: place
+            selected.tag?.let { "$match · Tagged $it" } ?: match
         }.joinToString("\n") + if (step.sources.size > 2) "\n+${step.sources.size - 2} sources" else ""
         val destination = step.destination?.let { procedures.label(it) }
+        val tagAction = step.tagAction
         value = when {
             step.control == ProcedureControl.STOP -> "Ends this run"
+            tagAction != null -> listOf(tagAction.tag, source).filter { it.isNotEmpty() }.joinToString("\n")
             step.type == OperationType.CREATE_FOLDER -> "$destination → ${step.name}"
             step.type == OperationType.RENAME -> "$source → ${step.name}"
             destination != null -> "$source → $destination" + (step.name?.let { "/$it" } ?: "")
@@ -796,8 +852,14 @@ private fun ProcedureStepSummary(step: ProcedureStep, procedures: Procedures) {
 }
 
 internal fun stepTitle(step: ProcedureStep): String {
-    val action = if (step.control == ProcedureControl.STOP) "Stop procedure" else operationLabel(step.type)
+    val action = if (step.control == ProcedureControl.STOP) "Stop procedure"
+        else if (step.copyChanges != null) "Copy changes" else step.tagAction?.change?.label ?: operationLabel(step.type)
     return if (step.label.isEmpty()) action else "${step.label} · $action"
+}
+
+private fun tagTargetLabel(target: ProcedureTagTarget): String = when (target) {
+    ProcedureTagTarget.ORIGINALS -> "Successfully copied originals"
+    ProcedureTagTarget.COPIES -> "Successful copies"
 }
 
 internal fun conditionSummary(step: ProcedureStep, steps: List<ProcedureStep>): String = "When " +

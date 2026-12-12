@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
@@ -16,6 +18,7 @@ import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.ArchiveOptions
+import com.lunaexplorer.app.model.ExtractPlan
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -63,8 +66,8 @@ class ArchiveDialogsUiTest {
         var here: Boolean? = null
         compose.setContent {
             MaterialTheme {
-                ExtractDialog(archive, onDismiss = {}) { folder, typed, inPlace, _, _ ->
-                    into = folder; password = typed; here = inPlace
+                ExtractDialog(archive, onDismiss = {}) { plan, inPlace ->
+                    into = plan.intoFolder; password = plan.password; here = inPlace
                 }
             }
         }
@@ -87,7 +90,7 @@ class ArchiveDialogsUiTest {
         var here: Boolean? = null
         compose.setContent {
             MaterialTheme {
-                ExtractDialog(archive, onDismiss = {}) { folder, _, inPlace, _, _ -> into = folder; here = inPlace }
+                ExtractDialog(archive, onDismiss = {}) { plan, inPlace -> into = plan.intoFolder; here = inPlace }
             }
         }
         compose.onNodeWithText("Choose folder").performClick()
@@ -101,7 +104,7 @@ class ArchiveDialogsUiTest {
         var password: String? = null
         compose.setContent {
             MaterialTheme {
-                ExtractDialog(archive, onDismiss = {}) { _, typed, _, _, _ -> password = typed }
+                ExtractDialog(archive, onDismiss = {}) { plan, _ -> password = plan.password }
             }
         }
         compose.onNodeWithText("Password").assertDoesNotExist()
@@ -138,9 +141,10 @@ class ArchiveDialogsUiTest {
         var here: Boolean? = null
         compose.setContent {
             MaterialTheme {
-                ExtractDialog(archive, onDismiss = {}) { _, _, inPlace, delete, _ ->
+                ExtractDialog(archive, onDismiss = {}, overwriteByDefault = true) { plan, inPlace ->
                     here = inPlace
-                    deleteAfter = delete
+                    deleteAfter = plan.deleteAfter
+                    assertEquals(false, plan.overwriteSource)
                 }
             }
         }
@@ -148,12 +152,43 @@ class ArchiveDialogsUiTest {
         compose.onNodeWithText("Extract here").performClick()
         assertEquals(false, deleteAfter)
         compose.onNodeWithText("Delete archive after extraction").performScrollTo().performClick()
+        compose.onNodeWithText("Overwrite then delete").assertDoesNotExist()
         compose.onNodeWithText("Choose folder").performClick()
         assertEquals(true, deleteAfter)
         assertEquals(false, here)
         compose.onNodeWithText("Extract here").performClick()
         assertEquals(true, deleteAfter)
         assertEquals(true, here)
+    }
+
+    @Test fun `overwrite can be unchecked for an extraction and never runs when the archive is kept`() {
+        val archive = Entry(NodeRef("local", "bundle.zip"), "bundle.zip", directory = false,
+            capabilities = setOf(Capability.READ, Capability.WRITE, Capability.DELETE))
+        var request: ExtractPlan? = null
+        compose.setContent {
+            MaterialTheme {
+                ExtractDialog(archive, onDismiss = {}, canOverwrite = true, overwriteByDefault = true) { plan, _ ->
+                    request = plan
+                }
+            }
+        }
+        val delete = compose.onNodeWithText("Delete archive after extraction")
+        val overwrite = compose.onNodeWithText("Overwrite then delete")
+        overwrite.assertDoesNotExist()
+        delete.performScrollTo().performClick()
+        overwrite.performScrollTo().assertIsOn()
+        compose.onNodeWithText("Choose folder").performClick()
+        assertEquals(true, request?.overwriteSource)
+        overwrite.performClick().assertIsOff()
+        compose.onNodeWithText("Extract here").performClick()
+        assertEquals(false, request?.overwriteSource)
+        assertEquals(true, request?.deleteAfter)
+        overwrite.performClick()
+        delete.performScrollTo().performClick()
+        overwrite.assertDoesNotExist()
+        compose.onNodeWithText("Extract here").performClick()
+        assertEquals(false, request?.deleteAfter)
+        assertEquals(false, request?.overwriteSource)
     }
 
     @Test fun `keep both follows either extraction destination`() {
@@ -164,10 +199,10 @@ class ArchiveDialogsUiTest {
         var into: String? = "unset"
         compose.setContent {
             MaterialTheme {
-                ExtractDialog(archive, onDismiss = {}) { folder, _, inPlace, _, keep ->
-                    into = folder
+                ExtractDialog(archive, onDismiss = {}) { plan, inPlace ->
+                    into = plan.intoFolder
                     here = inPlace
-                    keepBoth = keep
+                    keepBoth = plan.keepBoth
                 }
             }
         }

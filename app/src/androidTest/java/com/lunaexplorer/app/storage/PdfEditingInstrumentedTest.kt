@@ -11,7 +11,13 @@ import com.artifex.mupdf.fitz.Document
 import com.artifex.mupdf.fitz.PDFAnnotation
 import com.artifex.mupdf.fitz.PDFDocument
 import com.artifex.mupdf.fitz.Rect
+import com.lunaexplorer.app.storage.pdfworker.PDF_MERGER
+import com.lunaexplorer.app.storage.pdfworker.WorkerPdfEditReader
+import com.lunaexplorer.app.storage.pdfworker.WorkerPdfMerger
+import com.lunaexplorer.app.storage.pdfworker.openPdfWorker
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -299,12 +305,18 @@ class PdfEditingInstrumentedTest {
 
     @Test fun fillsAnAcroFormAndKeepsTheFieldEditable() = withFiles { source, edited ->
         writeForm(source)
-        val field = PdfEditFile(open(source)).use { document ->
-            document.info.pages.single().fields.single()
+        runBlocking(Dispatchers.IO) {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            WorkerPdfEditReader.open(context, open(source), null).use { document ->
+                val field = document.info.pages.single().fields.single()
+                assertEquals(PdfEditFieldKind.TEXT, field.kind)
+                assertEquals("Original", field.value)
+                val plan = PdfEditPlan(listOf(PdfEditPage(0)), fields = mapOf(field.key to "Updated"))
+                ParcelFileDescriptor.open(edited, ParcelFileDescriptor.MODE_READ_WRITE).use { output ->
+                    document.writeTo(PdfEditOutput(output), plan) {}
+                }
+            }
         }
-        assertEquals(PdfEditFieldKind.TEXT, field.kind)
-        assertEquals("Original", field.value)
-        rewrite(source, edited, PdfEditPlan(listOf(PdfEditPage(0)), fields = mapOf(field.key to "Updated")))
 
         PdfEditFile(open(edited)).use { document ->
             val filled = document.info.pages.single().fields.single()
@@ -363,11 +375,14 @@ class PdfEditingInstrumentedTest {
             val firstOriginal = first.readBytes()
             val secondOriginal = second.readBytes()
 
-            ParcelFileDescriptor.open(merged, ParcelFileDescriptor.MODE_READ_WRITE).use { target ->
-                PdfMergeWriter {}.use { writer ->
-                    writer.append(open(second))
-                    writer.append(open(first))
-                    writer.writeTo(PdfEditOutput(target))
+            runBlocking(Dispatchers.IO) {
+                val context = ApplicationProvider.getApplicationContext<Context>()
+                ParcelFileDescriptor.open(merged, ParcelFileDescriptor.MODE_READ_WRITE).use { target ->
+                    WorkerPdfMerger(openPdfWorker(context, PDF_MERGER)).use { writer ->
+                        writer.append(open(second)) {}
+                        writer.append(open(first)) {}
+                        writer.writeTo(PdfEditOutput(target)) {}
+                    }
                 }
             }
 

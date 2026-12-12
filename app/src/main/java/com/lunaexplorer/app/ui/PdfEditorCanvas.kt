@@ -48,7 +48,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.storage.PdfEditAnnotation
 import com.lunaexplorer.app.storage.PdfEditBounds
-import com.lunaexplorer.app.storage.PdfEditFile
+import com.lunaexplorer.app.storage.PdfEditReader
 import com.lunaexplorer.app.storage.PdfEditField
 import com.lunaexplorer.app.storage.PdfEditItemKey
 import com.lunaexplorer.app.storage.PdfEditKind
@@ -142,7 +142,7 @@ private class PdfMarkupSession {
     }
 }
 
-internal fun pdfEditorPageSize(file: PdfEditFile, page: PdfEditPage): IntSize {
+internal fun pdfEditorPageSize(file: PdfEditReader, page: PdfEditPage): IntSize {
     val info = file.editPageInfo(page)
     return if (page.quarterTurns % 2 == 0) IntSize(info.width.roundToInt().coerceAtLeast(1), info.height.roundToInt().coerceAtLeast(1))
     else IntSize(info.height.roundToInt().coerceAtLeast(1), info.width.roundToInt().coerceAtLeast(1))
@@ -154,7 +154,7 @@ internal val blankPdfPagePreview by lazy {
 
 @Composable
 internal fun PdfEditorPreview(
-    file: PdfEditFile,
+    file: PdfEditReader,
     page: PdfEditPage,
     number: Int,
     viewport: PdfViewportState,
@@ -311,7 +311,7 @@ private fun pdfDetailRequest(bounds: Rect, viewport: IntSize, zoom: Float, turns
 
 @Composable
 internal fun PdfPageThumbnail(
-    file: PdfEditFile,
+    file: PdfEditReader,
     page: PdfEditPage,
     number: Int,
     modifier: Modifier = Modifier,

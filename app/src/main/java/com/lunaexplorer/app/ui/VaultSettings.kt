@@ -78,6 +78,10 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
     SettingsLink("Credential vault", "Local vault passwords, WebDAV logins and S3 credentials") {
         navigate(SettingsLocation(SettingsPage.CREDENTIALS))
     }
+    SettingsSectionHeading("Imports")
+    SwitchRow("Move by default when importing", preferences.moveOnVaultImport) {
+        onChange(preferences.copy(moveOnVaultImport = it))
+    }
     SettingsSectionHeading("Previews")
     val vaultLimit = preferences.vaultThumbnailsMaxMb
     SwitchRow("Vault thumbnails", vaultLimit > 0) {

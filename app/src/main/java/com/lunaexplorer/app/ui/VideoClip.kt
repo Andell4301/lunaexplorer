@@ -68,7 +68,7 @@ internal data class VideoClipRequest(
     }
 }
 
-internal enum class VideoClipPhase { READING_SUBTITLES, RENDERING }
+internal enum class VideoClipPhase { CHECKING_ORIGINAL, READING_SUBTITLES, RENDERING }
 
 internal data class VideoClipProgress(val phase: VideoClipPhase, val percent: Int? = null)
 

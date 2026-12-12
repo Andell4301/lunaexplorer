@@ -31,7 +31,7 @@ internal fun ChecksumManifestSave(entries: List<Entry>, base: NodeRef, destinati
     val state by viewModel.state.collectAsState()
     SaveToFolderDialog(viewModel, "checksums.sha256", state.preferences.showHidden, state.session.skipVaultTransferWarning,
         onDismiss = onDismiss, failureMessage = "Could not create the checksum manifest",
-        sourceVault = base.provider.takeIf { base.isVaultEntry }, initialDestination = destination) { folder, name, confirmed ->
+        sourceVault = base.provider.takeIf { base.isVaultEntry }, initialDestination = destination, sourceFolder = base) { folder, name, confirmed ->
         viewModel.files.saveChecksumManifest(entries, base, folder, name, confirmed)
     }
 }

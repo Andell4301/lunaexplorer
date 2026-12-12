@@ -31,6 +31,7 @@ import com.lunaexplorer.app.model.PdfDirection
 import com.lunaexplorer.app.model.PdfPageLayout
 import com.lunaexplorer.app.storage.DocumentResourceResult
 import com.lunaexplorer.app.storage.ReadingDocument
+import com.lunaexplorer.core.RichTextFormat
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
@@ -50,6 +51,70 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ReadingLayoutInstrumentedTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun markdownRendersGfmOffline() = withoutRemoteRequests { origin ->
+        val bytes = """
+            # Markdown sample
+
+            | Language | Greeting |
+            | -------- | -------- |
+            | English  | Hello    |
+
+            **Styled** text.
+
+            ![External]($origin/picture.png)
+        """.trimIndent().toByteArray()
+        ReadingLayout.open(bytes, "text/markdown", 360, 640, 100) {}.use { layout ->
+            val frame = layout.readPage(0, 360)
+            try {
+                assertTrue(frame.text.contains("Markdown sample"))
+                assertTrue(frame.text.contains("Language"))
+                assertTrue(frame.text.contains("Styled text."))
+                assertFalse(frame.text.contains("# Markdown sample"))
+                assertFalse(frame.text.contains("**Styled**"))
+            } finally {
+                frame.bitmap.recycle()
+            }
+        }
+    }
+
+    @Test fun wideMarkdownTableRendersItsRightmostCells() {
+        val bytes = """
+            | Material scope | Pairs | Median absolute difference | Within 3 percentage points | Median local runs |
+            |---|---:|---:|---:|---:|
+            | Main free quests, including Ordeal Call | 561 | 0.24 pp | 95.9% | 2,782 |
+        """.trimIndent().toByteArray()
+        ReadingLayout.open(bytes, "text/markdown", 300, 640, 100) {}.use { layout ->
+            val frame = layout.readPage(0, 300)
+            try {
+                assertTrue(frame.bitmap.width > 300)
+                assertTrue(frame.text.contains("runs"))
+                assertTrue(frame.text.contains("2,782"))
+                assertTrue((300 until frame.bitmap.width).any { x ->
+                    (0 until frame.bitmap.height).any { y ->
+                        val pixel = frame.bitmap.getPixel(x, y)
+                        Color.alpha(pixel) > 128 && Color.red(pixel) < 128 && Color.green(pixel) < 128 && Color.blue(pixel) < 128
+                    }
+                })
+            } finally {
+                frame.bitmap.recycle()
+            }
+        }
+    }
+
+    @Test fun richTextDocumentRendersConvertedTextAndColor() {
+        val bytes = RichTextFormat.toHtml(
+            """{\rtf1\ansi{\colortbl;\red17\green85\blue221;}\cf1\fs48 RTF sample\par}""".toByteArray())
+        ReadingLayout.open(bytes, "text/html", 360, 640, 100) {}.use { layout ->
+            val frame = layout.readPage(0, 360)
+            try {
+                assertTrue(frame.text.contains("RTF sample"))
+                assertTrue(frame.bitmap.containsColor(0xff1155dd.toInt()))
+            } finally {
+                frame.bitmap.recycle()
+            }
+        }
+    }
 
     @Test fun epubLoadsExternalContentOnlyAfterApprovalForThisOpening() {
         val css = "https://styles.example/reading.css"

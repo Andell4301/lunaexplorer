@@ -141,23 +141,23 @@ interface LocalPathComparison {
 fun ProviderRegistry.protectVaultBacking(ref: NodeRef, includesChildren: Boolean = false) {
     val volumes = vaultBackingPaths()
     if (volumes.isEmpty()) return
-    val storage = provider(ref)
-    val local = when (storage) {
-        is PathAddressable -> storage.shownPathOf(ref)?.let { java.io.File(it) }
-        is LocalPathComparison -> storage.localPathForComparison(ref)
-        else -> null
-    } ?: return
-    val path = local.canonicalFile.toPath()
+    val path = provider(ref).localComparisonPath(ref) ?: return
     for (volume in volumes) {
         val backing = volume.canonicalFile.toPath()
-        if (backing.containsVaultPath(path) || (includesChildren && path.containsVaultPath(backing))) {
+        if (backing.containsLocalPath(path) || (includesChildren && path.containsLocalPath(backing))) {
             throw StorageException(StorageError.UNSUPPORTED, "Close the vault before operating on its encrypted storage")
         }
     }
 }
 
+internal fun StorageProvider.localComparisonPath(ref: NodeRef): Path? = when (this) {
+    is PathAddressable -> shownPathOf(ref)?.let { java.io.File(it) }
+    is LocalPathComparison -> localPathForComparison(ref)
+    else -> null
+}?.canonicalFile?.toPath()
+
 // Case-folded volumes and alternate mount points can keep different canonical names for the same directory.
-private fun Path.containsVaultPath(candidate: Path): Boolean {
+internal fun Path.containsLocalPath(candidate: Path): Boolean {
     if (candidate.startsWith(this)) return true
     val key = try { Files.readAttributes(this, BasicFileAttributes::class.java).fileKey() } catch (_: IOException) { return false }
     var ancestor: Path? = candidate
@@ -166,7 +166,7 @@ private fun Path.containsVaultPath(candidate: Path): Boolean {
             val other = Files.readAttributes(ancestor, BasicFileAttributes::class.java).fileKey()
             if (if (key != null && other != null) key == other else Files.isSameFile(this, ancestor)) return true
         } catch (_: IOException) {
-            // A new destination can still have an existing parent inside the vault.
+            // A missing destination can still have an existing parent.
         }
         ancestor = ancestor.parent
     }
@@ -337,7 +337,7 @@ class ProviderRegistry(providers: List<StorageProvider>) {
         val path = backing.canonicalFile.toPath()
         check(vaultBackingPaths().none {
             val other = it.canonicalFile.toPath()
-            path.containsVaultPath(other) || other.containsVaultPath(path)
+            path.containsLocalPath(other) || other.containsLocalPath(path)
         }) { "This folder overlaps an open vault" }
         reservedBackings.add(backing)
         Unit

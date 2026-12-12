@@ -154,6 +154,20 @@ class ArchiveMemberEditTest {
             provider.stat(top.ref)
         }
 
+    @Test fun `a folder selected inside a zip offers merge and preserves unrelated destination files`() {
+        val root = open("bundle.zip", zip("photos/new.jpg" to "new"))
+        val destination = provider.folder(provider.root, "photos")
+        val existing = provider.file(destination, "old.jpg", "old")
+        val selected = refIn(root, "photos")
+        val waiting = run(OperationType.COPY, listOf(selected), provider.root).outcomes.single()
+        assertEquals(ItemStatus.CONFLICT, waiting.status)
+        assertTrue(waiting.sourceDirectory)
+        assertEquals("photos", waiting.conflictName)
+        assertTrue(run(OperationType.COPY, listOf(selected), provider.root, ConflictPolicy.MERGE).successful)
+        assertEquals("new", provider.text(requireNotNull(provider.childRef(destination, "new.jpg"))))
+        assertEquals("old", provider.text(existing))
+    }
+
     @Test fun `a zip on writable storage offers rename and delete on members and create on its root`() {
         val root = open("bundle.zip", zip("one.txt" to "first", "two.txt" to "second"))
         val member = members(root).first { it.name == "one.txt" }

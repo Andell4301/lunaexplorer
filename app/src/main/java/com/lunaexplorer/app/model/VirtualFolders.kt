@@ -81,6 +81,11 @@ sealed interface VirtualFolderRule {
     @SerialName("predicate")
     data class Predicate(val field: VirtualRuleField, val operator: VirtualRuleOperator, val value: String) : VirtualFolderRule
 
+    fun usesTags(): Boolean = when (this) {
+        is Group -> rules.any(VirtualFolderRule::usesTags)
+        is Predicate -> field == VirtualRuleField.TAG
+    }
+
     fun validate(depth: Int = 0) {
         require(depth <= 12) { "Too many nested rules" }
         when (this) {
@@ -111,10 +116,10 @@ enum class VirtualRuleMode(val label: String) { ALL("All"), ANY("Any"), NONE("No
 enum class VirtualRuleField(val label: String) {
     NAME("Name"), EXTENSION("Extension"), MIME_TYPE("File type"), KIND("Kind"), SIZE("Size"),
     MODIFIED("Modified"), WIDTH("Width"), HEIGHT("Height"), DURATION("Duration"),
-    CAPTURED("Captured"), CONTENT("Contents");
+    CAPTURED("Captured"), CONTENT("Contents"), TAG("Tag");
 
     val operators: List<VirtualRuleOperator> get() = when (this) {
-        KIND -> listOf(VirtualRuleOperator.EQUALS)
+        KIND, TAG -> listOf(VirtualRuleOperator.EQUALS)
         MODIFIED, CAPTURED -> listOf(VirtualRuleOperator.WITHIN_DAYS, VirtualRuleOperator.OLDER_THAN_DAYS)
         SIZE, WIDTH, HEIGHT, DURATION -> listOf(VirtualRuleOperator.AT_LEAST, VirtualRuleOperator.AT_MOST, VirtualRuleOperator.EQUALS)
         CONTENT -> listOf(VirtualRuleOperator.CONTAINS)

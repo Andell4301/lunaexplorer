@@ -33,9 +33,52 @@ class B2EngineTest {
     private val device = MemoryStorageProvider("device")
     private val bucket = NodeRef("b2", "cloud:media:")
 
-    private fun engine(source: StorageProvider = device) = OperationEngine(ProviderRegistry(listOf(source, b2)))
+    private fun engine(source: StorageProvider = device) = OperationEngine(ProviderRegistry(listOf(source, b2, b2.versionFiles)))
 
     private fun stored(): Map<String, Int> = backend.buckets.getValue("media").mapValues { it.value.size }.filterValues { it > 0 }
+
+    @Test fun `an older version downloads by id and restores as the newest version`() = runBlocking {
+        backend.put("media", "report.txt", "first")
+        backend.put("media", "report.txt", "second")
+        val history = b2.versionHistory(NodeRef("b2", "cloud:media:report.txt"))
+        val older = history.versions.single { !it.current }
+        val download = engine().run(OperationRequest(type = OperationType.COPY,
+            sources = listOf(older.entry.ref), destination = device.root))
+        assertTrue(download.successful)
+        assertEquals("first", device.text(download.outcomes.single().destination!!))
+
+        val restore = engine().run(b2.restoreVersion(history, older))
+        assertTrue(restore.outcomes.joinToString { it.message.orEmpty() }, restore.successful)
+        assertEquals(listOf("first", "second", "first"),
+            backend.versionsOf("media", "report.txt").map { it.bytes.decodeToString() })
+    }
+
+    @Test fun `restoring a hidden version can recreate its folders`() = runBlocking {
+        backend.put("media", "archive/2024/report.txt", "archived")
+        backend.bucket("media").hide("archive/2024/report.txt")
+        val file = b2.hiddenVersionFiles(bucket, null).files.single()
+        assertEquals("archive/2024/report.txt", file.relativePath)
+        val history = b2.versionHistory(file.ref)
+
+        assertTrue(engine().run(b2.restoreVersion(history, history.versions.single())).successful)
+        assertEquals("archived", backend.text("media", "archive/2024/report.txt"))
+        assertEquals(listOf(false, true, false), backend.versionsOf("media", "archive/2024/report.txt").map { it.hidden })
+    }
+
+    @Test fun `a newer published version or an expired source stops restoration`() = runBlocking {
+        backend.put("media", "report.txt", "first")
+        backend.put("media", "report.txt", "second")
+        val history = b2.versionHistory(NodeRef("b2", "cloud:media:report.txt"))
+        val older = history.versions.single { !it.current }
+        backend.put("media", "report.txt", "third")
+        assertFalse(engine().run(b2.restoreVersion(history, older)).successful)
+        assertEquals("third", backend.text("media", "report.txt"))
+
+        val refreshed = b2.versionHistory(history.file)
+        backend.bucket("media").delete(B2Version("report.txt", older.entry.version!!))
+        assertFalse(engine().run(b2.restoreVersion(refreshed, older)).successful)
+        assertEquals("third", backend.text("media", "report.txt"))
+    }
 
     @Test fun `a folder copied in arrives whole, under its own name and nothing else`() = runBlocking {
         val album = device.folder(device.root, "album")

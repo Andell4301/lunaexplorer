@@ -1,5 +1,7 @@
 package com.lunaexplorer.app.ui
 
+import android.app.Activity
+import android.app.PictureInPictureParams
 import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.compose.material3.MaterialTheme
@@ -10,15 +12,22 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.lunaexplorer.app.AppScreenLock
+import com.lunaexplorer.app.AppScreenLockGrace
+import com.lunaexplorer.app.AppScreenLockSettings
+import com.lunaexplorer.app.AppUnlockActivity
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.VideoExitBehavior
 import com.lunaexplorer.app.playback.BackgroundPlayback
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.StorageProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Before
@@ -26,13 +35,16 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.channels.SeekableByteChannel
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class)
@@ -107,9 +119,184 @@ class MediaViewerPipTest {
         compose.onNodeWithContentDescription("Background play").assertExists()
     }
 
-    @Test fun `no button where the device does not support it`() {
+    @Test fun `locking keeps the video background session until permission is withdrawn`() {
+        checkLockedSession(clip())
+    }
+
+    @Test fun `expanding before resume keeps playback through the unlock screen`() {
+        expandLockedVideo(resumeFirst = false, timeoutSeconds = 0)
+    }
+
+    @Test fun `expanding after resume during the grace period keeps playback`() {
+        expandLockedVideo(resumeFirst = true, timeoutSeconds = 60)
+    }
+
+    @Test fun `leaving the unlock screen after expanding PiP stops playback without a background session`() {
+        expandLockedVideo(resumeFirst = true, timeoutSeconds = 0, leaveUnlock = true)
+    }
+
+    @Test fun `a video paused in PiP stays paused after unlocking`() {
+        expandLockedVideo(resumeFirst = false, timeoutSeconds = 0, pauseInPip = true)
+    }
+
+    private fun expandLockedVideo(resumeFirst: Boolean, timeoutSeconds: Int, leaveUnlock: Boolean = false,
+        pauseInPip: Boolean = false) {
+        val entry = clip()
+        val providers = harness.graph.providers
+        val original = providers.provider(entry.ref)
+        val read = CompletableDeferred<Unit>()
+        // Hold the player in buffering so playback cannot end during the transition.
+        providers.register(object : StorageProvider by original {
+            override suspend fun openChannel(ref: NodeRef): SeekableByteChannel? {
+                read.await()
+                return original.openChannel(ref)
+            }
+        })
+        val controller = Robolectric.buildActivity(FragmentActivity::class.java).create()
+        val activity = controller.get()
+        val overview = VaultOverview(activity)
+        val pip = object : ActivityPictureInPicture(activity) {
+            var playing = false
+            lateinit var action: (PipAction) -> Unit
+            override val supported get() = true
+            override fun setParams(params: PictureInPictureParams) = Unit
+            override fun arm(request: PipRequest?, onAction: (PipAction) -> Unit, onClosed: () -> Unit) {
+                playing = request?.playing == true
+                action = onAction
+                super.arm(request, onAction, onClosed)
+            }
+        }
+        val lock = AppScreenLock(activity, overview, AppScreenLockGrace())
+        val vm = harness.viewModel
+        fun unlock() {
+            val prompt = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
+            activity.activityResultRegistry.dispatchResult(prompt.requestCode, Activity.RESULT_OK, null)
+        }
+        try {
+            controller.start().resume()
+            lock.configure(AppScreenLockSettings(enabled = true, timeoutSeconds = timeoutSeconds))
+            unlock()
+            vm.setPreferences(harness.state.preferences.copy(appScreenLock = true, pipWhileAppLocked = true,
+                playbackWhileAppLocked = false))
+            harness.idle()
+            compose.setContent {
+                CompositionLocalProvider(LocalPictureInPicture provides pip, LocalAppScreenLock provides lock,
+                    LocalLifecycleOwner provides activity) {
+                    MaterialTheme { Surface { RichMediaViewer(entry, vm) { } } }
+                }
+            }
+            awaitPlayer(entry)
+            compose.waitUntil(5_000) { pip.playing }
+            activity.onPictureInPictureModeChanged(true, activity.resources.configuration)
+            lock.topResumed(false)
+            controller.pause()
+            compose.waitForIdle()
+            assertTrue("Playing in PiP", pip.playing)
+            if (pauseInPip) {
+                compose.runOnUiThread { pip.action(PipAction.TOGGLE) }
+                compose.waitUntil(5_000) { !pip.playing }
+            }
+            if (resumeFirst) controller.resume()
+            activity.onPictureInPictureModeChanged(false, activity.resources.configuration)
+            compose.waitForIdle()
+            assertFalse(lock.canAccess)
+            assertEquals("Expanding the video", !pauseInPip, pip.playing)
+            if (!resumeFirst) controller.resume()
+            lock.topResumed(true)
+            if (timeoutSeconds == 0) {
+                assertFalse(lock.canAccess)
+                controller.pause()
+                val prompt = Robolectric.buildActivity(AppUnlockActivity::class.java).create().start().resume()
+                controller.stop()
+                try {
+                    if (!leaveUnlock) prompt.get().finish()
+                    prompt.pause().stop()
+                } finally {
+                    prompt.destroy()
+                }
+                controller.restart().start()
+                compose.waitForIdle()
+                assertFalse(lock.canAccess)
+                assertEquals("Returning from the unlock screen", !pauseInPip && !leaveUnlock, pip.playing)
+                unlock()
+                controller.resume()
+            }
+            compose.waitForIdle()
+            assertTrue(lock.canAccess)
+            assertEquals("Back at full size", !pauseInPip && !leaveUnlock, pip.playing)
+            assertNull(BackgroundPlayback.session)
+        } finally {
+            read.complete(Unit)
+            providers.register(original)
+            overview.close()
+            controller.close()
+        }
+    }
+
+    @Test fun `locking keeps the audio background session until permission is withdrawn`() {
+        checkLockedSession(song())
+    }
+
+    private fun checkLockedSession(entry: Entry) {
+        val controller = Robolectric.buildActivity(FragmentActivity::class.java).create()
+        val activity = controller.get()
+        val overview = VaultOverview(activity)
+        val lock = AppScreenLock(activity, overview, AppScreenLockGrace())
+        val pip = FakePip()
+        val vm = harness.viewModel
+        try {
+            controller.start().resume()
+            lock.configure(AppScreenLockSettings(enabled = true))
+            val challenge = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
+            activity.activityResultRegistry.dispatchResult(challenge.requestCode, Activity.RESULT_OK, null)
+            vm.setPreferences(harness.state.preferences.copy(appScreenLock = true, playbackWhileAppLocked = true,
+                pipWhileAppLocked = false, audioBackground = true, videoExitBehavior = VideoExitBehavior.BACKGROUND))
+            harness.idle()
+            compose.setContent {
+                CompositionLocalProvider(LocalPictureInPicture provides pip, LocalAppScreenLock provides lock) {
+                    MaterialTheme { Surface { RichMediaViewer(entry, vm) { } } }
+                }
+            }
+            awaitPlayer(entry)
+            val session = requireNotNull(BackgroundPlayback.session)
+            compose.runOnUiThread { lock.leaving() }
+            compose.waitForIdle()
+            assertFalse(lock.canAccess)
+            assertSame(session, BackgroundPlayback.session)
+            vm.setPreferences(harness.state.preferences.copy(playbackWhileAppLocked = false))
+            harness.idle()
+            compose.waitForIdle()
+            assertNull(BackgroundPlayback.session)
+        } finally {
+            overview.close()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun `a device without picture in picture still shows both video actions`() {
         show(FakePip(supported = false))
-        compose.onAllNodesWithContentDescription("Picture in picture").assertCountEquals(0)
+        compose.onNodeWithContentDescription("Picture in picture").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Background play").assertIsEnabled()
+    }
+
+    @Test fun `app lock allows video actions independently and disarms disabled automatic picture in picture`() {
+        val vm = harness.viewModel
+        val pip = FakePip()
+        vm.setPreferences(harness.state.preferences.copy(appScreenLock = true, playbackWhileAppLocked = false))
+        harness.idle()
+        show(pip)
+        compose.onNodeWithContentDescription("Background play").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Picture in picture").assertIsEnabled()
+        assertTrue(requireNotNull(pip.armed).autoEnter)
+
+        vm.setPreferences(harness.state.preferences.copy(playbackWhileAppLocked = true, pipWhileAppLocked = false))
+        harness.idle()
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Picture in picture").assertIsNotEnabled()
+        assertNull(pip.armed)
+        compose.onNodeWithContentDescription("Background play").assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertTrue(pip.publishedBeforeLeaving)
     }
 
     @Test fun `manual picture in picture remains available with automatic exit off`() {

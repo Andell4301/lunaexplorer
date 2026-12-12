@@ -99,6 +99,16 @@ data class ItemOutcome(
     val conflictName: String? = null,
     val errno: StorageErrno? = null,
     val detail: StorageFailureDetail? = null,
+    val comparedCopy: ComparedCopy? = null,
+    val canMerge: Boolean = true,
+)
+
+@Serializable
+data class ComparedCopy(
+    val path: List<String>,
+    val source: ExpectedOperationSource,
+    val destination: ExpectedOperationSource,
+    val sha256: String,
 )
 
 data class OperationResult(val requestId: String, val outcomes: List<ItemOutcome>) {
@@ -129,6 +139,13 @@ sealed interface OperationEvent {
         val message: String = "",
         val stagingName: String? = null,
     ) : OperationEvent
+    data class SourceChanged(
+        override val requestId: String,
+        val source: NodeRef,
+        val destination: NodeRef? = null,
+        val relativePath: List<String> = emptyList(),
+        val subtree: Boolean = false,
+    ) : OperationEvent
     data class ItemFinished(override val requestId: String, val outcome: ItemOutcome) : OperationEvent
     data class Finished(val result: OperationResult) : OperationEvent {
         override val requestId: String get() = result.requestId
@@ -154,9 +171,10 @@ class OperationEngine(
             throw StorageException(StorageError.PERMISSION, "Vault operation requires confirmation")
         }
         if (request.overwriteSource && request.type != OperationType.DELETE &&
+            !(request.type == OperationType.EXTRACT_ARCHIVE && request.deleteAfterArchive && request.sources.none { it.isVaultEntry }) &&
             !(request.type == OperationType.MOVE && request.destination?.isVaultEntry == true &&
                 request.sources.none { it.isVaultEntry })) {
-            throw StorageException(StorageError.UNSUPPORTED, "Overwrite requires a deletion or a move into a vault")
+            throw StorageException(StorageError.UNSUPPORTED, "Overwrite requires source deletion")
         }
         protectOpenVaults(request)
         val sources = when (request.type) {
@@ -176,7 +194,7 @@ class OperationEngine(
         if (request.type == OperationType.EXTRACT_ARCHIVE && sources.size != 1) {
             throw IllegalArgumentException("Extract accepts exactly one archive")
         }
-        require(request.expectedReplacement == null || request.type == OperationType.COPY && sources.size == 1 &&
+        require(request.expectedReplacement == null || request.type in setOf(OperationType.COPY, OperationType.MOVE) && sources.size == 1 &&
             request.conflictPolicy == ConflictPolicy.REPLACE && request.name != null) { "A guarded replacement requires one file" }
         val expectedSources = request.expectedSources.associateBy { it.ref }
         val folderCopyTargets = request.folderCopyTargets.associateBy { it.source }
@@ -231,6 +249,7 @@ class OperationEngine(
                         ItemOutcome(source, session.published, if (conflict != null) ItemStatus.CONFLICT else ItemStatus.FAILED,
                             failure.message ?: "Storage operation failed", reason, artifacts,
                             sourceDirectory = conflict?.directory == true, conflictName = conflict?.name,
+                            canMerge = conflict?.canMerge != false,
                             errno = (failure as? StorageException)?.errno, detail = failure.storageFailureDetail)
                     }
                     outcomes += outcome
@@ -356,6 +375,8 @@ class OperationEngine(
                 if (relocated != null) {
                     published = relocated.ref
                     journal(JournalPhase.PUBLISHED, relocated.ref, "Moved $finalName within its storage")
+                    emit(OperationEvent.SourceChanged(request.id, ref, relocated.ref,
+                        subtree = original.directory && !original.link))
                     progress(original.name, force = true)
                     return ItemOutcome(ref, relocated.ref, ItemStatus.SUCCESS, "Moved ${original.name}")
                 }
@@ -438,7 +459,10 @@ class OperationEngine(
             progress(original.name, force = true)
             return ItemOutcome(ref, committed.ref, ItemStatus.SUCCESS,
                 "${if (request.type == OperationType.MOVE) "Moved" else "Copied"} ${original.name}",
-                artifacts = retainedByCommit.toList())
+                artifacts = retainedByCommit.toList(), comparedCopy = folderCopy?.let {
+                    ComparedCopy(it.path, ExpectedOperationSource(original), ExpectedOperationSource(committed),
+                        requireNotNull(manifest.single().hash).digest.toHexString())
+                })
         }
 
         private suspend fun resolveFolderCopyParent(root: NodeRef, copy: FolderCopyTarget, create: Boolean): NodeRef {
@@ -525,6 +549,7 @@ class OperationEngine(
             requireCapability(original, Capability.LIST)
             protectOpenVaults(request.copy(destination = destinationRef))
             val destination = target.stat(destinationRef)
+            if (destination.link) throw StorageException(StorageError.UNSUPPORTED, "Cannot merge into a symbolic link")
             requireDirectory(destination)
             requireCapability(destination, Capability.CREATE)
             // Ref equality is not enough: the same directory can be reached under two roots or through a link.
@@ -590,6 +615,7 @@ class OperationEngine(
                 registry.protectVaultBacking(original.ref, includesChildren = true)
                 emptied?.requireMatch(origin.stat(original.ref))
                 removing { origin.delete(original.ref) }
+                emit(OperationEvent.SourceChanged(request.id, original.ref, destination.ref))
             }
             progress(original.name, force = true)
             return ItemOutcome(original.ref, destination.ref, ItemStatus.SUCCESS,
@@ -715,13 +741,24 @@ class OperationEngine(
 
         private suspend fun deleteMovedTree(provider: StorageProvider? = null) {
             val destinations = publishedTree()
+            val originals = if (request.deleteAfterArchive) emptyMap() else manifest.associateBy { it.entry.ref }
+            suspend fun sourceChanged(snapshot: Snapshot) {
+                val destination = if (request.deleteAfterArchive) null else published
+                val path = if (destination == null) emptyList() else generateSequence(snapshot) { step ->
+                    step.sourceParent?.let(originals::getValue)
+                }.takeWhile { it.sourceParent != null }.map { it.entry.name }.toList().asReversed()
+                emit(OperationEvent.SourceChanged(request.id, snapshot.entry.ref, destination, path))
+            }
             // The manifest lists parents before children; reversed, each directory is empty when deleted.
             for (snapshot in manifest.asReversed()) {
                 currentCoroutineContext().ensureActive()
                 val origin = provider ?: registry.provider(snapshot.entry.ref)
                 val current = try { origin.stat(snapshot.entry.ref) } catch (gone: StorageException) {
                     // A prefix folder goes with its last child, which was just removed.
-                    if (snapshot.entry.directory && gone.reason == StorageError.NOT_FOUND) continue
+                    if (snapshot.entry.directory && gone.reason == StorageError.NOT_FOUND) {
+                        sourceChanged(snapshot)
+                        continue
+                    }
                     throw gone
                 }
                 if (!current.directory) {
@@ -747,6 +784,7 @@ class OperationEngine(
                         vault?.acceptsOperations != false
                     }
                 } else origin.delete(current.ref)
+                sourceChanged(snapshot)
                 if (current.ref != source || request.deleteAfterArchive) emit(OperationEvent.ItemFinished(request.id,
                     ItemOutcome(current.ref, if (request.deleteAfterArchive) null else published, ItemStatus.SUCCESS,
                         if (request.deleteAfterArchive) "Removed archived source ${current.name}"
@@ -816,6 +854,7 @@ class OperationEngine(
                     "This storage cannot overwrite files before deleting them")
                 eraser.overwriteAndDelete(entry, null)
             } else provider.delete(ref)
+            if (reportChildren) emit(OperationEvent.SourceChanged(request.id, ref))
         }
 
         suspend fun rename(ref: NodeRef): ItemOutcome {
@@ -851,6 +890,7 @@ class OperationEngine(
                 val renamed = removing { provider.rename(ref, resolved) }
                 published = renamed.ref
                 journal(JournalPhase.PUBLISHED, renamed.ref, "Renamed to $resolved")
+                emit(OperationEvent.SourceChanged(request.id, ref, renamed.ref, subtree = item.directory && !item.link))
                 return ItemOutcome(ref, renamed.ref, ItemStatus.SUCCESS, "Renamed ${item.name} to $resolved")
             }
             journal(JournalPhase.COMMITTING, ref, "Renaming ${item.name} to $name")
@@ -858,6 +898,7 @@ class OperationEngine(
             val renamed = removing { provider.rename(ref, name) }
             published = renamed.ref
             journal(JournalPhase.PUBLISHED, renamed.ref, "Renamed to $name")
+            emit(OperationEvent.SourceChanged(request.id, ref, renamed.ref, subtree = item.directory && !item.link))
             return ItemOutcome(ref, renamed.ref, ItemStatus.SUCCESS, "Renamed ${item.name} to $name")
         }
 
@@ -936,7 +977,6 @@ class OperationEngine(
             return ItemOutcome(null, published, ItemStatus.SUCCESS, "Created $name")
         }
 
-        /** Extracts into the destination, or into a new folder there when the request has a name. */
         suspend fun extractArchive(ref: NodeRef): ItemOutcome {
             val parent = request.destination ?: throw IllegalArgumentException("A destination folder is required")
             if (request.archive?.needsPassword == true && password.isEmpty()) {
@@ -947,14 +987,43 @@ class OperationEngine(
             requireDirectory(folder)
             requireCapability(folder, Capability.CREATE)
             val item = selectedSource(registry.provider(ref), ref)
+            val keepBoth = request.archiveKeepBoth || request.conflictPolicy == ConflictPolicy.KEEP_BOTH
+            val into = request.name?.also(::validateName)
+            val existing = if (into == null || keepBoth) null else target.child(parent, into)
+            if (existing != null) {
+                if (request.conflictPolicy == ConflictPolicy.SKIP) return skipped(ref)
+                if (request.conflictPolicy == ConflictPolicy.ASK) {
+                    if (!existing.directory || existing.link) throw NameConflictException(
+                        "The name $into is in use. Choose keep both, rename or skip.", true, into, canMerge = false)
+                    throw NameConflictException("A folder named $into already exists. Merge replaces matching files.", true, into)
+                }
+                val current = target.stat(existing.ref)
+                if (existing.link || current.link || current.name != into) {
+                    throw StorageException(StorageError.CONFLICT, "The extraction folder changed")
+                }
+                requireDirectory(current)
+                requireCapability(current, Capability.CREATE)
+                registry.protectVaultBacking(current.ref)
+            }
             if (request.deleteAfterArchive) snapshotArchiveSource(item)
-            archives.extract(ref, parent, request.name, password, verify = request.deleteAfterArchive || request.involvesVault,
-                onVerification = { verifyArchiveOutput = it }, sourceDigest = manifest.singleOrNull()?.hash?.digest,
-                keepBoth = request.archiveKeepBoth, onStage = ::archiveStage,
-                checkSource = if (expectedSources.isEmpty()) null else ::checkArchiveSource)
-                .collect { step -> archive(step) }
+            try {
+                archives.extract(ref, existing?.ref ?: parent, into.takeIf { existing == null }, password,
+                    verify = request.deleteAfterArchive || request.involvesVault,
+                    onVerification = { verifyArchiveOutput = it }, sourceDigest = manifest.singleOrNull()?.hash?.digest,
+                    keepBoth = keepBoth, onStage = ::archiveStage, overwriteStage = request.overwriteSource,
+                    checkSource = if (expectedSources.isEmpty()) null else ::checkArchiveSource,
+                    checkZipFolders = into == null && !keepBoth && !mergesDirectories(),
+                    onRetained = { retained, message ->
+                        retainedByCommit += retained
+                        journal(JournalPhase.RETAINED_ARTIFACT, retained, message)
+                    }).collect { step -> archive(step) }
+            } catch (collision: ZipFolderCollision) {
+                if (request.conflictPolicy == ConflictPolicy.SKIP) return skipped(ref)
+                throw NameConflictException("A folder named ${collision.folder} already exists. Merge replaces matching files in all folders.",
+                    true, name = null)
+            }
             removeArchiveSources()
-            return ItemOutcome(ref, published, ItemStatus.SUCCESS, "Extracted ${item.name}")
+            return ItemOutcome(ref, published, ItemStatus.SUCCESS, "Extracted ${item.name}", artifacts = retainedByCommit.toList())
         }
 
         private suspend fun checkArchiveSource(entry: Entry) {
@@ -970,6 +1039,10 @@ class OperationEngine(
             requireCapability(entry, Capability.DELETE)
             if (entry.link) throw StorageException(StorageError.UNSUPPORTED, "Symbolic links cannot be archived and deleted")
             val provider = registry.provider(entry.ref)
+            if (request.overwriteSource) {
+                if (entry.directory) throw StorageException(StorageError.UNSUPPORTED, "Choose an archive file")
+                requireOverwrite(provider, entry)
+            }
             if (entry.directory) {
                 requireCapability(entry, Capability.LIST)
                 val children = mutableListOf<Entry>()
@@ -1059,6 +1132,9 @@ class OperationEngine(
 
         private suspend fun resolveName(provider: StorageProvider, parent: NodeRef, name: String, existing: Entry?, directory: Boolean): String? {
             if (existing == null) return name
+            if (directory && request.conflictPolicy == ConflictPolicy.ASK && (!existing.directory || existing.link)) {
+                throw NameConflictException("The name $name is in use. Choose keep both, rename or skip.", true, name, canMerge = false)
+            }
             return when (request.conflictPolicy) {
                 ConflictPolicy.ASK -> throw NameConflictException(
                     if (directory) "A folder named $name already exists. Choose merge, keep both, rename or skip."
@@ -1090,7 +1166,8 @@ class OperationEngine(
     private class Hash(val size: Long, val digest: ByteArray)
     private data class Snapshot(val entry: Entry, val hash: Hash?, val children: MutableList<NodeRef>?, val sourceParent: NodeRef? = null)
     /** A name collision, which a retry with another [ConflictPolicy] can resolve; other CONFLICT errors cannot. */
-    private class NameConflictException(message: String, val directory: Boolean, val name: String) : Exception(message)
+    private class NameConflictException(message: String, val directory: Boolean, val name: String?,
+        val canMerge: Boolean = true) : Exception(message)
 
     private fun ExpectedOperationSource.requireMatch(entry: Entry) {
         if (!matches(entry)) throw StorageException(StorageError.CONFLICT, "The selected item changed. Refresh and select it again.")
@@ -1129,17 +1206,19 @@ class OperationEngine(
         currentCoroutineContext().ensureActive()
         if (depth > 256 || !seen.add(entry.ref)) throw StorageException(StorageError.UNSUPPORTED, "Cyclic or excessively deep folder tree")
         requireCapability(entry, Capability.DELETE)
-        if (overwrite) {
-            val eraser = provider as? OverwriteDeletion ?: throw StorageException(StorageError.UNSUPPORTED,
-                "This storage cannot overwrite files before deleting them")
-            if (!entry.directory || entry.link) eraser.checkOverwrite(entry)
-        }
+        if (overwrite) requireOverwrite(provider, entry)
         if (entry.directory && !entry.link) {
             requireCapability(entry, Capability.LIST)
             provider.list(entry.ref, complete = true).collect { children ->
                 for (child in children) requireDeletableTree(provider, child, seen, depth + 1, overwrite)
             }
         }
+    }
+
+    private suspend fun requireOverwrite(provider: StorageProvider, entry: Entry) {
+        val eraser = provider as? OverwriteDeletion ?: throw StorageException(StorageError.UNSUPPORTED,
+            "This storage cannot overwrite files before deleting them")
+        if (!entry.directory || entry.link) eraser.checkOverwrite(entry)
     }
 
     private suspend fun checkSpace(provider: StorageProvider, parent: NodeRef, required: Long?) {
@@ -1159,26 +1238,6 @@ class OperationEngine(
             "${entry.name} does not support ${capability.name.lowercase().replace('_', ' ')}")
     }
 
-    private fun requireSafeReplacement(parent: Entry, existing: Entry, sourceDirectory: Boolean) {
-        if (sourceDirectory != existing.directory) throw StorageException(StorageError.UNSUPPORTED,
-            "A file and a folder cannot overwrite each other; choose keep both or skip")
-        if (sourceDirectory) throw StorageException(StorageError.UNSUPPORTED,
-            "Folders are merged rather than replaced; choose merge, keep both, or skip")
-        if (Capability.ATOMIC_REPLACE in parent.capabilities) return
-        if (Capability.REPLACE !in parent.capabilities) {
-            throw StorageException(StorageError.UNSUPPORTED, "This storage cannot overwrite files safely; choose keep both or skip")
-        }
-        // Recoverable replace renames the old target aside and deletes it afterwards; check both before copying.
-        if (Capability.RENAME !in existing.capabilities) {
-            throw StorageException(StorageError.UNSUPPORTED,
-                "This storage cannot move ${existing.name} aside, so it cannot be overwritten; choose keep both or skip")
-        }
-        if (Capability.DELETE !in existing.capabilities) {
-            throw StorageException(StorageError.UNSUPPORTED,
-                "This storage cannot remove the previous ${existing.name}; choose keep both or skip")
-        }
-    }
-
     private fun skipped(ref: NodeRef?) = ItemOutcome(ref, status = ItemStatus.SKIPPED, message = "Skipped existing name")
 
     /** Stream reads and writes can throw raw exceptions that never passed through a provider's error mapping. */
@@ -1196,5 +1255,25 @@ class OperationEngine(
             if (message.contains("ENODEV", true) || message.contains("ENXIO", true)) return StorageError.DISCONNECTED
         }
         return StorageError.IO
+    }
+}
+
+internal fun requireSafeReplacement(parent: Entry, existing: Entry, sourceDirectory: Boolean) {
+    if (sourceDirectory != existing.directory) throw StorageException(StorageError.UNSUPPORTED,
+        "A file and a folder cannot overwrite each other; choose keep both or skip")
+    if (sourceDirectory) throw StorageException(StorageError.UNSUPPORTED,
+        "Folders are merged rather than replaced; choose merge, keep both, or skip")
+    if (Capability.ATOMIC_REPLACE in parent.capabilities) return
+    if (Capability.REPLACE !in parent.capabilities) {
+        throw StorageException(StorageError.UNSUPPORTED, "This storage cannot overwrite files safely; choose keep both or skip")
+    }
+    // Recoverable replace renames the old target aside and deletes it afterwards; check both before copying.
+    if (Capability.RENAME !in existing.capabilities) {
+        throw StorageException(StorageError.UNSUPPORTED,
+            "This storage cannot move ${existing.name} aside, so it cannot be overwritten; choose keep both or skip")
+    }
+    if (Capability.DELETE !in existing.capabilities) {
+        throw StorageException(StorageError.UNSUPPORTED,
+            "This storage cannot remove the previous ${existing.name}; choose keep both or skip")
     }
 }

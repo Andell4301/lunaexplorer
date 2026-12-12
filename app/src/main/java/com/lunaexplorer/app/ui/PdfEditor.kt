@@ -20,7 +20,7 @@ import com.lunaexplorer.app.model.PdfPageLayout
 import com.lunaexplorer.app.storage.PDF_REPLACEMENT_MAX_CHARS
 import com.lunaexplorer.app.storage.PdfEditAnnotation
 import com.lunaexplorer.app.storage.PdfEditBounds
-import com.lunaexplorer.app.storage.PdfEditFile
+import com.lunaexplorer.app.storage.PdfEditReader
 import com.lunaexplorer.app.storage.PdfEditField
 import com.lunaexplorer.app.storage.PdfEditFieldKind
 import com.lunaexplorer.app.storage.PdfEditItemKey
@@ -35,6 +35,7 @@ import com.lunaexplorer.app.storage.pdfFormFieldValues
 import com.lunaexplorer.app.storage.supportsMarkComment
 import com.lunaexplorer.app.storage.updatePdfFormValue
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.ExpectedReplacement
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.Dispatchers
@@ -69,13 +70,13 @@ private data class PdfPendingSave(val request: PdfSaveRequest, val snapshot: Pdf
 @Composable
 internal fun PdfEditor(
     entry: Entry,
-    source: PdfEditFile,
+    source: PdfEditReader,
     initialPage: Int,
     viewModel: BrowserViewModel,
-    canOverwrite: Boolean,
+    replacement: ExpectedReplacement?,
     onSaveCopy: suspend (PdfEditPlan, NodeRef, String, Boolean) -> String,
     onReplace: suspend (PdfEditPlan) -> String,
-    onMakeSearchable: suspend (NodeRef, String, Boolean, (Int, Int) -> Unit) -> String,
+    onMakeSearchable: suspend (NodeRef, String, Boolean, ExpectedReplacement?, (Int, Int) -> Unit) -> String,
     onClose: (reload: Boolean) -> Unit,
 ) {
     val info = source.info
@@ -487,7 +488,7 @@ internal fun PdfEditor(
                             saveMenu = false
                             requestSave(PdfSaveRequest(plan, "$baseName-edited.pdf"))
                         })
-                        if (canOverwrite) DropdownMenuItem(text = { Text("Save to original") },
+                        if (replacement != null) DropdownMenuItem(text = { Text("Save to original") },
                             enabled = plan != history.original, onClick = {
                                 saveMenu = false
                                 requestSave(PdfSaveRequest(plan, entry.name, replace = true))
@@ -662,7 +663,7 @@ internal fun PdfEditor(
                     onChange = { commit(history.current.copy(documentEdits = it)) })
                 PdfWorkspaceTab.OCR -> PdfOcrPanel(entry, source, page.sourceIndex.takeIf { page.blank == null }, pageIndex, plan.pages.size, viewModel,
                     canSaveSearchable = !busy && info.canRedact && plan == history.original, modifier = Modifier.weight(1f),
-                    onNavigate = ::navigate, onSave = onMakeSearchable)
+                    replacement = replacement, onNavigate = ::navigate, onReplaced = { onClose(true) }, onSave = onMakeSearchable)
             }
             if (!fullScreen && draft == null && !signingPad && !placingSignature) {
                 PdfWorkspaceDock(tab, canEditText = info.canRedact, hasForms = fields.isNotEmpty() || info.canAnnotate, onTab = {
@@ -798,9 +799,18 @@ internal fun PdfEditor(
         dismissButton = { TextButton(onClick = { flatten = false }) { Text("Cancel") } })
 
     saveCopy?.let { request ->
+        val overwrite = replacement?.takeIf { request.countsAsSave }?.let { expected ->
+            DestinationOverwrite(entry, revision = { expected }) { _, _ ->
+                val snapshot = history.current
+                onReplace(request.plan).also {
+                    pending = PdfPendingSave(request.copy(replace = true), snapshot, it)
+                }
+            }
+        }
         SaveToFolderDialog(viewModel, request.fileName, browser.preferences.showHidden,
             browser.session.skipVaultTransferWarning, onDismiss = { saveCopy = null },
-            failureMessage = "This PDF could not be saved", sourceVault = sourceVault) { destination, name, confirmed ->
+            failureMessage = "This PDF could not be saved", sourceVault = sourceVault,
+            sourceRefs = listOf(entry.ref), overwrite = overwrite) { destination, name, confirmed ->
             val snapshot = history.current
             onSaveCopy(request.plan, destination, name, confirmed).also {
                 pending = PdfPendingSave(request, snapshot, it)

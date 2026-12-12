@@ -114,6 +114,14 @@
 -keep class com.lunaexplorer.app.storage.lunacrypt.LunaCryptNativeEntry { <init>(java.lang.String, long, boolean, long); }
 -keep class com.lunaexplorer.app.storage.lunacrypt.LunaCryptNativeException { <init>(int); }
 -keep class com.lunaexplorer.app.ui.LibassNative { native <methods>; }
+-keep class com.lunaexplorer.app.storage.NativeAudio { native <methods>; }
+-keep class com.lunaexplorer.app.storage.AudioConversionStreams {
+    int read(byte[], int);
+    void write(byte[], int);
+    long seekInput(long, int);
+    long seekOutput(long, int);
+    void ensureActive();
+}
 
 # MuPDF initializes its Java wrappers, fields and stream callbacks by name from JNI.
 -keep class com.artifex.mupdf.fitz.** { *; }

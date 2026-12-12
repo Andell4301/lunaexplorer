@@ -153,6 +153,29 @@ class CryptomatorProviderTest : StorageProviderContract() {
         jobs.forEach { it.await() }
     }
 
+    @Test fun `a whole image reserves the ciphertext once and refuses an insufficient allowance before downloading`() = runBlocking {
+        val payload = ByteArray(512 * 1024) { (it / 16381).toByte() }
+        val file = mounted.create(freshRoot(), "picture.jpg", false)
+        mounted.openWrite(file.ref).use { it.write(payload) }
+        mounted.lockAll()
+        val disk = LocalCryptomatorStore(backing)
+        val reads = mutableListOf<Long>()
+        val store = object : CryptomatorStore by disk {
+            override fun readWhole(path: String, size: Long, expectedVersion: String?) =
+                disk.readWhole(path, size, expectedVersion).also { reads += size }
+        }
+        mounted = CryptomatorStorageProvider.open(store, password(), false, "Vault", null)
+        val selected = mounted.list(freshRoot()).toList().flatten().single()
+        mounted.openRead(selected.ref, ReadBudget.wholeFile(payload.size.toLong())).use { input ->
+            assertThrows(ReadBudgetExceeded::class.java) { input.read() }
+        }
+        assertTrue(reads.isEmpty())
+        val budget = ReadBudget.wholeFile(600_000)
+        assertArrayEquals(payload, mounted.openRead(selected.ref, budget).use { it.readBytes() })
+        assertTrue(reads.single() > payload.size)
+        assertEquals(reads.single(), budget.bytesRead)
+    }
+
     @Test fun `preview reads group sequential ciphertext and seek within a chunk without another request`() = runBlocking {
         val root = freshRoot()
         val payload = ByteArray(512 * 1024) { (it / 16381).toByte() }

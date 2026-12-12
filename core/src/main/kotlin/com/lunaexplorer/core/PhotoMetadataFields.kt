@@ -114,7 +114,7 @@ internal fun editPhotoXmp(original: ByteArray?, changes: PhotoMetadataChanges): 
     }
 }
 
-private fun parseXmp(bytes: ByteArray): XMPMeta = try {
+internal fun parseXmp(bytes: ByteArray): XMPMeta = try {
     XMPMetaFactory.parseFromBuffer(bytes, ParseOptions().setDisallowDoctype(true))
 } catch (error: XMPException) {
     throw IOException("XMP is damaged. Clear XMP before editing these fields", error)

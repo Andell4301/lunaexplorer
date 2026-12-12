@@ -9,6 +9,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
@@ -48,6 +49,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+private val verticalScrollbarHitDepth = 24.dp
+
 internal data class FastScrollMetrics(val offset: Float, val viewport: Float, val content: Float) {
     // ScrollState.maxValue is Int.MAX_VALUE until measured.
     val scrollable: Boolean get() = viewport > 0 && content > viewport && content < Int.MAX_VALUE.toFloat()
@@ -83,8 +86,10 @@ private fun Modifier.scrollbarFor(state: ScrollState, horizontal: Boolean = fals
 }
 
 /** verticalScroll plus a scrollbar. The scrollbar goes first so the thumb stays on the viewport. */
-internal fun Modifier.fastVerticalScroll(state: ScrollState): Modifier =
-    composed { scrollbarFor(state).verticalScroll(state) }
+internal fun Modifier.fastVerticalScroll(state: ScrollState, reserveScrollbarSpace: Boolean = false): Modifier = composed {
+    val scroller = scrollbarFor(state).verticalScroll(state)
+    if (reserveScrollbarSpace) scroller.padding(end = verticalScrollbarHitDepth) else scroller
+}
 
 internal fun Modifier.fastHorizontalScroll(state: ScrollState): Modifier =
     composed { scrollbarFor(state, horizontal = true).horizontalScroll(state) }
@@ -103,11 +108,12 @@ internal fun Modifier.fastScroll(state: PagerState): Modifier = fastScrollbar(ho
 internal fun FastDropdownMenu(
     expanded: Boolean,
     onDismissRequest: () -> Unit,
+    focusable: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val state = rememberScrollState()
     DropdownMenu(expanded = expanded, onDismissRequest = onDismissRequest,
-        properties = PopupProperties(focusable = true, securePolicy = LocalVaultWindowPolicy.current),
+        properties = PopupProperties(focusable = focusable, securePolicy = LocalVaultWindowPolicy.current),
         modifier = Modifier.fastScroll(state), scrollState = state, content = content)
 }
 
@@ -211,7 +217,7 @@ internal fun Modifier.fastScrollbar(
                 val thumb = fastScrollThumb(latestMetrics(), track, 48.dp.toPx()) ?: return@awaitEachGesture
                 val cross = if (horizontal) down.position.y else down.position.x
                 val crossSize = if (horizontal) size.height else size.width
-                val hitDepth = (if (horizontal) 12.dp else 24.dp).toPx()
+                val hitDepth = (if (horizontal) 12.dp else verticalScrollbarHitDepth).toPx()
                 val onEdge = if (!horizontal && rtl) cross <= hitDepth else cross >= crossSize - hitDepth
                 val start = if (horizontal && rtl) thumb.travel - thumb.start else thumb.start
                 val pointer = if (horizontal) down.position.x else down.position.y

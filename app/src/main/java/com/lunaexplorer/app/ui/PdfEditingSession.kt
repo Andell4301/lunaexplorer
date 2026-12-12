@@ -11,10 +11,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import com.lunaexplorer.app.storage.PdfEditFile
 import com.lunaexplorer.app.storage.PdfEditPasswordRequired
 import com.lunaexplorer.app.storage.PdfEditSource
 import com.lunaexplorer.app.storage.PdfOcr
+import com.lunaexplorer.app.storage.pdfworker.WorkerPdfEditReader
+import com.lunaexplorer.app.storage.pdfworker.WorkerPdfOcrTarget
 import com.lunaexplorer.core.Entry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -23,7 +24,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-private data class OpenPdfEditor(val file: PdfEditFile, val source: PdfEditSource, val password: String?)
+private data class OpenPdfEditor(val file: WorkerPdfEditReader, val source: PdfEditSource, val password: String?)
 
 @Composable
 internal fun PdfEditingSession(entry: Entry, initialPage: Int, viewModel: BrowserViewModel, onClose: (reload: Boolean) -> Unit) {
@@ -38,12 +39,12 @@ internal fun PdfEditingSession(entry: Entry, initialPage: Int, viewModel: Browse
         try {
             viewModel.files.withPdfEditingSource(entry) { source ->
                 var password: String? = null
-                var owned: PdfEditFile? = null
+                var owned: WorkerPdfEditReader? = null
                 try {
                     while (owned == null) {
                         try {
                             withContext(Dispatchers.IO) {
-                                owned = PdfEditFile(source.openDescriptor(), password) { ensureActive() }
+                                owned = WorkerPdfEditReader.open(context, source.openDescriptor(), password)
                             }
                         } catch (needed: PdfEditPasswordRequired) {
                             ensureActive()
@@ -74,17 +75,20 @@ internal fun PdfEditingSession(entry: Entry, initialPage: Int, viewModel: Browse
 
     val editor = opened
     if (editor != null) {
-        PdfEditor(entry, editor.file, initialPage, viewModel, editor.source.replacementFolder != null,
+        PdfEditor(editor.source.entry, editor.file, initialPage, viewModel,
+            editor.source.revision.takeIf { editor.source.replacementFolder != null },
             onSaveCopy = { plan, destination, name, confirmed ->
-                viewModel.files.saveEditedPdf(editor.source, destination, name, plan, editor.password, confirmed)
+                viewModel.files.saveEditedPdf(editor.source, editor.file, destination, name, plan, confirmed)
             }, onReplace = { plan ->
                 val folder = requireNotNull(editor.source.replacementFolder)
-                viewModel.files.saveEditedPdf(editor.source, folder, editor.source.entry.name, plan,
-                    editor.password, replaceOriginal = true)
-            }, onMakeSearchable = { destination, name, confirmed, progress ->
-                viewModel.files.queueGeneratedPdf(editor.source.entry, destination, name, confirmed) { output, cancel ->
-                    PdfOcr(context).use { ocr ->
-                        ocr.writeSearchablePdf(editor.source, editor.file, output, editor.password, cancel, progress)
+                viewModel.files.saveEditedPdf(editor.source, editor.file, folder, editor.source.entry.name, plan,
+                    replaceOriginal = true)
+            }, onMakeSearchable = { destination, name, confirmed, expected, progress ->
+                viewModel.files.queueGeneratedPdf(editor.source.entry, destination, name, confirmed, expected) { output, cancel ->
+                    WorkerPdfOcrTarget.open(context, editor.source.openDescriptor(), editor.password).use { target ->
+                        PdfOcr(context).use { ocr ->
+                            ocr.writeSearchablePdf(target, editor.file, output, cancel, progress)
+                        }
                     }
                 }
             }, onClose = onClose)

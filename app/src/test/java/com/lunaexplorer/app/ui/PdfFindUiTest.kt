@@ -9,6 +9,7 @@ import android.graphics.pdf.content.PdfPageTextContent
 import android.graphics.pdf.models.PageMatchBounds
 import android.os.ParcelFileDescriptor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import com.lunaexplorer.app.LunaApplication
@@ -41,7 +42,11 @@ class PdfFindUiTest {
         val entry = runBlocking {
             harness.graph.local.stat(requireNotNull(harness.graph.local.referenceTo(File(harness.directory, "manual.pdf").path)))
         }
-        compose.setContent { MaterialTheme { ViewerScreen(entry, ViewerKind.PDF, harness.viewModel) {} } }
+        compose.setContent {
+            CompositionLocalProvider(LocalOpenPdf provides { _, descriptor -> PdfReadingFile(descriptor) }) {
+                MaterialTheme { ViewerScreen(entry, ViewerKind.PDF, harness.viewModel) {} }
+            }
+        }
         compose.waitUntil(10_000) { compose.onAllNodesWithContentDescription("Page 1").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription("Find").performClick()
         compose.onNodeWithTag("pdfFindField").performTextInput("needle")

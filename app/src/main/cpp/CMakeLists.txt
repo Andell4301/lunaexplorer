@@ -19,6 +19,10 @@ if(ANDROID OR LUNA_BUILD_ASS)
     include(AssSources.cmake)
 endif()
 
+if(ANDROID OR LUNA_BUILD_MEDIA)
+    include(MediaSources.cmake)
+endif()
+
 if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_program(GO_EXECUTABLE go REQUIRED)
     find_program(CARGO_EXECUTABLE cargo REQUIRED)

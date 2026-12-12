@@ -260,6 +260,7 @@ private fun VirtualPredicate(rule: VirtualFolderRule.Predicate, onChange: (Virtu
                 VirtualRuleField.WIDTH, VirtualRuleField.HEIGHT -> "Pixels"
                 VirtualRuleField.DURATION -> "Seconds"
                 VirtualRuleField.CONTENT -> "Text"
+                VirtualRuleField.TAG -> "Tag"
                 VirtualRuleField.MIME_TYPE -> "MIME type"
                 else -> "Value"
             }

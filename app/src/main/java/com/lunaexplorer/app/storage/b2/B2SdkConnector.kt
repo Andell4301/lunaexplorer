@@ -202,26 +202,24 @@ class B2SdkConnector(
                     .firstOrNull { it.fileName == key && it.holdsBytes() }?.item()
             }
 
-            override fun versions(key: String): List<B2Version> = calling("list versions of ${where(key)}") {
-                val found = ArrayList<B2Version>()
-                var name: String? = key
-                var id: String? = null
-                // The prefix also matches longer names, which sort after every version of this one.
-                while (name != null) {
-                    val request = B2ListFileVersionsRequest.builder(bucket.id).setPrefix(key)
-                        .apply { if (id == null) setStartFileName(name) else setStart(name, id) }
-                        .setMaxFileCount(VERSIONS_PER_REQUEST).build()
+            override fun listVersions(prefix: String, after: B2VersionCursor?, limit: Int): B2VersionPage =
+                calling("list versions of ${where(prefix)}") {
+                    val request = B2ListFileVersionsRequest.builder(bucket.id).setPrefix(prefix)
+                        .apply {
+                            if (after?.fileId != null) setStart(after.key, after.fileId)
+                            else setStartFileName(after?.key)
+                        }
+                        .setMaxFileCount(limit).build()
                     val page = repeating("b2_list_file_versions") { webifier.listFileVersions(it, request) }
-                    for (version in page.files) {
-                        if (version.fileName != key) return@calling found
-                        if (version.fileId == null || version.isStart || version.isFolder) continue
-                        found += B2Version(key, version.fileId, hidden = version.isHide)
-                    }
-                    name = page.nextFileName
-                    id = page.nextFileId
+                    B2VersionPage(
+                        page.files.mapNotNull { version ->
+                            if (version.fileId == null || version.isStart || version.isFolder) null
+                            else B2Version(version.fileName, version.fileId, version.isHide,
+                                version.takeIf { it.holdsBytes() }?.item(), version.uploadTimestamp)
+                        },
+                        page.nextFileName?.let { B2VersionCursor(it, page.nextFileId) },
+                    )
                 }
-                found
-            }
 
             override fun open(item: B2Item, from: Long): InputStream = calling("read ${where(item.key)}") {
                 // A range that starts at the end is answered 416, not with nothing.
@@ -454,7 +452,6 @@ class B2SdkConnector(
         const val COPIED_WHOLE_AT_MOST = 5_000_000_000L
         const val PARTS_AT_MOST = 10_000L
         const val COPY_WORKERS = 4
-        const val VERSIONS_PER_REQUEST = 1000
         const val WAIT_AT_MOST_SECONDS = 60
         /** A server that ignores ranges is not followed further than this into a file. */
         const val SKIPPED_AT_MOST = 16L * 1024 * 1024

@@ -113,6 +113,29 @@ class OperationEngineTest {
         assertFalse(storage.hasStages())
     }
 
+    @Test fun `a guarded move removes the input only after the original is verified and replaced`() = runBlocking {
+        val input = storage.file(sourceFolder, "draft", "edited")
+        val original = storage.file(destination, "original", "before")
+        val expected = storage.stat(original)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest("before".toByteArray()).toHexString()
+        val operation = request(input, OperationType.MOVE, ConflictPolicy.REPLACE).copy(name = expected.name,
+            expectedReplacement = ExpectedReplacement(original, expected.modified, expected.version, 6, digest))
+        val changed = engine.run(operation) { event ->
+            if (event is OperationEvent.Journal && event.phase == JournalPhase.COMMITTING) {
+                storage.openWrite(original).use { it.write("newest".toByteArray()) }
+            }
+        }
+        assertEquals(StorageError.CONFLICT, changed.outcomes.single().error)
+        assertEquals("newest", storage.text(original))
+        assertEquals("edited", storage.text(input))
+        assertFalse(storage.hasStages())
+
+        storage.openWrite(original).use { it.write("before".toByteArray()) }
+        assertTrue(engine.run(operation).successful)
+        assertEquals("edited", storage.text(requireNotNull(storage.childRef(destination, expected.name))))
+        assertFalse(storage.exists(input))
+    }
+
     @Test fun `vault transfers require a decision before either side changes`() = runBlocking {
         val vault = MemoryStorageProvider("${VAULT_PROVIDER_PREFIX}test")
         val source = storage.file(sourceFolder, "note", "secret")
