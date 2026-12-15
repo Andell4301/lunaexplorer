@@ -52,6 +52,18 @@ Before submitting a change, run the complete verification:
 
 The root `check` task runs source hygiene, core JVM tests, Android JVM tests and Android lint. Release assembly additionally checks that R8 preserves required reflective constructors, SMB event handlers and the B2 SDK's JSON structures. `assembleDebugAndroidTest` compiles device tests; it does not execute them.
 
+CI checks the large Robolectric dependencies against [pinned SHA-256 hashes](.github/scripts/robolectric.sha256) before testing. When upgrading Robolectric or adding an Android SDK level to the tests, verify the corresponding Maven Central files and update that list. Include the native runtime POM and JAR if their version changes. The runtime cache key follows the list.
+
+To reproduce the CI setup locally, use an empty directory for the first run. The preparation script also verifies cached files on subsequent runs. Regular Gradle commands keep their usual repositories and Robolectric defaults.
+
+```sh
+bash .github/scripts/test-ci.sh
+export LUNA_ROBOLECTRIC_DIR="$PWD/build/robolectric"
+bash .github/scripts/prepare-robolectric.sh "$LUNA_ROBOLECTRIC_DIR"
+bash .github/scripts/ci-gradle.sh :check
+unset LUNA_ROBOLECTRIC_DIR
+```
+
 On Linux, the local PTY also has native host tests:
 
 ```sh

@@ -33,8 +33,8 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 30
-        versionName = "1.19.0"
+        versionCode = 31
+        versionName = "1.19.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
@@ -175,6 +175,12 @@ interface HostNativeExec {
 }
 
 tasks.withType<Test>().configureEach {
+    providers.environmentVariable("LUNA_ROBOLECTRIC_DIR").orNull?.let { root ->
+        val sdks = File(root, "sdk")
+        systemProperty("robolectric.dependency.dir", sdks.absolutePath)
+        systemProperty("robolectric.offline", "true")
+        inputs.files(sdks).withPropertyName("robolectricSdks").withPathSensitivity(PathSensitivity.RELATIVE)
+    }
     // Vault unlocks run scrypt in the same worker as the retained Robolectric sandboxes.
     maxHeapSize = "1g"
     testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
