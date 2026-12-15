@@ -17,12 +17,10 @@ import com.lunaexplorer.app.storage.ViewerAdvertising
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.Lifecycle
@@ -45,7 +43,6 @@ import com.lunaexplorer.app.ui.LocalVaultThumbnailsVisible
 import com.lunaexplorer.app.ui.VaultOverview
 import com.lunaexplorer.app.ui.LunaActions
 import com.lunaexplorer.app.ui.LunaApp
-import com.lunaexplorer.app.model.ThemeMode
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.work.OperationNotifications
 import com.lunaexplorer.app.work.ProcedureNotifications
@@ -235,15 +232,6 @@ open class MainActivity : FragmentActivity() {
                     }
                 }
             }
-            val systemDark = isSystemInDarkTheme()
-            val dark = state.preferences.theme == ThemeMode.DARK || (state.preferences.theme == ThemeMode.SYSTEM && systemDark)
-            SideEffect {
-                WindowCompat.getInsetsController(window, window.decorView).apply {
-                    isAppearanceLightStatusBars = !dark
-                    isAppearanceLightNavigationBars = !dark
-                }
-            }
-
             val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
                 if (result.resultCode == RESULT_OK) result.data?.let { data -> data.data?.let { vm.grantFolder(it, data.flags) } }
             }

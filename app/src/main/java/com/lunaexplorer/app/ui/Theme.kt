@@ -2,9 +2,11 @@ package com.lunaexplorer.app.ui
 
 import android.content.Context
 import android.os.Build
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
@@ -17,11 +19,14 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.graphics.ColorUtils
+import androidx.core.view.WindowCompat
 import com.lunaexplorer.app.model.*
 
 private data class AccentColors(
@@ -119,12 +124,23 @@ private fun seeded(seed: Int, dark: Boolean): AccentColors {
 }
 
 @Composable
-internal fun rememberColorScheme(mode: ThemeMode, accent: Accent, seed: Int): ColorScheme {
-    val dark = mode == ThemeMode.DARK || (mode == ThemeMode.SYSTEM && isSystemInDarkTheme())
-    val context = LocalContext.current
-    return remember(mode, accent, seed, dark, context) {
-        buildColorScheme(context, dark, accent, seed)
+internal fun rememberColorScheme(
+    preferences: Preferences,
+    accent: Accent = preferences.accent,
+    customTheme: CustomTheme = preferences.customTheme,
+): ColorScheme {
+    val dark = when (preferences.theme) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+        ThemeMode.CUSTOM -> Color(customTheme.background).usesLightInk()
     }
+    val context = LocalContext.current
+    val base = remember(accent, preferences.accentSeed, dark, context) {
+        buildColorScheme(context, dark, accent, preferences.accentSeed)
+    }
+    if (preferences.theme != ThemeMode.CUSTOM) return base
+    return remember(base, customTheme) { base.customColors(customTheme) }
 }
 
 private fun buildColorScheme(
@@ -145,24 +161,43 @@ private fun buildColorScheme(
 }
 
 @Composable
-fun LunaTheme(
-    mode: ThemeMode,
-    accent: Accent,
-    seed: Int,
-    uiScale: Float,
-    content: @Composable () -> Unit,
-) {
+internal fun ThemeSystemBars() {
+    val view = LocalView.current
+    val window = (view.parent as? DialogWindowProvider)?.window ?: LocalActivity.current?.window ?: return
+    val lightBackground = !MaterialTheme.colorScheme.background.usesLightInk()
+    SideEffect {
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = lightBackground
+            isAppearanceLightNavigationBars = lightBackground
+        }
+    }
+}
+
+@Composable
+fun LunaTheme(preferences: Preferences, content: @Composable () -> Unit) {
     // UI zoom scales the density only; the system fontScale is kept.
     val base = LocalDensity.current
+    val uiScale = preferences.uiScale
     val scaled = remember(base, uiScale) {
         if (uiScale == 1f) base else Density(base.density * uiScale, base.fontScale)
     }
-    CompositionLocalProvider(LocalDensity provides scaled) {
+    val colors = rememberColorScheme(preferences)
+    val syntax = remember(colors, preferences.syntaxScheme, preferences.theme) {
+        val tokens = preferences.syntaxScheme.theme(colors.surface.usesLightInk())
+        if (preferences.theme == ThemeMode.CUSTOM) tokens.readableOn(colors) else tokens
+    }
+    CompositionLocalProvider(
+        LocalDensity provides scaled,
+        LocalSyntaxScheme provides preferences.syntaxScheme,
+        LocalSyntaxTheme provides syntax,
+    ) {
         MaterialTheme(
-            colorScheme = rememberColorScheme(mode, accent, seed),
+            colorScheme = colors,
             typography = LunaTypography,
-            content = content,
-        )
+        ) {
+            ThemeSystemBars()
+            content()
+        }
     }
 }
 

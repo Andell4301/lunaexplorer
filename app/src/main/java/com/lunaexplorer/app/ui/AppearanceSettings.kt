@@ -4,7 +4,9 @@ package com.lunaexplorer.app.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -17,9 +19,10 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -30,21 +33,27 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.graphics.ColorUtils
 import com.lunaexplorer.app.model.Accent
 import com.lunaexplorer.app.model.HIDDEN_FADE_PERCENT
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.SyntaxScheme
+import com.lunaexplorer.app.model.ThemeMode
 import kotlin.math.round
 
 @Composable
-internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
+internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences) -> Unit, onEditColor: (ThemeColor) -> Unit) {
     LunaColors(preferences, onChange)
-    if (preferences.accent == Accent.CUSTOM) {
+    if (preferences.theme == ThemeMode.CUSTOM) {
+        CustomThemeColors(preferences.customTheme, onEditColor) { onChange(preferences.copy(customTheme = it)) }
+    } else if (preferences.accent == Accent.CUSTOM) {
         Spacer(Modifier.height(10.dp))
-        ColourPicker(preferences.accentSeed) { onChange(preferences.copy(accentSeed = it)) }
+        val draft = remember { ColorDraft(preferences.accentSeed) }
+        ColourPicker(draft) { onChange(preferences.copy(accentSeed = it)) }
+        Text("Luna keeps the hue and picks readable shades of it for text, surfaces and highlights.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 
     Spacer(Modifier.height(10.dp))
@@ -79,16 +88,15 @@ internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences
             )
         }
     }
-    SyntaxPreview(preferences.syntaxScheme)
+    SyntaxPreview()
     Spacer(Modifier.height(32.dp))
 }
 
 /** Colored by hand, not tokenized: the sample must show every token class of the chosen scheme at once. */
 @Composable
-private fun SyntaxPreview(scheme: SyntaxScheme) {
-    val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
-    val sample = remember(scheme, dark) {
-        val theme = scheme.theme(dark)
+private fun SyntaxPreview() {
+    val theme = LocalSyntaxTheme.current
+    val sample = remember(theme) {
         buildAnnotatedString {
             fun put(text: String, rgb: Int? = null) {
                 if (rgb == null) append(text) else withStyle(SpanStyle(color = Color(rgb or 0xFF000000.toInt()))) { append(text) }
@@ -200,48 +208,48 @@ private fun SizePreview(scale: Float) {
 }
 
 @Composable
-private fun ColourPicker(seed: Int, onPick: (Int) -> Unit) {
-    val hsl = remember(seed) { FloatArray(3).also { ColorUtils.colorToHSL(seed, it) } }
-    var hue by remember(seed) { mutableFloatStateOf(hsl[0]) }
-    var saturation by remember(seed) { mutableFloatStateOf(hsl[1]) }
-    var lightness by remember(seed) { mutableFloatStateOf(hsl[2]) }
-    var hex by remember(seed) { mutableStateOf("#%06X".format(seed and 0xFFFFFF)) }
-
-    fun emit() {
-        val colour = ColorUtils.HSLToColor(floatArrayOf(hue, saturation, lightness))
-        hex = "#%06X".format(colour and 0xFFFFFF)
-        onPick(colour)
-    }
-
+internal fun ColourPicker(draft: ColorDraft, onPick: (Int) -> Unit = {}) {
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(40.dp).clip(RoundedCornerShape(8.dp))
-                .background(Color(seed)))
+                .background(Color(draft.color)))
             Spacer(Modifier.width(12.dp))
             OutlinedTextField(
-                value = hex,
-                onValueChange = { typed ->
-                    hex = typed
-                    val cleaned = typed.trim().removePrefix("#")
-                    if (cleaned.length == 6) {
-                        cleaned.toIntOrNull(16)?.let { value ->
-                            val colour = value or (0xFF shl 24)
-                            ColorUtils.colorToHSL(colour, hsl)
-                            hue = hsl[0]; saturation = hsl[1]; lightness = hsl[2]
-                            onPick(colour)
-                        }
-                    }
-                },
+                value = draft.hex,
+                onValueChange = { if (draft.type(it)) onPick(draft.color) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
+                isError = !draft.valid, placeholder = { Text("#RRGGBB") },
                 label = { Text("Hex") }, singleLine = true, modifier = Modifier.weight(1f),
             )
         }
-        Text("Hue", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Slider(value = hue, onValueChange = { hue = it; emit() }, valueRange = 0f..360f)
-        Text("Saturation", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Slider(value = saturation, onValueChange = { saturation = it; emit() }, valueRange = 0f..1f)
-        Text("Lightness", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Slider(value = lightness, onValueChange = { lightness = it; emit() }, valueRange = 0.15f..0.85f)
-        Text("Luna keeps the hue and picks readable shades of it for text, surfaces and highlights.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val hues = remember { (0..6).map { Color.hsl(it * 60f, 1f, .5f) } }
+        ColorSlider("Hue", draft.hue, hues, 360f) { onPick(draft.adjust(hue = it)) }
+        ColorSlider("Saturation", draft.saturation, listOf(
+            Color.hsl(draft.hue, 0f, draft.lightness), Color.hsl(draft.hue, 1f, draft.lightness),
+        )) { onPick(draft.adjust(saturation = it)) }
+        ColorSlider("Lightness", draft.lightness, listOf(
+            Color.Black, Color.hsl(draft.hue, draft.saturation, .5f), Color.White,
+        )) { onPick(draft.adjust(lightness = it)) }
     }
+}
+
+@Composable
+private fun ColorSlider(label: String, value: Float, colors: List<Color>, maximum: Float = 1f, onChange: (Float) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall)
+        val number = if (maximum == 360f) "${round(value).toInt()}°" else "${round(value * 100).toInt()}%"
+        Text(number, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    Slider(value, onChange, Modifier.semantics { contentDescription = label }, valueRange = 0f..maximum,
+        track = {
+            val stops = if (LocalLayoutDirection.current == LayoutDirection.Rtl) colors.asReversed() else colors
+            Box(Modifier.fillMaxWidth().height(16.dp)
+                .background(Brush.horizontalGradient(stops), CircleShape)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape))
+        },
+        thumb = {
+            Box(Modifier.size(24.dp).border(2.dp, Color.Black, CircleShape)
+                .padding(2.dp).border(2.dp, Color.White, CircleShape))
+        },
+    )
 }

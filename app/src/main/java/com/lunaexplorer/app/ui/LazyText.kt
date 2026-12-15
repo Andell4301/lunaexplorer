@@ -11,7 +11,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -21,7 +20,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -202,14 +200,13 @@ internal const val MAX_LAZY_HIGHLIGHT_CHARS = 4 * 1024 * 1024
 /** Only languages with Luna's own tokenizer are colored; Highlights offers no per-row slicing. */
 @Composable
 internal fun rememberLazyTextSpans(document: TextDocument, language: CodeLanguage): ColorSpans? {
-    val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
-    val scheme = LocalSyntaxScheme.current
-    var spans by remember(document, language, dark, scheme) { mutableStateOf<ColorSpans?>(null) }
-    LaunchedEffect(document, language, dark, scheme) {
+    val theme = LocalSyntaxTheme.current
+    var spans by remember(document, language, theme) { mutableStateOf<ColorSpans?>(null) }
+    LaunchedEffect(document, language, theme) {
         val syntax = language.custom ?: return@LaunchedEffect
         if (document.text.length > MAX_LAZY_HIGHLIGHT_CHARS) return@LaunchedEffect
         spans = withContext(Dispatchers.Default) {
-            syntax.highlight(document.text, scheme.theme(dark)) { ensureActive() }
+            syntax.highlight(document.text, theme) { ensureActive() }
         }
     }
     return spans

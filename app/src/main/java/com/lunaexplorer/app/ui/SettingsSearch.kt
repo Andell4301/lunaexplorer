@@ -169,6 +169,7 @@ private val settingsIndex by lazy {
             val anchor = when (unit.id) {
                 "files.view", "files.gridCell" -> "Default view"
                 "files.descending" -> "Sort by"
+                "appearance.customTheme" -> "Theme"
                 "appearance.accentSeed" -> "Accent"
                 "appearance.hiddenIconFade", "appearance.hiddenTextFade" -> "Hidden items"
                 "start.path" -> "Custom folder"
@@ -192,6 +193,7 @@ private val settingsIndex by lazy {
                 "vaults.moveOnVaultImport" -> "import files and folders vault copy move delete originals"
                 "vaults.thumbnailOverrides" -> "gocryptfs Cryptomator thumbnail previews override per vault"
                 "appearance.theme" -> "dark light follow system"
+                "appearance.customTheme" -> "background cards text accent hex hue saturation lightness contrast"
                 "appearance.accent" -> Accent.entries.joinToString(" ") { it.label }
                 "appearance.accentSeed" -> "custom hex hue saturation lightness"
                 "appearance.syntaxScheme" -> SyntaxScheme.entries.joinToString(" ") { it.label }

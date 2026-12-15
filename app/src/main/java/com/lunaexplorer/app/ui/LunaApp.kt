@@ -101,8 +101,7 @@ fun LunaApp(viewModel: BrowserViewModel, actions: LunaActions,
         onZooming = { zoomShown = true }) { scale ->
         viewModel.setPreferences(state.preferences.copy(uiScale = scale))
     }) {
-        LunaTheme(state.preferences.theme, state.preferences.accent, state.preferences.accentSeed,
-            uiScale = state.preferences.uiScale) {
+        LunaTheme(state.preferences) {
             CompositionLocalProvider(
                 LocalVaultScreenshots provides screenshots,
                 LocalVaultWindowPolicy provides if (secureWindow) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
@@ -119,7 +118,6 @@ fun LunaApp(viewModel: BrowserViewModel, actions: LunaActions,
                     icon = 1f - state.preferences.hiddenIconFade / 100f,
                     text = 1f - state.preferences.hiddenTextFade / 100f,
                 ),
-                LocalSyntaxScheme provides state.preferences.syntaxScheme,
             ) {
                 PrivateVaultContent(privateContent) {
                     if (state.roots.none { it.ref.isVaultEntry && it.ref.provider !in unlocked }) {

@@ -24,6 +24,17 @@ object SettingsRegistry {
     val units: List<TransferUnit> = buildList {
         add(choice("appearance.theme", "Appearance", "Theme", ThemeMode.entries,
             { it.theme }, { p, v -> p.copy(theme = v) }))
+        add(unit("appearance.customTheme", "Appearance", "Custom theme colors",
+            read = { TransferCodec.json.encodeToJsonElement(CustomTheme.serializer(), it.preferences.customTheme) },
+            write = { value, source ->
+                if (value.json.primitiveField("background")?.intOrNull == null) return@unit refuse("Choose a background color")
+                try {
+                    val colors = TransferCodec.json.decodeFromJsonElement(CustomTheme.serializer(), value.json)
+                    applied(source, source.preferences.copy(customTheme = colors))
+                } catch (_: IllegalArgumentException) {
+                    refuse("Use opaque theme colors")
+                }
+            }))
         add(choice("appearance.accent", "Appearance", "Accent", Accent.entries,
             { it.accent }, { p, v -> p.copy(accent = v) }))
         add(int("appearance.accentSeed", "Appearance", "Custom accent colour", Int.MIN_VALUE..Int.MAX_VALUE,

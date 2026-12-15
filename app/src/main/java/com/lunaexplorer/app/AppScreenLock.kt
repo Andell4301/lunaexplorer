@@ -225,7 +225,7 @@ class AppUnlockActivity : FragmentActivity() {
                 }
                 onPauseOrDispose { }
             }
-            LunaTheme(theme.theme, theme.accent, theme.accentSeed, uiScale = theme.uiScale) {
+            LunaTheme(theme) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding(), verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
                         horizontalAlignment = Alignment.CenterHorizontally) {

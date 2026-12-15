@@ -42,7 +42,7 @@ class CodeSyntaxTest {
             CodeLanguage.HTML to "<p class=note>🌓 Luna<br></p>",
         )
         snippets.forEach { (language, code) ->
-            val highlighted = highlightCode(code, language, dark = true)
+            val highlighted = highlightCode(code, language, SyntaxScheme.DARCULA.theme(true))
             assertEquals(code, highlighted.text)
             assertTrue("No colors for $language", highlighted.spanStyles.isNotEmpty())
             assertTrue("First token not highlighted for $language", highlighted.spanStyles.any { it.start == 0 })
@@ -54,7 +54,7 @@ class CodeSyntaxTest {
         val code = "fun main() {}"
         SyntaxScheme.entries.forEach { scheme ->
             listOf(true, false).forEach { dark ->
-                val keyword = highlightCode(code, CodeLanguage.KOTLIN, dark, scheme).spanStyles.first { it.start == 0 }
+                val keyword = highlightCode(code, CodeLanguage.KOTLIN, scheme.theme(dark)).spanStyles.first { it.start == 0 }
                 assertEquals("$scheme dark=$dark", Color(scheme.theme(dark).keyword or 0xFF000000.toInt()), keyword.item.color)
             }
         }
@@ -82,7 +82,7 @@ class CodeSyntaxTest {
 
     @Test fun `color transformation preserves selection offsets and rejects stale text`() {
         val code = "let moon = \"🌓\";\r\n"
-        val highlighted = highlightCode(code, CodeLanguage.RUST, dark = false)
+        val highlighted = highlightCode(code, CodeLanguage.RUST, SyntaxScheme.DARCULA.theme(false))
         val transformation = CodeHighlightTransformation(highlighted)
         val result = transformation.filter(AnnotatedString(code))
         assertEquals(highlighted, result.text)
@@ -97,7 +97,7 @@ class CodeSyntaxTest {
 
     @Test fun `malformed comments and unfinished strings remain editable`() {
         listOf("*/ /* */", "/*", "\"unfinished", "let x = '\uD83C\uDF13'; /*\n*/ */ /*").forEach { code ->
-            val highlighted = highlightCode(code, CodeLanguage.RUST, dark = false)
+            val highlighted = highlightCode(code, CodeLanguage.RUST, SyntaxScheme.DARCULA.theme(false))
             assertEquals(code, highlighted.text)
             assertTrue(highlighted.spanStyles.all { it.start >= 0 && it.end <= code.length && it.start < it.end })
         }
@@ -110,7 +110,7 @@ class CodeSyntaxTest {
             "{}".repeat(7_000) to CodeLanguage.RUST,
         )
         cases.forEach { (code, language) ->
-            val highlighted = highlightCode(code, language, dark = true)
+            val highlighted = highlightCode(code, language, SyntaxScheme.DARCULA.theme(true))
             assertEquals(code, highlighted.text)
             assertTrue(highlighted.spanStyles.isEmpty())
         }

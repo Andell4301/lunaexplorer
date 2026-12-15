@@ -62,6 +62,8 @@ internal fun SettingsScreen(
         showResults()
     }
     var confirmReset by remember { mutableStateOf(false) }
+    var editingColor by remember(page, preferences.theme) { mutableStateOf<ThemeColor?>(null) }
+    val colorField = editingColor
     var editing by remember { mutableStateOf<Pair<SmbAccount, Boolean>?>(null) }
     var editingB2 by remember { mutableStateOf<Pair<B2Account, Boolean>?>(null) }
     var editingTransfer by remember { mutableStateOf<Pair<TransferAccount, Boolean>?>(null) }
@@ -80,6 +82,7 @@ internal fun SettingsScreen(
                 query = ""
             }
             webDavEditor != null -> editingWebDav = null
+            colorField != null -> editingColor = null
             page == SettingsPage.PROCEDURES && procedureBack.action != null -> procedureBack.action?.invoke()
             page == SettingsPage.VIRTUAL_FOLDERS && virtualFolderBack.action != null -> virtualFolderBack.action?.invoke()
             searchResult?.location == location -> showResults()
@@ -100,6 +103,7 @@ internal fun SettingsScreen(
     val resultScroll = remember(searchResult) { ScrollState(0) }
     val homeScroll = rememberScrollState()
     val pageScroll = remember(page) { ScrollState(0) }
+    val colorScroll = remember(colorField) { ScrollState(0) }
     val explorerScroll = remember(explorerSurface) { ScrollState(0) }
     val categoriesScroll = rememberScrollState()
     LaunchedEffect(mediaCategories) { if (mediaCategories) categoriesScroll.scrollTo(0) }
@@ -125,6 +129,7 @@ internal fun SettingsScreen(
     val properties = if (protectWindow) DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)
         else vaultDialogProperties(usePlatformDefaultWidth = false)
     Dialog(onDismissRequest = leave, properties = properties, content = vaultDialogContent(if (protectWindow) true else null) {
+        ThemeSystemBars()
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Box(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -132,12 +137,17 @@ internal fun SettingsScreen(
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = leave)
                     if (searching) SettingsSearchField(query, Modifier.weight(1f)) { query = it }
                     else {
-                        Text(if (webDavEditor != null) "WebDAV server" else if (location.networkCredentials) "Network credentials" else
-                            explorerSurface?.label ?: location.detail?.title ?: vaultKind?.displayName ?: location.vaultFormat?.title
-                                ?: network?.title ?: page?.title ?: "Settings",
+                        val title = when {
+                            colorField != null -> colorField.label
+                            webDavEditor != null -> "WebDAV server"
+                            location.networkCredentials -> "Network credentials"
+                            else -> explorerSurface?.label ?: location.detail?.title ?: vaultKind?.displayName
+                                ?: location.vaultFormat?.title ?: network?.title ?: page?.title ?: "Settings"
+                        }
+                        Text(title,
                             Modifier.weight(1f).padding(start = 8.dp),
                             style = MaterialTheme.typography.titleLarge)
-                        if (page != null && webDavEditor == null) ToolIcon(Icons.Outlined.Search, "Search settings", onClick = openSearch)
+                        if (page != null && webDavEditor == null && colorField == null) ToolIcon(Icons.Outlined.Search, "Search settings", onClick = openSearch)
                     }
                 }
                 if (page == null && !searching) SettingsSearchButton(openSearch)
@@ -153,6 +163,7 @@ internal fun SettingsScreen(
                 val pane = if (searching) Modifier.clearAndSetSemantics {}.layout { _, _ -> layout(0, 0) {} }
                     else Modifier.weight(1f)
                 val contentScroll = when {
+                    colorField != null -> colorScroll
                     webDavEditor != null -> webDavScroll
                     searchResult?.location == location -> resultScroll
                     page == null -> homeScroll
@@ -174,7 +185,14 @@ internal fun SettingsScreen(
 
                             SettingsPage.ACCESS -> StorageAccessSettings(state, viewModel, actions)
                             SettingsPage.START -> StartSettings(preferences, state.directoryPath, onChange)
-                            SettingsPage.APPEARANCE -> AppearanceSettings(preferences, onChange)
+                            SettingsPage.APPEARANCE -> if (colorField == null) {
+                                AppearanceSettings(preferences, onChange) { editingColor = it }
+                            } else {
+                                ThemeColorEditor(preferences, colorField, onDismiss = leave) { updated ->
+                                    onChange(preferences.copy(customTheme = updated))
+                                    editingColor = null
+                                }
+                            }
                             SettingsPage.HOME -> HomeSettings(preferences, onChange)
                             SettingsPage.SIDEBAR -> SidebarSettings(preferences, onChange)
                             SettingsPage.EXPLORER -> ExplorerActionsSettings(preferences, explorerSurface, onChange) {

@@ -20,7 +20,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -77,11 +76,10 @@ internal fun LunaColors(preferences: Preferences, onChange: (Preferences) -> Uni
                     label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) })
             }
         }
+        if (preferences.theme == ThemeMode.CUSTOM) return@Column
         Row(Modifier.fillMaxWidth().settingsSearchAnchor("Accent").padding(top = 8.dp)) {
             Text("Accent", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-            if (preferences.accent != Accent.CUSTOM) {
-                Text(preferences.accent.label, color = colors.primary, style = MaterialTheme.typography.titleSmall)
-            }
+            Text(preferences.accent.label, color = colors.primary, style = MaterialTheme.typography.titleSmall)
         }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val count = Accent.entries.size
@@ -90,33 +88,26 @@ internal fun LunaColors(preferences: Preferences, onChange: (Preferences) -> Uni
             FlowRow(Modifier.fillMaxWidth().selectableGroup(), maxItemsInEachRow = (count + rows - 1) / rows,
                 horizontalArrangement = Arrangement.SpaceEvenly) {
                 for (value in Accent.entries) {
-                    val swatch = rememberColorScheme(preferences.theme, value, preferences.accentSeed).primary
+                    val swatch = rememberColorScheme(preferences, accent = value).primary
                     val selected = value == preferences.accent
-                    val custom = value == Accent.CUSTOM
                     val icon = when {
+                        value == Accent.CUSTOM -> Icons.Outlined.Edit
                         selected -> Icons.Outlined.Check
-                        custom -> Icons.Outlined.Edit
                         value == Accent.SYSTEM -> Icons.Outlined.Palette
                         else -> null
                     }
-                    val outline = when {
-                        selected -> Modifier.border(2.dp, swatch, CircleShape)
-                        custom -> Modifier.border(1.dp, colors.outlineVariant, CircleShape)
-                        else -> Modifier
-                    }
-                    Row(Modifier.clip(CircleShape)
+                    Box(Modifier.size(48.dp).clip(CircleShape)
                         .selectable(selected, role = Role.RadioButton) { onChange(preferences.copy(accent = value)) }
-                        .semantics { contentDescription = "${value.label} accent" }
-                        .padding(4.dp).then(outline), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(40.dp).padding(4.dp).background(swatch, CircleShape),
-                            contentAlignment = Alignment.Center) {
+                        .semantics { contentDescription = "${value.label} accent" },
+                        contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(40.dp)
+                            .then(if (selected) Modifier.border(2.dp, swatch, CircleShape) else Modifier)
+                            .padding(4.dp).background(swatch, CircleShape), contentAlignment = Alignment.Center) {
                             if (icon != null) {
                                 Icon(icon, null, Modifier.size(18.dp),
-                                    tint = if (swatch.luminance() > .18f) Color.Black else Color.White)
+                                    tint = if (swatch.usesLightInk()) Color.White else Color.Black)
                             }
                         }
-                        if (custom) Text(value.label, Modifier.padding(start = 4.dp, end = 12.dp),
-                            style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }

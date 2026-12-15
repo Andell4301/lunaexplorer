@@ -20,8 +20,12 @@ class SettingsHomeUiTest : RobolectricBrowserUiTest() {
         fun pick(label: String) {
             compose.onNodeWithContentDescription("$label accent").performScrollTo().performClick().assertIsSelected()
         }
-        val custom = compose.onNode(hasText("Custom") and hasClickAction())
+        val custom = compose.onNodeWithContentDescription("Custom accent")
+        val preset = compose.onNodeWithContentDescription("Graphite accent")
+        org.junit.Assert.assertEquals(preset.fetchSemanticsNode().size, custom.fetchSemanticsNode().size)
+        custom.assert(!hasText("Custom"))
         custom.assertIsDisplayed().assertIsNotSelected().performClick().assertIsSelected()
+        compose.onNode(hasText("Custom") and !hasClickAction()).assertIsDisplayed()
         compose.onNodeWithText("Hex").assertIsDisplayed()
         val seed = model.state.value.preferences.accentSeed
         pick("System")

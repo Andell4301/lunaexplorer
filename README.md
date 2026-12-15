@@ -268,7 +268,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development conventions, testing and 
 
 **Settings → About** shows the version, build number, license and project link. Search settings for **build number** to open it directly.
 
-**Settings → Appearance** follows the system theme and accent by default. Choose a theme and a color swatch separately. **Custom** opens the color picker.
+**Settings → Appearance** follows the system theme and accent by default. In **System**, **Light**, or **Dark**, pick an accent swatch or tap the pencil to choose your own.
+
+Choose **Custom** under **Theme** to set **Background**, **Cards**, **Accent**, and **Text** independently. Pick a preset, enter a hex color, or adjust hue, saturation, and lightness. The folder preview shows any adjustment for contrast before you tap **Apply**. **Default** restores one color, and **Reset** restores the custom palette. Automatic accent colors follow your regular accent. Switching themes keeps both sets of choices.
 
 Under **Settings → Export and import**, choose **Export settings** to save selected settings as `LunaExplorer-settings-YYYY-MM-DD.json`. Choose **Import settings** to review changes and warnings before applying them. Existing settings files still work. **Reset all settings** is under **Settings → Advanced**.
 

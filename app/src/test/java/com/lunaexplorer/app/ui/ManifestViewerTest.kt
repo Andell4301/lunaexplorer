@@ -1,7 +1,6 @@
 package com.lunaexplorer.app.ui
 
 import android.content.ClipboardManager
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
@@ -21,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
+import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.SyntaxScheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -53,11 +53,8 @@ class ManifestViewerTest {
         scheme: MutableState<SyntaxScheme> = mutableStateOf(SyntaxScheme.DARCULA),
     ) {
         compose.setContent {
-            CompositionLocalProvider(
-                LocalClipboard provides clipboard,
-                LocalSyntaxScheme provides scheme.value,
-            ) {
-                MaterialTheme {
+            CompositionLocalProvider(LocalClipboard provides clipboard) {
+                LunaTheme(Preferences(syntaxScheme = scheme.value)) {
                     val scope = rememberCoroutineScope()
                     val session = remember {
                         TextEditorSession.forText("test.apk", "Test · manifest", scope, "This manifest could not be read") { text }

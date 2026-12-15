@@ -26,7 +26,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
@@ -518,9 +517,7 @@ private fun JsonNodeRow(location: JsonLocation, open: Boolean, selected: Long?, 
     onInspect: (JsonLocation) -> Unit, onEditValue: ((JsonTreeNode) -> Unit)?) {
     val node = location.node
     val colors = MaterialTheme.colorScheme
-    val scheme = LocalSyntaxScheme.current
-    val dark = colors.surface.luminance() < .5f
-    val syntax = remember(scheme, dark) { scheme.theme(dark) }
+    val syntax = LocalSyntaxTheme.current
     val indicated = node.offset == selected
     val expandable = node.childCount > 0
     val modifier = Modifier.fillMaxWidth().height(jsonRowHeight)

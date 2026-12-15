@@ -10,7 +10,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -23,7 +22,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -35,6 +33,7 @@ import com.lunaexplorer.app.model.SyntaxScheme
 import dev.snipme.highlights.Highlights
 import dev.snipme.highlights.model.ColorHighlight
 import dev.snipme.highlights.model.SyntaxLanguage
+import dev.snipme.highlights.model.SyntaxTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -150,13 +149,12 @@ internal fun rememberCodeHighlighting(text: String, language: CodeLanguage): Vis
 
 @Composable
 internal fun rememberCodeAnnotation(text: String, language: CodeLanguage): AnnotatedString? {
-    val dark = MaterialTheme.colorScheme.surface.luminance() < .5f
-    val scheme = LocalSyntaxScheme.current
-    var highlighted by remember(text, language, dark, scheme) { mutableStateOf<AnnotatedString?>(null) }
-    LaunchedEffect(text, language, dark, scheme) {
+    val theme = LocalSyntaxTheme.current
+    var highlighted by remember(text, language, theme) { mutableStateOf<AnnotatedString?>(null) }
+    LaunchedEffect(text, language, theme) {
         if (language == CodeLanguage.PLAIN_TEXT || text.length > MAX_CODE_HIGHLIGHT_CHARS) return@LaunchedEffect
         delay(250)
-        highlighted = withContext(codeHighlightDispatcher) { highlightCode(text, language, dark, scheme) }
+        highlighted = withContext(codeHighlightDispatcher) { highlightCode(text, language, theme) }
     }
     return highlighted
 }
@@ -169,12 +167,9 @@ internal class CodeHighlightTransformation(private val highlighted: AnnotatedStr
 }
 
 /** Run on a worker thread; never call from filter() or composition. */
-internal fun highlightCode(
-    text: String, language: CodeLanguage, dark: Boolean, scheme: SyntaxScheme = SyntaxScheme.DARCULA,
-): AnnotatedString {
+internal fun highlightCode(text: String, language: CodeLanguage, theme: SyntaxTheme): AnnotatedString {
     val plain = AnnotatedString(text)
     if (text.length > MAX_CODE_HIGHLIGHT_CHARS) return plain
-    val theme = scheme.theme(dark)
     return try {
         language.custom?.let { custom ->
             val spans = custom.highlight(text, theme)

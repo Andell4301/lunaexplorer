@@ -24,7 +24,21 @@ enum class ViewMode(val label: String, val grid: Boolean, val cell: Int) {
     COMPACT("Compact", false, 0),
     DETAILED("Detailed", false, 0),
 }
-enum class ThemeMode { SYSTEM, LIGHT, DARK }
+enum class ThemeMode { SYSTEM, LIGHT, DARK, CUSTOM }
+
+@Serializable
+data class CustomTheme(
+    val background: Int = 0xFF26292E.toInt(),
+    val cards: Int? = null,
+    val accent: Int? = null,
+    val text: Int? = null,
+) {
+    init {
+        require(listOfNotNull(background, cards, accent, text).all { it ushr 24 == 255 }) {
+            "Theme colors must be opaque"
+        }
+    }
+}
 
 enum class HomeTool(val label: String) {
     TERMINAL("Terminal"),
@@ -99,6 +113,7 @@ data class Preferences(
     val sections: Boolean = false,
     val showHidden: Boolean = false,
     val theme: ThemeMode = ThemeMode.SYSTEM,
+    val customTheme: CustomTheme = CustomTheme(),
     val thumbnails: Boolean = true,
     val vaultThumbnailsMaxMb: Int = 0,
     val vaultThumbnailCacheMiB: Int = 0,

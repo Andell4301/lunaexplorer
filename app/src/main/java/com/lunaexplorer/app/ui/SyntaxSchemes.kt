@@ -5,6 +5,7 @@ import com.lunaexplorer.app.model.SyntaxScheme
 import dev.snipme.highlights.model.SyntaxTheme
 
 internal val LocalSyntaxScheme = compositionLocalOf { SyntaxScheme.DARCULA }
+internal val LocalSyntaxTheme = compositionLocalOf { SyntaxScheme.DARCULA.theme(false) }
 
 /**
  * Each scheme's own hues, with lightness moved until every token reads on Luna's surfaces, which are

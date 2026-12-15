@@ -205,7 +205,7 @@ class RingtonePickerActivity : FragmentActivity() {
                 choices = options
                 if (selected == null) selected = request.initial(options)
             }
-            LunaTheme(preferences.theme, preferences.accent, preferences.accentSeed, preferences.uiScale) {
+            LunaTheme(preferences) {
                 Surface(Modifier.fillMaxSize()) {
                     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
                         Text(request.title, Modifier.padding(vertical = 16.dp), style = MaterialTheme.typography.titleLarge)
