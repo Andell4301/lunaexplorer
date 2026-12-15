@@ -505,6 +505,7 @@ private fun LunaScaffold(
         Overlay.PinPath -> PinPathDialog(state.directoryPath.orEmpty(), onDismiss = dismiss) { path, label ->
             viewModel.pinPath(path, label); dismiss()
         }
+        is Overlay.RunProcedure -> ChooseProcedureFolder(overlay.procedure, state, viewModel.procedures, onDismiss = dismiss)
         Overlay.GoTo -> GoToPathDialog(state.directoryPath.orEmpty(), onDismiss = dismiss) {
             viewModel.goTo(it); dismiss()
         }
@@ -550,7 +551,7 @@ private fun LunaScaffold(
                 onShowOlder = viewModel.operations::showOlderHistory,
                 onDismiss = dismiss)
             savingReport?.let { id ->
-                SaveToFolderDialog(viewModel, "luna-operation-${id.take(8)}.txt",
+                SaveToFolderDialog(viewModel, "LunaExplorer-operation-${id.take(8)}.txt",
                     state.preferences.showHidden, state.session.skipVaultTransferWarning,
                     onDismiss = { savingReport = null }, failureMessage = "The operation report could not be saved") { folder, name, confirmed ->
                     viewModel.files.saveOperationReport(id, folder, name, confirmed)

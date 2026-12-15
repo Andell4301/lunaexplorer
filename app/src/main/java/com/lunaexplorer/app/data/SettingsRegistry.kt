@@ -18,7 +18,7 @@ object SettingsRegistry {
         "Appearance", "Home screen", "Sidebar", "Where Luna opens", "Files and folders", "Explorer actions", "Vaults", "Media categories",
         "Video player", "Audio player", "Subtitles", "PDF viewer", "Terminal",
         "Deleting", "Storage access", "Open with Luna", "Document provider", "Network", "Credential vault",
-        "Bookmarks", "Stored procedures", "Virtual folders", "Default apps", "Debug log", "Advanced",
+        "Bookmarks", "Stored procedures", "Virtual folders", "Default apps", "Local logging", "Advanced",
     )
 
     val units: List<TransferUnit> = buildList {
@@ -282,7 +282,7 @@ object SettingsRegistry {
             }))
         add(flag("advanced.requestEmojiFontOnStartup", "Advanced", "Request updated emoji font on startup",
             { it.requestEmojiFontOnStartup }, { p, v -> p.copy(requestEmojiFontOnStartup = v) }))
-        add(unit("logs.recording", "Debug log", "Record debug log",
+        add(unit("logs.recording", "Local logging", "Record local log",
             read = { JsonPrimitive(it.recordingLog) },
             write = { value, source ->
                 val on = (value.json as? JsonPrimitive)?.booleanOrNull

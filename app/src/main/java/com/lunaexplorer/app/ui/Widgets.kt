@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import com.lunaexplorer.app.model.formatByteCount
 import com.lunaexplorer.app.model.on
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +38,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
-import java.util.Locale
 
 @Composable
 internal fun rememberThumbnail(entry: Entry, sizePx: Int, folders: Boolean = false, networkReads: Boolean = true): ImageBitmap? {
@@ -54,7 +54,7 @@ internal fun rememberThumbnail(entry: Entry, sizePx: Int, folders: Boolean = fal
     val unlocked = LocalUnlockedVaults.current.takeIf { vault }
     val accessible = !vault || LocalVaultThumbnailsVisible.current &&
         (unlocked == null || entry.ref.provider in unlocked.collectAsState().value)
-    val version = entry.version.takeIf { vault }
+    val version = entry.version
     // Folder previews are only loaded when the caller asks; they need a tile-sized slot to be legible.
     val supported = accessible && loader != null && (folders || !entry.directory) && loader.supports(entry, limit, vaultLimit)
     // Not keyed by sizePx: a UI zoom step changes it, and the old bitmap stays up until the new one is ready.
@@ -126,70 +126,63 @@ internal fun ToolIcon(icon: ImageVector, description: String, enabled: Boolean =
     }
 }
 
-internal enum class FileKind(val icon: ImageVector, val hue: Hue, val labelled: Boolean = false) {
-    FOLDER(Icons.Outlined.Folder, Hue.FOLDER),
-    IMAGE(Icons.Outlined.Image, Hue.IMAGE),
-    VIDEO(Icons.Outlined.Movie, Hue.VIDEO),
-    AUDIO(Icons.Outlined.AudioFile, Hue.AUDIO),
-    PDF(Icons.Outlined.PictureAsPdf, Hue.PDF),
-    WORD(Icons.AutoMirrored.Outlined.Article, Hue.WORD),
-    SHEET(Icons.Outlined.TableChart, Hue.SHEET),
-    SLIDES(Icons.Outlined.Slideshow, Hue.SLIDES),
-    EBOOK(Icons.AutoMirrored.Outlined.MenuBook, Hue.EBOOK),
-    CODE(Icons.Outlined.Code, Hue.CODE, labelled = true),
-    DATA(Icons.Outlined.DataObject, Hue.DATA, labelled = true),
-    SHELL(Icons.Outlined.Terminal, Hue.SHELL),
-    DATABASE(Icons.Outlined.Storage, Hue.DATABASE),
-    FONT(Icons.Outlined.FontDownload, Hue.FONT),
-    SUBTITLE(Icons.Outlined.Subtitles, Hue.VIDEO),
-    CERTIFICATE(Icons.Outlined.Key, Hue.CERTIFICATE),
-    VAULT(Icons.Outlined.Lock, Hue.VAULT),
-    DISK(Icons.Outlined.Album, Hue.ARCHIVE),
-    PACKAGE(Icons.Outlined.Android, Hue.PACKAGE),
-    LINK(Icons.Outlined.Link, Hue.PLAIN),
-    ARCHIVE(Icons.Outlined.FolderZip, Hue.ARCHIVE),
-    TEXT(Icons.Outlined.Description, Hue.DOCUMENT),
-    OTHER(Icons.AutoMirrored.Outlined.InsertDriveFile, Hue.PLAIN),
-}
+internal typealias FileKind = com.lunaexplorer.core.FileKind
 
-private val KIND_BY_EXTENSION: Map<String, FileKind> = buildMap {
-    fun all(kind: FileKind, vararg extensions: String) = extensions.forEach { put(it, kind) }
-    all(FileKind.PDF, "pdf")
-    all(FileKind.WORD, "doc", "docx", "docm", "odt", "rtf")
-    all(FileKind.SHEET, "xls", "xlsx", "xlsm", "ods", "csv", "tsv")
-    all(FileKind.SLIDES, "ppt", "pptx", "pptm", "pps", "ppsx", "odp")
-    all(FileKind.EBOOK, "epub", "mobi", "azw", "azw3", "fb2", "djvu")
-    all(FileKind.CODE, "py", "kt", "kts", "java", "rs", "go", "c", "h", "cpp", "cc", "cxx", "hpp", "hxx", "cs",
-        "js", "mjs", "cjs", "ts", "jsx", "tsx", "rb", "php", "swift", "dart", "lua", "pl", "r", "m", "mm", "scala",
-        "groovy", "gradle", "sql", "html", "htm", "css", "scss", "sass", "less", "vue", "svelte", "asm", "s", "zig",
-        "nim", "ex", "exs", "erl", "hs", "clj", "lisp", "el", "vim")
-    all(FileKind.DATA, "json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "properties", "env", "xml", "plist")
-    all(FileKind.SHELL, "sh", "bash", "zsh", "fish", "ksh", "bat", "cmd", "ps1")
-    all(FileKind.DATABASE, "db", "sqlite", "sqlite3", "db3")
-    all(FileKind.FONT, "ttf", "otf", "ttc", "woff", "woff2")
-    all(FileKind.SUBTITLE, "srt", "vtt", "ass", "ssa", "sub")
-    all(FileKind.CERTIFICATE, "pem", "crt", "cer", "der", "p12", "pfx", "jks", "keystore")
-    all(FileKind.VAULT, "kdbx", "kdb")
-    all(FileKind.DISK, "iso", "img", "dmg")
-    all(FileKind.PACKAGE, "apk", "xapk", "apks", "apkm")
-    all(FileKind.ARCHIVE, "zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst", "jar")
-}
+internal fun fileKind(entry: Entry): FileKind = entry.fileKind
 
-/** Media types win over the extension, as they do when opening: a .ts that is MPEG video is a video. */
-internal fun fileKind(entry: Entry): FileKind = when {
-    entry.directory -> FileKind.FOLDER
-    entry.mimeType.startsWith("image/") -> FileKind.IMAGE
-    entry.mimeType.startsWith("video/") -> FileKind.VIDEO
-    entry.mimeType.startsWith("audio/") -> FileKind.AUDIO
-    entry.mimeType == "inode/symlink" -> FileKind.LINK
-    else -> KIND_BY_EXTENSION[entry.name.substringAfterLast('.', "").lowercase()] ?: when {
-        entry.mimeType == "application/pdf" -> FileKind.PDF
-        entry.mimeType == "application/vnd.android.package-archive" -> FileKind.PACKAGE
-        entry.mimeType.contains("zip") -> FileKind.ARCHIVE
-        entry.mimeType.startsWith("text/") -> FileKind.TEXT
-        else -> FileKind.OTHER
+internal val FileKind.icon: ImageVector
+    get() = when (this) {
+        FileKind.FOLDER -> Icons.Outlined.Folder
+        FileKind.IMAGE -> Icons.Outlined.Image
+        FileKind.VIDEO -> Icons.Outlined.Movie
+        FileKind.AUDIO -> Icons.Outlined.AudioFile
+        FileKind.PDF -> Icons.Outlined.PictureAsPdf
+        FileKind.WORD -> Icons.AutoMirrored.Outlined.Article
+        FileKind.SHEET -> Icons.Outlined.TableChart
+        FileKind.SLIDES -> Icons.Outlined.Slideshow
+        FileKind.EBOOK -> Icons.AutoMirrored.Outlined.MenuBook
+        FileKind.CODE -> Icons.Outlined.Code
+        FileKind.DATA -> Icons.Outlined.DataObject
+        FileKind.SHELL -> Icons.Outlined.Terminal
+        FileKind.DATABASE -> Icons.Outlined.Storage
+        FileKind.FONT -> Icons.Outlined.FontDownload
+        FileKind.SUBTITLE -> Icons.Outlined.Subtitles
+        FileKind.CERTIFICATE -> Icons.Outlined.Key
+        FileKind.VAULT -> Icons.Outlined.Lock
+        FileKind.DISK -> Icons.Outlined.Album
+        FileKind.PACKAGE -> Icons.Outlined.Android
+        FileKind.LINK -> Icons.Outlined.Link
+        FileKind.ARCHIVE -> Icons.Outlined.FolderZip
+        FileKind.TEXT -> Icons.Outlined.Description
+        FileKind.OTHER -> Icons.AutoMirrored.Outlined.InsertDriveFile
     }
-}
+
+internal val FileKind.hue: Hue
+    get() = when (this) {
+        FileKind.FOLDER -> Hue.FOLDER
+        FileKind.IMAGE -> Hue.IMAGE
+        FileKind.VIDEO -> Hue.VIDEO
+        FileKind.AUDIO -> Hue.AUDIO
+        FileKind.PDF -> Hue.PDF
+        FileKind.WORD -> Hue.WORD
+        FileKind.SHEET -> Hue.SHEET
+        FileKind.SLIDES -> Hue.SLIDES
+        FileKind.EBOOK -> Hue.EBOOK
+        FileKind.CODE -> Hue.CODE
+        FileKind.DATA -> Hue.DATA
+        FileKind.SHELL -> Hue.SHELL
+        FileKind.DATABASE -> Hue.DATABASE
+        FileKind.FONT -> Hue.FONT
+        FileKind.SUBTITLE -> Hue.VIDEO
+        FileKind.CERTIFICATE -> Hue.CERTIFICATE
+        FileKind.VAULT -> Hue.VAULT
+        FileKind.DISK -> Hue.ARCHIVE
+        FileKind.PACKAGE -> Hue.PACKAGE
+        FileKind.LINK -> Hue.PLAIN
+        FileKind.ARCHIVE -> Hue.ARCHIVE
+        FileKind.TEXT -> Hue.DOCUMENT
+        FileKind.OTHER -> Hue.PLAIN
+    }
 
 /** Badge fills for languages with a colour people already associate with them; the rest use [Hue.CODE]. */
 private val LANGUAGE_FILL: Map<String, Color> = buildMap {
@@ -219,7 +212,7 @@ internal fun badgeFill(entry: Entry, kind: FileKind): Color? =
     if (kind == FileKind.CODE) LANGUAGE_FILL[entry.name.substringAfterLast('.', "").lowercase()] else null
 
 internal fun badgeLabel(entry: Entry, kind: FileKind): String? =
-    entry.name.substringAfterLast('.', "").takeIf { kind.labelled && it.length in 1..4 }?.uppercase()
+    entry.name.substringAfterLast('.', "").takeIf { (kind == FileKind.CODE || kind == FileKind.DATA) && it.length in 1..4 }?.uppercase()
 
 @Composable
 internal fun fileColor(entry: Entry) = when {
@@ -229,15 +222,7 @@ internal fun fileColor(entry: Entry) = when {
     else -> MaterialTheme.colorScheme.onSurfaceVariant
 }
 
-internal fun formatBytes(bytes: Long?): String {
-    if (bytes == null) return "Unknown size"
-    if (bytes < 1024) return "$bytes B"
-    val units = arrayOf("KiB", "MiB", "GiB", "TiB", "PiB", "EiB")
-    var value = bytes.toDouble() / 1024.0
-    var index = 0
-    while (value >= 1024 && index < units.lastIndex) { value /= 1024; index++ }
-    return String.format(Locale.getDefault(), if (value >= 10) "%.0f %s" else "%.1f %s", value, units[index])
-}
+internal fun formatBytes(bytes: Long?): String = bytes?.let(::formatByteCount) ?: "Unknown size"
 
 internal fun formatDate(millis: Long): String = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(millis))
 

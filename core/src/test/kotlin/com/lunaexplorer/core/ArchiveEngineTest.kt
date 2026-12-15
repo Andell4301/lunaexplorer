@@ -149,6 +149,49 @@ class ArchiveEngineTest {
         assertEquals(steps.first().entriesTotal, steps.last().entriesDone)
     }
 
+    @Test fun `zip reports uncompressed bytes while a member is still transferring`() = runBlocking {
+        val text = "abcd".repeat(128 * 1024)
+        val item = storage.file(source, "large.txt", text)
+        val created = engine.create(listOf(item), destination, "large.zip", ArchiveOptions()).toList()
+        val extracted = engine.extract(requireNotNull(created.last().produced), destination, null).toList()
+        for (steps in listOf(created, extracted)) {
+            assertTrue(steps.any { it.currentName == "large.txt" && it.entriesDone == 0 &&
+                it.bytesDone in 1L until text.length.toLong() && it.bytesTotal == text.length.toLong() })
+            assertTrue(steps.zipWithNext().all { (before, after) -> before.bytesDone <= after.bytesDone })
+            assertEquals(text.length.toLong(), steps.last().bytesDone)
+            assertEquals(1, steps.last().entriesDone)
+        }
+    }
+
+    @Test fun `single stream archives report partial bytes even when sizes are unknown`() = runBlocking {
+        val text = "abcd".repeat(128 * 1024)
+        val item = storage.file(source, "large.txt", text)
+        storage.unknownMetadata = true
+        val created = engine.create(listOf(item), destination, "large.txt.gz", ArchiveOptions(ArchiveFormat.GZIP)).toList()
+        val extracted = engine.extract(requireNotNull(created.last().produced), destination, null).toList()
+        for (steps in listOf(created, extracted)) {
+            assertTrue(steps.any { it.currentName == "large.txt" && it.bytesDone in 1L until text.length.toLong() })
+            assertTrue(steps.all { it.bytesTotal == null })
+            assertEquals(text.length.toLong(), steps.last().bytesDone)
+        }
+    }
+
+    @Test fun `tar streams known sizes and still archives files whose size is unavailable`() = runBlocking {
+        val text = "abcd".repeat(128 * 1024)
+        val item = storage.file(source, "large.txt", text)
+        for (unknown in listOf(false, true)) {
+            storage.unknownMetadata = unknown
+            val created = engine.create(listOf(item), destination, "$unknown.tar", ArchiveOptions(ArchiveFormat.TAR)).toList()
+            assertTrue(created.any { it.bytesDone in 1L until text.length.toLong() })
+            assertEquals(if (unknown) null else text.length.toLong(), created.last().bytesTotal)
+            val into = storage.folder(storage.root, "tar-$unknown")
+            val extracted = engine.extract(requireNotNull(created.last().produced), into, null).toList()
+            assertTrue(extracted.any { !it.complete && it.entriesDone == 1 && it.entriesTotal == 1 &&
+                it.bytesDone == text.length.toLong() })
+            assertEquals(text, storage.text(requireNotNull(storage.childRef(into, "large.txt"))))
+        }
+    }
+
     @Test fun `a failed output close leaves neither an archive nor its staging file`() {
         val item = storage.file(source, "data.bin", "content")
         val failing = object : StorageProvider by storage {
@@ -245,7 +288,23 @@ class ArchiveEngineTest {
         val steps = engine.extract(archive, into, null).toList()
         assertTree(into)
         assertTrue(steps.last().complete)
+        assertTrue(steps.any { it.bytesDone in 1L until steps.last().bytesDone && it.bytesTotal == steps.last().bytesDone })
         assertTrue(steps.any { it.currentName == "notes/nested/two.txt" })
+    }
+
+    @Test fun `indexed archives count explicit folders and empty files but exclude unnamed members`() = runBlocking {
+        val members = tree + mapOf("./.." to bytesOf("skipped"), "empty" to bytesOf(""))
+        val expectedBytes = tree.values.sumOf { it?.size?.toLong() ?: 0L }
+        for ((extension, bytes) in listOf("zip" to jdkZipBytes(members), "7z" to sevenZBytes(members))) {
+            val archive = storedArchive("bundle.$extension", bytes)
+            val into = storage.folder(storage.root, "from-$extension")
+            val steps = engine.extract(archive, into, null).toList().filter { !it.complete && it.target == null }
+            val expected = tree.size + 1
+            assertTrue(steps.all { it.entriesTotal == expected && it.bytesTotal == expectedBytes })
+            assertEquals(expected, steps.last().entriesDone)
+            assertEquals("empty", steps.last().currentName)
+            assertTree(into)
+        }
     }
 
     @Test fun `a 7z over a channel is extracted without staging`() = runBlocking {
@@ -287,7 +346,12 @@ class ArchiveEngineTest {
         for ((bytes, label) in listOf(ArchiveFixtureData.RAR4_SOLID to "rar4", ArchiveFixtureData.RAR5_SOLID to "rar5")) {
             val archive = storedArchive("solid-$label.rar", bytes)
             val into = storage.folder(storage.root, "from-solid-$label")
-            engine.extract(archive, into, null).last()
+            val steps = engine.extract(archive, into, null).toList()
+            val first = steps.first { it.target == null }
+            assertEquals(9, first.entriesTotal)
+            assertEquals(0, first.entriesDone)
+            assertEquals("file1.txt", first.currentName)
+            assertTrue(steps.any { it.bytesDone in 1L until steps.last().bytesDone && it.bytesTotal == steps.last().bytesDone })
             for (index in 1..9) assertEquals("file$index\n", storage.text(storage.childRef(into, "file$index.txt")!!))
         }
     }

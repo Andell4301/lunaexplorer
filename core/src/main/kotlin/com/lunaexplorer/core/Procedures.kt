@@ -3,14 +3,41 @@ package com.lunaexplorer.core
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 
 @Serializable
-data class ProcedureLocation(val ref: NodeRef, val children: List<String> = emptyList())
+data class ProcedureLocation(
+    @SerialName("ref") internal val anchor: NodeRef?,
+    val children: List<String> = emptyList(),
+    internal val boundFolder: Boolean = false,
+) {
+    val isCurrentFolder: Boolean get() = anchor == null
+    val ref: NodeRef get() = requireNotNull(anchor) { "Choose a folder for this procedure" }
+
+    companion object {
+        fun currentFolder(children: List<String> = emptyList()) = ProcedureLocation(null, children)
+    }
+}
+
+val List<ProcedureStep>.requiresCurrentFolder: Boolean get() = any { step ->
+    step.destination?.isCurrentFolder == true || step.sources.any { it.location.isCurrentFolder }
+}
+
+fun List<ProcedureStep>.inFolder(folder: NodeRef): List<ProcedureStep> {
+    require(!folder.isVaultEntry) { "Stored procedures cannot use vault folders" }
+    validateProcedureSteps(this)
+    fun ProcedureLocation.bind() = if (isCurrentFolder) copy(anchor = folder, boundFolder = true) else this
+    return map { step ->
+        step.copy(sources = step.sources.map { it.copy(location = it.location.bind()) }, destination = step.destination?.bind())
+    }
+}
 
 private val procedurePlaceholder = Regex("\\{\\{(date|time|datetime)\\}\\}|\\{(date|time|datetime)\\}")
 
@@ -19,6 +46,7 @@ fun containsProcedurePlaceholder(value: String): Boolean = procedurePlaceholder.
 fun escapeProcedurePlaceholders(value: String): String = procedurePlaceholder.replace(value) { "{${it.value}}" }
 
 class ProcedureNames(time: LocalDateTime = LocalDateTime.now()) {
+    internal val timeMillis = time.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
     private val values = mapOf(
         "date" to time.format(DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ROOT)),
         "time" to time.format(DateTimeFormatter.ofPattern("HH-mm-ss", Locale.ROOT)),
@@ -30,7 +58,6 @@ class ProcedureNames(time: LocalDateTime = LocalDateTime.now()) {
     }
 }
 
-enum class ProcedureEntryKind { FILES, FOLDERS, ALL }
 enum class ProcedureControl { STOP }
 enum class ProcedureConditionTest { SUCCEEDED, FAILED, SKIPPED, HAS_OUTPUT, NO_OUTPUT }
 enum class ProcedureConditionMatch { ALL, ANY }
@@ -49,6 +76,7 @@ data class ProcedureTagAction(
 
 interface ProcedureTags {
     suspend fun tagged(tag: String): Set<NodeRef>
+    suspend fun snapshot(): Map<NodeRef, FileAnnotation> = error("File annotations are unavailable")
     suspend fun change(refs: List<NodeRef>, tag: String, add: Boolean)
 }
 
@@ -71,6 +99,18 @@ data class ProcedureStepResult(
     val outputCount: Int = 0,
 )
 
+enum class ProcedureDepth(val label: String) {
+    TOP_LEVEL("Top level only"), ALL_LEVELS("All levels"), SUBFOLDERS_ONLY("Subfolders only");
+
+    val recursive get() = this != TOP_LEVEL
+
+    internal fun includes(topLevel: Boolean) = when (this) {
+        TOP_LEVEL -> topLevel
+        ALL_LEVELS -> true
+        SUBFOLDERS_ONLY -> !topLevel
+    }
+}
+
 @Serializable
 data class ProcedureSource(
     val location: ProcedureLocation,
@@ -78,7 +118,15 @@ data class ProcedureSource(
     val recursive: Boolean = false,
     val kind: ProcedureEntryKind = ProcedureEntryKind.FILES,
     val tag: String? = null,
-)
+    val filters: ProcedureFilters = ProcedureFilters(),
+    val subfoldersOnly: Boolean = false,
+) {
+    val matchDepth: ProcedureDepth get() = when {
+        subfoldersOnly -> ProcedureDepth.SUBFOLDERS_ONLY
+        recursive -> ProcedureDepth.ALL_LEVELS
+        else -> ProcedureDepth.TOP_LEVEL
+    }
+}
 
 @Serializable
 data class ProcedureStep(
@@ -99,20 +147,45 @@ data class ProcedureStep(
     val ignoreMissingSources: Boolean = false,
     val tagAction: ProcedureTagAction? = null,
     val copyChanges: ProcedureCopyChanges? = null,
+    val deleteEmptyFolders: Boolean = false,
+    val folderDepth: ProcedureDepth = ProcedureDepth.ALL_LEVELS,
 ) {
     val isCopyAction get() = type == OperationType.COPY && control == null && tagAction == null
 
     fun validate() {
         require(id.isNotEmpty()) { "A step ID is required" }
-        require(destination?.ref?.isVaultEntry != true && sources.none { it.location.ref.isVaultEntry }) {
+        require(folderDepth == ProcedureDepth.ALL_LEVELS || deleteEmptyFolders || copyChanges != null) {
+            "Set the scope on each matching source"
+        }
+        require(destination?.anchor?.isVaultEntry != true && sources.none { it.location.anchor?.isVaultEntry == true }) {
             "Vault locations belong to an unlocked session and cannot be saved in a procedure"
         }
         sources.forEach { source ->
             require(source.pattern == null || source.pattern.isNotEmpty()) { "A pattern is required" }
             require(source.tag == null || source.tag.isNotBlank()) { "Enter a tag" }
             require(source.location.children.all(::validProcedureChild)) { "Invalid child name" }
+            require(source.pattern != null || source.filters.rules.isEmpty()) { "Custom filters require Match names" }
+            require(!source.subfoldersOnly || source.pattern != null && source.recursive) {
+                "Subfolders only requires a recursive match"
+            }
+            source.filters.validate()
+            if (!deleteEmptyFolders && source.pattern == null && source.location.children.isEmpty() &&
+                (source.location.isCurrentFolder || source.location.boundFolder)) {
+                require(type != OperationType.DELETE && type != OperationType.MOVE && type != OperationType.RENAME &&
+                    type != OperationType.EXTRACT_ARCHIVE) {
+                    "Choose a child path or match items inside the current folder"
+                }
+            }
         }
         require(destination?.children?.all(::validProcedureChild) != false) { "Invalid child name" }
+        if (deleteEmptyFolders) {
+            val source = sources.singleOrNull()
+            require(source != null && source.pattern == null && source.tag == null) { "Choose one folder" }
+            require(type == OperationType.DELETE && control == null && destination == null && name == null && archive == null &&
+                !createDestination && !keepVersions && tagAction == null && copyChanges == null &&
+                conflictPolicy == ConflictPolicy.ASK) { "Delete empty folders only accepts a source folder" }
+            return
+        }
         if (control == ProcedureControl.STOP) {
             require(sources.isEmpty() && destination == null && name == null && archive == null &&
                 !createDestination && !keepVersions && !ignoreMissingSources && tagAction == null && copyChanges == null) {
@@ -177,6 +250,11 @@ data class ProcedureStep(
 private fun validProcedureChild(name: String): Boolean =
     name.isNotEmpty() && name != "." && name != ".." && '/' !in name && '\u0000' !in name
 
+internal fun validateProcedureRun(steps: List<ProcedureStep>) {
+    require(!steps.requiresCurrentFolder) { "Choose a folder for this procedure" }
+    validateProcedureSteps(steps)
+}
+
 fun validateProcedureSteps(steps: List<ProcedureStep>) {
     require(steps.isNotEmpty()) { "Add an action" }
     val previous = mutableMapOf<String, ProcedureStep>()
@@ -225,6 +303,14 @@ class ProcedurePlanner(
         currentCoroutineContext().ensureActive()
         step.validate()
         if (step.control == ProcedureControl.STOP || step.tagAction != null) return emptyList()
+        if (step.deleteEmptyFolders) {
+            val location = step.sources.single().location.expand(names)
+            val root = sourceLocation(location, step.ignoreMissingSources, null) ?: return emptyList()
+            val folders = emptyFolders(root, step.folderDepth, null)
+            if (folders.isEmpty()) return emptyList()
+            return listOf(OperationRequest(type = OperationType.DELETE, sources = folders.map { it.entry.ref },
+                emptyFolderRoot = root.entry.ref, emptyFolderDepth = step.folderDepth))
+        }
         if (step.copyChanges != null) {
             val scope = copyChangesScope(step, names, "")
             val backup = planCopyChanges(step, scope)
@@ -272,13 +358,26 @@ class ProcedurePlanner(
         names: ProcedureNames,
         onLocation: ((ProcedureLocation) -> Unit)? = null,
     ): List<ProcedureMatch> {
+        if (step.deleteEmptyFolders) {
+            val location = step.sources.single().location.expand(names)
+            val root = sourceLocation(location, step.ignoreMissingSources, onLocation) ?: return emptyList()
+            return emptyFolders(root, step.folderDepth, location.children)
+        }
         val selected = linkedMapOf<NodeRef, ProcedureMatch>()
         val tagMatches = mutableMapOf<String, Set<NodeRef>>()
+        val annotations = if (step.sources.any { it.filters.needsAnnotations }) tagStore().snapshot() else emptyMap()
+        val target = step.destination
+        val exclude = if (target != null && (step.type == OperationType.MOVE || step.type == OperationType.COPY) &&
+            step.sources.any { it.pattern != null && (it.location.boundFolder || target.boundFolder) }) {
+            val found = inspectProcedureLocation(registry, target.expand(names))
+            found.entry.ref.takeIf { found.missing.isEmpty() }
+        } else null
         for (source in step.sources) {
             currentCoroutineContext().ensureActive()
             val expanded = source.copy(location = source.location.expand(names), pattern = source.pattern?.let(names::expand))
             val tagged = source.tag?.let { tag -> tagMatches.getOrPut(tag) { tagStore().tagged(tag) } }
-            for (match in select(expanded, step.ignoreMissingSources, tagged, step.tagAction != null, onLocation)) {
+            for (match in select(expanded, step.ignoreMissingSources, tagged, step.tagAction != null, onLocation,
+                exclude, names, annotations)) {
                 selected[match.entry.ref] = match
             }
         }
@@ -366,10 +465,81 @@ class ProcedurePlanner(
                     ?: throw StorageException(StorageError.NOT_FOUND, "Created folder not found: $name")
             }
             requireFolder(child)
+            if (location.boundFolder) require(!child.link) { "Cannot follow links from the current folder" }
             entry = child
             throughLink = throughLink || entry.link
         }
         return entry
+    }
+
+    private suspend fun sourceLocation(
+        source: ProcedureLocation,
+        ignoreMissing: Boolean,
+        onLocation: ((ProcedureLocation) -> Unit)?,
+    ): ProcedureLocationLookup? {
+        var location = source
+        return try {
+            val found = inspectProcedureLocation(registry, location)
+            location = found.location
+            found.missing.firstOrNull()?.let { throw StorageException(StorageError.NOT_FOUND, "Item not found: $it") }
+            found
+        } catch (failure: StorageException) {
+            currentCoroutineContext().ensureActive()
+            if (ignoreMissing && failure.reason == StorageError.NOT_FOUND) return null
+            throw failure
+        } finally {
+            onLocation?.invoke(location)
+        }
+    }
+
+    private suspend fun emptyFolders(
+        root: ProcedureLocationLookup,
+        depth: ProcedureDepth,
+        previewPath: List<String>?,
+    ): List<ProcedureMatch> {
+        val provider = registry.provider(root.entry.ref)
+        requireFolder(root.entry)
+        if (root.throughLink || provider.namesEqual(root.entry.name, RecycleBin.FOLDER) ||
+            Feature.PREFIX_FOLDERS in provider.features) {
+            throw StorageException(StorageError.UNSUPPORTED, "Cannot clean up this folder")
+        }
+        class Folder(val entry: Entry, val parent: Folder?) {
+            var retained = false
+        }
+        val folders = mutableListOf(Folder(root.entry, null))
+        val visited = mutableSetOf(root.entry.ref)
+        var index = 0
+        while (index < folders.size) {
+            currentCoroutineContext().ensureActive()
+            val folder = folders[index++]
+            if (!depth.recursive && folder.parent != null) {
+                folder.retained = provider.list(folder.entry.ref, complete = true).firstOrNull { it.isNotEmpty() } != null
+                continue
+            }
+            provider.list(folder.entry.ref, complete = true).collect { batch ->
+                for (child in batch) {
+                    currentCoroutineContext().ensureActive()
+                    if (!child.directory || child.link || provider.namesEqual(child.name, RecycleBin.FOLDER)) {
+                        folder.retained = true
+                    } else {
+                        if (!visited.add(child.ref)) throw StorageException(StorageError.IO, "Folder cycle detected")
+                        folders += Folder(child, folder)
+                    }
+                }
+            }
+        }
+        // A parent becomes empty only if every child folder will be removed first.
+        val selected = mutableListOf<ProcedureMatch>()
+        for (folder in folders.asReversed()) {
+            currentCoroutineContext().ensureActive()
+            val parent = folder.parent ?: continue
+            if (folder.retained || !depth.includes(topLevel = parent.parent == null)) parent.retained = true else {
+                val path = if (previewPath == null) emptyList() else previewPath.ifEmpty { listOf(root.entry.name) } +
+                    generateSequence(parent) { it.parent }.takeWhile { it.parent != null }.map { it.entry.name }.toList().asReversed()
+                selected += ProcedureMatch(folder.entry, path)
+            }
+        }
+        return selected
     }
 
     private suspend fun select(
@@ -378,20 +548,11 @@ class ProcedurePlanner(
         tagged: Set<NodeRef>?,
         includeInsideMatches: Boolean,
         onLocation: ((ProcedureLocation) -> Unit)?,
+        exclude: NodeRef?,
+        names: ProcedureNames,
+        annotations: Map<NodeRef, FileAnnotation>,
     ): List<ProcedureMatch> {
-        var location = source.location
-        val root = try {
-            val found = inspectProcedureLocation(registry, location)
-            location = found.location
-            found.missing.firstOrNull()?.let { throw StorageException(StorageError.NOT_FOUND, "Item not found: $it") }
-            found.entry
-        } catch (failure: StorageException) {
-            currentCoroutineContext().ensureActive()
-            if (ignoreMissing && failure.reason == StorageError.NOT_FOUND) return emptyList()
-            throw failure
-        } finally {
-            onLocation?.invoke(location)
-        }
+        val root = sourceLocation(source.location, ignoreMissing, onLocation)?.entry ?: return emptyList()
         val pattern = source.pattern
         if (pattern == null) {
             if (tagged != null && root.ref !in tagged) return emptyList()
@@ -403,26 +564,30 @@ class ProcedurePlanner(
         val pending = ArrayDeque<Pair<NodeRef, List<String>>>()
         val visited = mutableSetOf<NodeRef>()
         val selected = mutableListOf<ProcedureMatch>()
-        val parentNames = if (onLocation == null) emptyList() else source.location.children.ifEmpty { listOf(root.name) }
-        pending.addLast(root.ref to parentNames)
+        val match = source.filters.takeIf { it.rules.isNotEmpty() }?.matcher(names)
+        val needsPath = source.filters.needsPath
+        val depth = source.matchDepth
+        val base = if (onLocation == null) emptyList() else source.location.children.ifEmpty { listOf(root.name) }
+        pending.addLast(root.ref to emptyList())
         while (pending.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
             val (folder, parents) = pending.removeFirst()
             if (!visited.add(folder)) throw StorageException(StorageError.IO, "Folder cycle detected")
-            registry.provider(folder).list(folder, complete = true).collect { batch ->
+            val provider = registry.provider(folder)
+            val matchHere = folder != exclude && depth.includes(topLevel = folder == root.ref)
+            provider.list(folder, complete = true).collect { batch ->
                 for (entry in batch) {
                     currentCoroutineContext().ensureActive()
-                    val kindMatches = when (source.kind) {
-                        ProcedureEntryKind.FILES -> !entry.directory
-                        ProcedureEntryKind.FOLDERS -> entry.directory
-                        ProcedureEntryKind.ALL -> true
-                    }
-                    val selectedEntry = kindMatches && matchesProcedurePattern(pattern, entry.name) && (tagged == null || entry.ref in tagged)
+                    if (entry.ref == exclude) continue
+                    if (source.location.boundFolder && entry.directory && provider.namesEqual(entry.name, RecycleBin.FOLDER)) continue
+                    val selectedEntry = matchHere && source.kind.matches(entry) &&
+                        matchesProcedurePattern(pattern, entry.name) && (tagged == null || entry.ref in tagged) &&
+                        (match == null || match(entry, if (needsPath) (parents + entry.name).joinToString("/") else "", annotations[entry.ref]))
                     if (selectedEntry) {
-                        selected += ProcedureMatch(entry, parents)
+                        selected += ProcedureMatch(entry, if (onLocation == null) emptyList() else base + parents)
                     }
-                    if ((!selectedEntry || includeInsideMatches) && source.recursive && entry.directory && !entry.link) {
-                        pending.addLast(entry.ref to if (parents.isEmpty()) parents else parents + entry.name)
+                    if ((!selectedEntry || includeInsideMatches) && depth.recursive && entry.directory && !entry.link) {
+                        pending.addLast(entry.ref to if (onLocation != null || needsPath) parents + entry.name else emptyList())
                     }
                 }
             }
@@ -447,7 +612,7 @@ class ProcedurePlanner(
 
 }
 
-internal fun matchesProcedurePattern(pattern: String, name: String): Boolean {
+internal fun matchesProcedurePattern(pattern: String, name: String, ignoreCase: Boolean = false): Boolean {
     var patternAt = 0
     var nameAt = 0
     var starAt = -1
@@ -458,7 +623,7 @@ internal fun matchesProcedurePattern(pattern: String, name: String): Boolean {
                 starAt = patternAt++
                 starEnd = nameAt
             }
-            patternAt < pattern.length && (pattern[patternAt] == '?' || pattern[patternAt] == name[nameAt]) -> {
+            patternAt < pattern.length && (pattern[patternAt] == '?' || pattern[patternAt].equals(name[nameAt], ignoreCase)) -> {
                 patternAt++
                 nameAt++
             }
@@ -484,12 +649,14 @@ internal data class ProcedureLocationLookup(val entry: Entry, val missing: List<
 
 internal suspend fun inspectProcedureLocation(registry: ProviderRegistry, location: ProcedureLocation): ProcedureLocationLookup {
     var entry = registry.provider(location.ref).stat(location.ref)
+    if (location.boundFolder) require(entry.directory && !entry.link) { "Choose a folder without links" }
     var throughLink = entry.link
     for ((index, name) in location.children.withIndex()) {
         currentCoroutineContext().ensureActive()
         if (!entry.directory) throw StorageException(StorageError.UNSUPPORTED, "Not a folder")
         val child = registry.provider(entry.ref).child(entry.ref, name)
             ?: return ProcedureLocationLookup(entry, location.children.drop(index), throughLink)
+        if (location.boundFolder) require(!child.link) { "Cannot follow links from the current folder" }
         entry = child
         throughLink = throughLink || entry.link
     }

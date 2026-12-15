@@ -47,8 +47,27 @@ class ArchiveOperationTest {
         assertFalse("Its staging file is gone", storage.hasStages())
         val progress = events.filterIsInstance<OperationEvent.Progress>()
         assertTrue("Members are named as they are written", progress.any { it.currentName.isNotEmpty() })
+        assertTrue(progress.all { it.phase == ProgressPhase.COMPRESSING })
         assertTrue("Every source size is known, so the total is too", progress.all { it.totalBytes != null })
         assertEquals(destination, result.outcomes.single().destination?.let { storage.parentOf(it) })
+    }
+
+    @Test fun `archive verification is distinct from transferring the members`() = runBlocking {
+        val create = createRequest(sources(3)).copy(deleteAfterArchive = true)
+        val events = mutableListOf<OperationEvent.Progress>()
+        assertTrue(engine.run(create) { if (it is OperationEvent.Progress) events += it }.successful)
+        val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
+        val extract = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = sourceFolder, deleteAfterArchive = true)
+        assertTrue(engine.run(extract) { if (it is OperationEvent.Progress) events += it }.successful)
+        for (phase in listOf(ProgressPhase.COMPRESSING, ProgressPhase.EXTRACTING)) {
+            val last = events.indexOfLast { it.phase == phase }
+            val check = events[last + 1]
+            assertEquals(ProgressPhase.VERIFYING, check.phase)
+            assertEquals("bundle.zip", check.currentName)
+            assertNull(check.phaseTotal)
+            assertEquals(events[last].bytesCopied, check.bytesCopied)
+        }
     }
 
     @Test fun aCancelledArchiveLeavesNoPartialFile() = runBlocking {
@@ -106,7 +125,7 @@ class ArchiveOperationTest {
     }
 
     @Test fun extractingAnArchiveRecordsItsDestinationBeforeWritingMembers() = runBlocking {
-        val refs = sources(3)
+        val refs = sources(3) + storage.file(sourceFolder, "empty.txt", "")
         assertTrue(engine.run(createRequest(refs)).successful)
         val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
 
@@ -122,8 +141,16 @@ class ArchiveOperationTest {
         val journal = events.filterIsInstance<OperationEvent.Journal>()
         assertTrue("The folder members land in is on record before any of them",
             journal.any { it.phase == JournalPhase.IN_PLACE && it.artifact == unpacked })
-        // A streamed archive's member count is unknown until it ends, so totalItems stays 0.
-        assertTrue(events.filterIsInstance<OperationEvent.Progress>().all { it.totalItems == 0 })
+        val progress = events.filterIsInstance<OperationEvent.Progress>()
+        assertTrue(progress.isNotEmpty())
+        assertTrue(progress.all { it.totalItems == refs.size && it.phase == ProgressPhase.EXTRACTING })
+        assertEquals(refs.size, progress.last().completedItems)
+        assertEquals("empty.txt", progress.last().currentName)
+        assertEquals(progress.last().totalBytes, progress.last().bytesCopied)
+        assertTrue(events.indexOfFirst { it is OperationEvent.Journal && it.phase == JournalPhase.IN_PLACE } <
+            events.indexOf(progress.first()))
+        assertTrue(events.indexOf(progress.last()) <
+            events.indexOfFirst { it is OperationEvent.Journal && it.phase == JournalPhase.PUBLISHED })
     }
 
     @Test fun `a new extraction folder is journalled even when the zip cannot be opened`() = runBlocking {
@@ -534,6 +561,31 @@ class ArchiveOperationTest {
 
         assertTrue(failure is CancellationException)
         assertTrue(storage.exists(archive))
+    }
+
+    @Test fun `cancelling a member in progress discards its staged replacement and retains the archive`() = runBlocking {
+        val body = "abcd".repeat(128 * 1024)
+        val ref = storage.file(sourceFolder, "large.txt", body)
+        assertTrue(engine.run(createRequest(listOf(ref))).successful)
+        val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
+        val existing = storage.file(destination, "large.txt", "original")
+        val request = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+            destination = destination, deleteAfterArchive = true, conflictPolicy = ConflictPolicy.MERGE)
+
+        val failure = runCatching {
+            engine.run(request) { event ->
+                if (event is OperationEvent.Progress && event.phase == ProgressPhase.EXTRACTING &&
+                    event.bytesCopied in 1L until body.length) {
+                    assertTrue(storage.hasStages())
+                    throw CancellationException("Stop")
+                }
+            }
+        }.exceptionOrNull()
+
+        assertTrue(failure is CancellationException)
+        assertTrue(storage.exists(archive))
+        assertEquals("original", storage.text(existing))
+        assertFalse(storage.hasStages())
     }
 
     @Test fun `an unsupported seven z link retains the archive`() = runBlocking {

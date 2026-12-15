@@ -20,6 +20,78 @@ class OperationEngineTest {
     private fun request(source: NodeRef, type: OperationType = OperationType.COPY, policy: ConflictPolicy = ConflictPolicy.ASK) =
         OperationRequest(type = type, sources = listOf(source), destination = destination, conflictPolicy = policy)
 
+    @Test fun `folder progress separates the file being copied from its verification pass`() = runBlocking {
+        val folder = storage.folder(sourceFolder, "photos")
+        val bytes = 400_000L
+        storage.file(folder, "photo.png", "x".repeat(bytes.toInt()))
+        val progress = mutableListOf<OperationEvent.Progress>()
+        val result = engine.run(request(folder)) { if (it is OperationEvent.Progress) progress += it }
+        assertTrue(result.successful)
+        val copying = progress.first { it.phase == ProgressPhase.COPYING && it.currentName == "photo.png" }
+        assertEquals(bytes, copying.phaseTotal)
+        assertNull(copying.totalBytes)
+        val checking = progress.first { it.phase == ProgressPhase.VERIFYING }
+        assertEquals("photo.png", checking.currentName)
+        assertEquals(bytes, checking.phaseTotal)
+        assertTrue(checking.phaseBytes < bytes)
+        assertEquals(bytes, checking.bytesCopied)
+        assertTrue(progress.all { it.completedItems == 0 && it.totalItems == 1 && it.bytesCopied <= bytes })
+    }
+
+    @Test fun `cancelling while verifying a copy retains the original and removes staging`() = runBlocking {
+        val original = storage.file(sourceFolder, "file", "x".repeat(400_000))
+        try {
+            engine.run(request(original)) {
+                if (it is OperationEvent.Progress && it.phase == ProgressPhase.VERIFYING) throw CancellationException()
+            }
+            fail("Cancellation must propagate")
+        } catch (_: CancellationException) { }
+        assertTrue(storage.exists(original))
+        assertNull(storage.childRef(destination, "file"))
+        assertFalse(storage.hasStages())
+    }
+
+    @Test fun `recursive deletion reports child names without inflating the number of selected items`() = runBlocking {
+        val folder = storage.folder(sourceFolder, "old")
+        storage.file(folder, "note", "contents")
+        val other = storage.file(sourceFolder, "more", "contents")
+        val progress = mutableListOf<OperationEvent.Progress>()
+        val result = engine.run(OperationRequest(type = OperationType.DELETE, sources = listOf(folder, other))) {
+            if (it is OperationEvent.Progress) progress += it
+        }
+        assertTrue(result.successful)
+        val child = progress.first { it.currentName == "note" }
+        assertEquals(ProgressPhase.DELETING, child.phase)
+        assertEquals(0, child.completedItems)
+        assertEquals(2, child.totalItems)
+        assertNull(child.phaseTotal)
+    }
+
+    @Test fun `rapid copies preserve the final byte count of each selected source including a merge`() = runBlocking {
+        val files = (1..8).map { storage.file(sourceFolder, "item$it", "x".repeat(it)) }
+        val folder = storage.folder(sourceFolder, "folder")
+        storage.folder(destination, "folder")
+        storage.file(folder, "first", "data")
+        storage.file(folder, "second", "again")
+        val selected = files + folder
+        val last = mutableMapOf<NodeRef?, OperationEvent.Progress>()
+        val started = mutableListOf<NodeRef?>()
+        val operation = request(folder, policy = ConflictPolicy.MERGE).copy(sources = selected)
+        assertTrue(engine.run(operation) {
+            if (it is OperationEvent.Progress) {
+                if (it.phase == ProgressPhase.COPYING && it.phaseBytes == 0L) started += it.source
+                last[it.source] = it
+            }
+        }.successful)
+        assertEquals(files + listOf(folder, folder), started)
+        for ((index, ref) in selected.withIndex()) {
+            val progress = last.getValue(ref)
+            assertEquals(index, progress.completedItems)
+            assertEquals(selected.size, progress.totalItems)
+            assertEquals(index + 1L, progress.bytesCopied)
+        }
+    }
+
     @Test fun `a stale selection neither copies nor mutates a replaced source`() = runBlocking {
         val source = storage.file(sourceFolder, "original", "first")
         val selected = ExpectedOperationSource(storage.stat(source))
@@ -169,7 +241,12 @@ class OperationEngineTest {
         assertFalse(engine.run(move).successful)
         assertTrue(storage.exists(source))
         vault.commitFailure = null
-        assertTrue(engine.run(move).successful)
+        val progress = mutableListOf<OperationEvent.Progress>()
+        assertTrue(engine.run(move) { if (it is OperationEvent.Progress) progress += it }.successful)
+        val overwrite = progress.last()
+        assertEquals(ProgressPhase.OVERWRITING, overwrite.phase)
+        assertNull(overwrite.phaseTotal)
+        assertEquals(8L, overwrite.bytesCopied)
         assertFalse(storage.exists(source))
     }
 
@@ -205,6 +282,26 @@ class OperationEngineTest {
         }
         assertFalse(result.successful)
         assertEquals("content", storage.text(original))
+    }
+
+    @Test fun `a move rechecks both files after reporting source removal`() = runBlocking {
+        val vault = MemoryStorageProvider("${VAULT_PROVIDER_PREFIX}test")
+        val engine = OperationEngine(ProviderRegistry(listOf(storage, vault)))
+        for (changeSource in listOf(false, true)) {
+            val name = "note-$changeSource"
+            val original = storage.file(sourceFolder, name, "content")
+            val move = request(original, OperationType.MOVE).copy(destination = vault.root, vaultConfirmed = true)
+            val result = engine.run(move) { event ->
+                if (event is OperationEvent.Progress && event.phase == ProgressPhase.DELETING) {
+                    val published = requireNotNull(vault.childRef(vault.root, name))
+                    val output = if (changeSource) storage.openWrite(original) else vault.openWrite(published)
+                    output.use { it.write("changed".toByteArray()) }
+                }
+            }
+            assertFalse(result.successful)
+            assertEquals(if (changeSource) "changed" else "content", storage.text(original))
+            assertEquals(if (changeSource) "content" else "changed", vault.text(requireNotNull(vault.childRef(vault.root, name))))
+        }
     }
 
     @Test fun `a vault cannot import a folder containing its own backing through another storage alias`() = runBlocking {

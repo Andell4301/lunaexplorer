@@ -35,6 +35,7 @@ import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.PsdDocument
 import com.lunaexplorer.core.ReadBudget
+import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.isVaultEntry
 import java.io.File
@@ -49,6 +50,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
@@ -64,13 +66,11 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
     private val context = context.applicationContext
     private val resolver = this.context.contentResolver
     private val decoding = Dispatchers.IO.limitedParallelism(4)
-    private val failed: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
-    private val cache = object : LruCache<String, Bitmap>(
-        ((Runtime.getRuntime().maxMemory() / 1024) / 8).coerceIn(4 * 1024, 64 * 1024).toInt()
-    ) {
-        // At least 1: an entry of size 0 is never evicted.
-        override fun sizeOf(key: String, value: Bitmap) = (value.byteCount / 1024).coerceAtLeast(1)
-    }
+    // A covered vault or network listing can block every ordinary decoder while the import picker is open.
+    private val localPictures = Dispatchers.IO.limitedParallelism(4)
+    private val loadingPictures = ConcurrentHashMap<ThumbnailKey, CompletableDeferred<Unit>>()
+    private val failed: MutableSet<ThumbnailFailure> = Collections.newSetFromMap(ConcurrentHashMap())
+    private val cache = ThumbnailCache((Runtime.getRuntime().maxMemory() / 8).coerceIn(4L shl 20, 64L shl 20).toInt())
     private val vaultCache = VaultThumbnailCache(isVaultUnlocked)
 
     // Preview cost is enforced while reading and cannot be inferred from file size.
@@ -106,9 +106,10 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         return networkOf(source)
     }
 
-    fun cached(entry: Entry, sizePx: Int, networkBudget: Long = Long.MAX_VALUE, vaultLimit: Long = 0): Bitmap? =
-        if (entry.ref.isVaultEntry) vaultCache.get(VaultThumbnailKey(entry, sizePx, networkBudget, vaultLimit))
-        else cache.get(key(entry, sizePx))
+    fun cached(entry: Entry, sizePx: Int, networkBudget: Long = Long.MAX_VALUE, vaultLimit: Long = 0): Bitmap? {
+        val key = ThumbnailKey(entry, networkBudget, vaultLimit)
+        return if (entry.ref.isVaultEntry) vaultCache.get(key, sizePx) else cache.get(key, sizePx)
+    }
 
     internal fun setVaultThumbnailBudget(bytes: Int) = vaultCache.setBudget(bytes)
     internal fun setVaultThumbnailsForeground(foreground: Boolean) = vaultCache.setForeground(foreground)
@@ -117,23 +118,43 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
     /** For when what can be read has changed: a preview refused before may be possible now. */
     fun forgetFailures() = failed.clear()
 
+    private fun localPicture(entry: Entry): Boolean {
+        if (entry.directory || entry.ref.isVaultEntry || !entry.mimeType.startsWith("image/") || isPsd(entry) || isSvg(entry)) return false
+        val provider = try { registry.provider(entry.ref) } catch (_: StorageException) { return false }
+        return provider is PathAddressable && Feature.NETWORK !in provider.features
+    }
+
+    internal suspend fun preloadLocalPicture(entry: Entry, sizePx: Int) {
+        if ((entry.size ?: -1L) in 1..(16L shl 20) && localPicture(entry)) load(entry, sizePx, networkBudget = 0)
+    }
+
     suspend fun load(entry: Entry, sizePx: Int, networkBudget: Long = Long.MAX_VALUE, vaultLimit: Long = 0): Bitmap? {
         if (!supports(entry, networkBudget, vaultLimit)) return null
         val isVault = entry.ref.isVaultEntry
-        val vaultKey = if (isVault) VaultThumbnailKey(entry, sizePx, networkBudget, vaultLimit) else null
         val vaultId = entry.ref.provider
         if (isVault && isVaultUnlocked?.invoke(vaultId) == false) return null
-        val key = key(entry, sizePx)
-        (if (vaultKey == null) cache.get(key) else vaultCache.get(vaultKey))?.let { return it }
+        val key = ThumbnailKey(entry, networkBudget, vaultLimit)
+        (if (isVault) vaultCache.get(key, sizePx) else cache.get(key, sizePx))?.let { return it }
         if (entry.directory) return folderPreview(entry, key, sizePx, networkBudget)
         // Keyed by budget so a refused preview is retried when the allowance grows.
-        val failureKey = "$key|$networkBudget"
+        val local = localPicture(entry)
+        val failureKey = ThumbnailFailure(key, sizePx, if (local) 0 else networkBudget)
         if (!isVault && failureKey in failed) return null
         val caller = currentCoroutineContext().job
-        val pending = vaultKey?.let(vaultCache::begin)
+        val picture = if (local) CompletableDeferred<Unit>() else null
+        if (picture != null) {
+            while (true) {
+                val loading = loadingPictures.putIfAbsent(key, picture) ?: break
+                loading.await()
+                cache.get(key, sizePx)?.let { return it }
+                if (failureKey in failed) return null
+            }
+        }
+        val pending = if (isVault) vaultCache.begin(key) else null
         return try {
-            withContext(decoding) {
+            withContext(if (local) localPictures else decoding) {
                 if (isVault && isVaultUnlocked?.invoke(vaultId) == false) return@withContext null
+                if (!isVault) cache.get(key, sizePx)?.let { return@withContext it }
                 // decode() blocks this thread; cancellation reaches it through the signal.
                 val signal = CancellationSignal()
                 val maxBytes = if (isVault) minOf(networkBudget, vaultLimit) else networkBudget
@@ -155,23 +176,27 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
                 }
                 // A null caused by cancellation must not be cached as a failure.
                 caller.ensureActive()
-                if (vaultKey != null) {
+                if (isVault) {
                     if (isVaultUnlocked?.invoke(vaultId) == false) return@withContext null
-                    if (pending != null && bitmap != null) vaultCache.put(vaultKey, pending, bitmap)
+                    if (pending != null && bitmap != null) vaultCache.put(key, sizePx, pending, bitmap)
                     return@withContext bitmap
                 }
                 if (bitmap == null) return@withContext null.also { rememberFailure(failureKey) }
-                cache.put(key, bitmap)
+                cache.put(key, sizePx, bitmap)
                 bitmap
             }
         } finally {
+            if (picture != null) {
+                loadingPictures.remove(key, picture)
+                picture.complete(Unit)
+            }
             if (pending != null) vaultCache.finish(pending)
         }
     }
 
     // Only inspect the first listing batch to bound the cost of a folder preview.
-    private suspend fun folderPreview(entry: Entry, key: String, sizePx: Int, networkBudget: Long): Bitmap? {
-        val failureKey = "$key|$networkBudget"
+    private suspend fun folderPreview(entry: Entry, key: ThumbnailKey, sizePx: Int, networkBudget: Long): Bitmap? {
+        val failureKey = ThumbnailFailure(key, sizePx, networkBudget)
         if (failureKey in failed) return null
         val caller = currentCoroutineContext().job
         val provider = runCatching { registry.provider(entry.ref) }.getOrNull()
@@ -195,7 +220,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         }
         if (previews.isEmpty()) return null.also { rememberFailure(failureKey) }
         val collage = withContext(decoding) { stack(previews, sizePx) }
-        cache.put(key, collage)
+        cache.put(key, sizePx, collage)
         return collage
     }
 
@@ -247,14 +272,10 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         }
     }
 
-    private fun rememberFailure(key: String) {
+    private fun rememberFailure(key: ThumbnailFailure) {
         if (failed.size > 1024) failed.clear()
         failed.add(key)
     }
-
-    // Include size because providers may omit modification time.
-    private fun key(entry: Entry, sizePx: Int) =
-        "${entry.ref.provider}|${entry.ref.key}|${entry.modified}|${entry.size}|$sizePx"
 
     private fun vaultPreview(entry: Entry, sizePx: Int, signal: CancellationSignal, limit: Long, budget: ReadBudget?): Bitmap? {
         val provider = registry.provider(entry.ref)
@@ -427,21 +448,28 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         val input = openStream(ref, path, uri, budget, signal, channel) ?: return null
         var exif: ExifInterface? = null
-        input.buffered(EXIF_REWIND_LIMIT).use {
-            it.mark(EXIF_REWIND_LIMIT)
-            BitmapFactory.decodeStream(it, null, bounds)
+        val options = BitmapFactory.Options()
+        val pixels = input.buffered(EXIF_REWIND_LIMIT).use { stream ->
+            stream.mark(EXIF_REWIND_LIMIT)
+            BitmapFactory.decodeStream(stream, null, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            options.inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, sizePx)
             if (path == null && uri == null) {
                 exif = try {
-                    it.reset()
-                    ExifInterface(it)
+                    stream.reset()
+                    ExifInterface(stream)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) { null }
             }
+            signal.throwIfCanceled()
+            // Reuse the downloaded prefix unless unusually large metadata exhausted the rewind buffer.
+            try { stream.reset() } catch (_: IOException) { return@use null }
+            BitmapFactory.decodeStream(stream, null, options) ?: return null
         }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, sizePx) }
-        val bitmap = openStream(ref, path, uri, budget, signal, channel)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
+        val bitmap = pixels ?: openStream(ref, path, uri, budget, signal, channel)?.use {
+            BitmapFactory.decodeStream(it, null, options)
+        } ?: return null
         return orient(bitmap, if (path == null && uri == null) exif else orientation(path, uri))
     }
 
@@ -640,26 +668,40 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
     }
 }
 
-private data class VaultThumbnailKey(
+private data class ThumbnailKey(
     val ref: NodeRef,
     val modified: Long?,
     val version: String?,
     val size: Long?,
     val mimeType: String,
-    val sizePx: Int,
     val networkBudget: Long,
     val vaultLimit: Long,
 ) {
-    constructor(entry: Entry, sizePx: Int, networkBudget: Long, vaultLimit: Long) :
-        this(entry.ref, entry.modified, entry.version, entry.size, entry.mimeType, sizePx, networkBudget, vaultLimit)
+    constructor(entry: Entry, networkBudget: Long, vaultLimit: Long) :
+        this(entry.ref, entry.modified, entry.version, entry.size, entry.mimeType,
+            if (entry.ref.isVaultEntry) networkBudget else 0, if (entry.ref.isVaultEntry) vaultLimit else 0)
+}
+
+private data class ThumbnailFailure(val key: ThumbnailKey, val sizePx: Int, val networkBudget: Long)
+
+private data class Thumbnail(val sizePx: Int, val bitmap: Bitmap)
+
+private class ThumbnailCache(bytes: Int) : LruCache<ThumbnailKey, Thumbnail>(bytes) {
+    override fun sizeOf(key: ThumbnailKey, value: Thumbnail) =
+        value.bitmap.allocationByteCount.coerceAtLeast(if (key.ref.isVaultEntry) 1 else 1024)
+
+    fun get(key: ThumbnailKey, sizePx: Int) = get(key)?.takeIf { it.sizePx >= sizePx }?.bitmap
+
+    // A grid thumbnail also fills a smaller row. Don't replace it if the row finishes decoding later.
+    @Synchronized fun put(key: ThumbnailKey, sizePx: Int, bitmap: Bitmap) {
+        if (bitmap.allocationByteCount <= maxSize() && get(key, sizePx) == null) put(key, Thumbnail(sizePx, bitmap))
+    }
 }
 
 private class VaultThumbnailCache(private val isUnlocked: ((String) -> Boolean)?) {
     private var foreground = false
     private var budget = 0
-    private val bitmaps = object : LruCache<VaultThumbnailKey, Bitmap>(1) {
-        override fun sizeOf(key: VaultThumbnailKey, value: Bitmap) = value.allocationByteCount.coerceAtLeast(1)
-    }
+    private val bitmaps = ThumbnailCache(1)
     private val pending = mutableMapOf<Any, String>()
 
     @Synchronized fun setBudget(bytes: Int) {
@@ -685,21 +727,21 @@ private class VaultThumbnailCache(private val isUnlocked: ((String) -> Boolean)?
         }
     }
 
-    @Synchronized fun get(key: VaultThumbnailKey): Bitmap? = if (canRetain(key)) bitmaps.get(key) else null
+    @Synchronized fun get(key: ThumbnailKey, sizePx: Int): Bitmap? = if (canRetain(key)) bitmaps.get(key, sizePx) else null
 
     // Only a decode started with retention enabled may fill the current cache.
-    @Synchronized fun begin(key: VaultThumbnailKey): Any? =
+    @Synchronized fun begin(key: ThumbnailKey): Any? =
         if (canRetain(key)) Any().also { pending[it] = key.ref.provider } else null
 
-    @Synchronized fun put(key: VaultThumbnailKey, load: Any, bitmap: Bitmap) {
-        if (pending.remove(load) != null && canRetain(key) && bitmap.allocationByteCount <= budget) bitmaps.put(key, bitmap)
+    @Synchronized fun put(key: ThumbnailKey, sizePx: Int, load: Any, bitmap: Bitmap) {
+        if (pending.remove(load) != null && canRetain(key)) bitmaps.put(key, sizePx, bitmap)
     }
 
     @Synchronized fun finish(load: Any) {
         pending.remove(load)
     }
 
-    private fun canRetain(key: VaultThumbnailKey): Boolean =
+    private fun canRetain(key: ThumbnailKey): Boolean =
         foreground && budget > 0 && (key.version != null || key.modified != null) && isUnlocked?.invoke(key.ref.provider) == true
 }
 

@@ -56,12 +56,12 @@ internal class CopyChangesPlanner(private val registry: ProviderRegistry, privat
             }
         }
         val patterns = backup.exclusions.map { it.split('/') }
-        val compared = comparison.compare(scope.source, scope.destination, excluded = { path ->
+        val compared = comparison.compare(scope.source, scope.destination, recursive = step.folderDepth.recursive) { path ->
             patterns.any { pattern ->
                 if (pattern.size == 1) matchesProcedurePattern(pattern.single(), path.last())
                 else pattern.size == path.size && pattern.zip(path).all { (part, name) -> matchesProcedurePattern(part, name) }
             }
-        })
+        }
         require(compared.canCopyTo(FolderCopyDirection.LEFT_TO_RIGHT)) { "The destination folder is read-only" }
         val previous = history?.readCopies(scope).orEmpty()
         val selected = mutableListOf<FolderDifference>()
@@ -72,6 +72,7 @@ internal class CopyChangesPlanner(private val registry: ProviderRegistry, privat
         var destinationOnly = 0
         for (row in compared.rows) {
             currentCoroutineContext().ensureActive()
+            if (!step.folderDepth.includes(topLevel = row.path.size == 1)) continue
             val original = row.left
             val destination = row.right
             fun conflict(reason: String) {

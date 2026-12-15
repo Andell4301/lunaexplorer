@@ -24,10 +24,12 @@ import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import com.lunaexplorer.app.storage.VaultKind
 
-internal enum class SettingsDetail(val title: String, val page: SettingsPage) {
+internal enum class SettingsDetail(val title: String, val page: SettingsPage, val keywords: String = "") {
     MEDIA("Media categories", SettingsPage.FILES),
     DEFAULTS("Default apps", SettingsPage.FILES),
     FOLDERS("Per-folder display settings", SettingsPage.FILES),
+    LICENSES("Open source licenses", SettingsPage.ABOUT,
+        "licences open-source third-party third party notices copyright GPL libraries dependencies legal"),
 }
 
 internal data class SettingsLocation(
@@ -71,6 +73,7 @@ private val settingsIndex by lazy {
         for (page in SettingsPage.entries) addHit(page, page.title, keywords = when (page) {
             SettingsPage.VAULTS -> "encrypted gocryptfs Cryptomator LunaCrypt"
             SettingsPage.SIDEBAR -> "drawer navigation"
+            SettingsPage.LOGS -> "debug diagnostic logs record view save troubleshoot"
             SettingsPage.EXPLORER -> "customize action menus rearrange reorder hide show"
             SettingsPage.VIRTUAL_FOLDERS -> "saved searches indexed sources filters OCR full text"
             else -> ""
@@ -82,7 +85,7 @@ private val settingsIndex by lazy {
                 ExplorerSurface.SELECTION_BAR -> "bottom toolbar quick actions selected files"
                 ExplorerSurface.SELECTION_MORE -> "bottom sheet additional actions selected files"
             })
-        for (detail in SettingsDetail.entries) addHit(detail.page, detail.title, detail = detail)
+        for (detail in SettingsDetail.entries) addHit(detail.page, detail.title, detail = detail, keywords = detail.keywords)
         for (kind in NetworkKind.entries) {
             addHit(SettingsPage.NETWORK, kind.title, network = kind)
             if (kind != NetworkKind.SSH && kind != NetworkKind.WEBDAV) addHit(SettingsPage.NETWORK, "Network thumbnails",
@@ -125,11 +128,12 @@ private val settingsIndex by lazy {
         addHit(SettingsPage.VAULTS, "Vault thumbnails", keywords = "optional gocryptfs Cryptomator previews")
         addHit(SettingsPage.ACCESS, "Turn on full access", keywords = "storage permission")
         addHit(SettingsPage.ACCESS, "Add a location", keywords = "storage grant")
-        addHit(SettingsPage.TRANSFER, "Export settings", anchor = "Export", keywords = "backup settings file")
-        addHit(SettingsPage.TRANSFER, "Import settings", anchor = "Import",
+        addHit(SettingsPage.TRANSFER, "Export settings", keywords = "backup settings file")
+        addHit(SettingsPage.TRANSFER, "Import settings",
             keywords = "restore backup settings file credentials gocryptfs Cryptomator " +
                 SettingsRegistry.units.filter { it.sensitive }.joinToString(" ") { it.label })
-        addHit(SettingsPage.ABOUT, "Reset all settings")
+        addHit(SettingsPage.ADVANCED, "Reset all settings", keywords = "restore defaults")
+        addHit(SettingsPage.ABOUT, "App version", keywords = "release build number source GitHub")
         addHit(SettingsPage.LOGS, "View log")
         for (kind in ViewerAdvertising.kinds) addHit(SettingsPage.OPEN_WITH, kind.label)
         addHit(SettingsPage.OPEN_WITH, "Save with Luna favorites", keywords = "share pinned destinations bookmarks")
@@ -188,6 +192,7 @@ private val settingsIndex by lazy {
                 "vaults.moveOnVaultImport" -> "import files and folders vault copy move delete originals"
                 "vaults.thumbnailOverrides" -> "gocryptfs Cryptomator thumbnail previews override per vault"
                 "appearance.theme" -> "dark light follow system"
+                "appearance.accent" -> Accent.entries.joinToString(" ") { it.label }
                 "appearance.accentSeed" -> "custom hex hue saturation lightness"
                 "appearance.syntaxScheme" -> SyntaxScheme.entries.joinToString(" ") { it.label }
                 "home.tools", "sidebar.tools" -> HomeTool.entries.joinToString(" ", prefix = "reorder hide show ") { it.label }

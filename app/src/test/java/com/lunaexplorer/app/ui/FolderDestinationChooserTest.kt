@@ -31,8 +31,12 @@ import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -44,6 +48,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(RobolectricTestRunner::class)
@@ -68,6 +74,72 @@ class FolderDestinationChooserTest {
     private fun choose(name: String) {
         compose.waitUntil(5_000) { compose.onAllNodesWithText(name).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText(name).performClick()
+    }
+
+    @Test
+    @Config(sdk = [28])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `local import thumbnails load even when every browser decoder is waiting on another provider`() = runBlocking {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val image = File(harness.directory, "local.png")
+        val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        image.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        val slow = MemoryStorageProvider("slow")
+        val arrived = CountDownLatch(4)
+        val release = CompletableDeferred<Unit>()
+        harness.graph.providers.register(object : StorageProvider by slow {
+            override suspend fun openRead(ref: NodeRef): java.io.InputStream {
+                arrived.countDown()
+                release.await()
+                return slow.openRead(ref)
+            }
+        })
+        val loader = harness.viewModel.thumbnails
+        val pending = List(4) { index ->
+            val entry = slow.stat(slow.file(slow.root, "$index.png", "slow")).copy(mimeType = "image/png")
+            launch(Dispatchers.Default) { loader.load(entry, 128) }
+        }
+        try {
+            assertTrue(arrived.await(5, TimeUnit.SECONDS))
+            compose.setContent {
+                MaterialTheme {
+                    VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {}
+                }
+            }
+            choose("Harness")
+            compose.waitUntil(5_000) {
+                compose.onAllNodesWithTag("pickerThumbnail", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            }
+        } finally {
+            pending.forEach { it.cancel() }
+            release.complete(Unit)
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `the import picker prepares only a few local pictures beyond the visible rows`() = runBlocking {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        val provider = harness.graph.local
+        val pictures = List(48) { index ->
+            val file = File(harness.directory, "photo$index.png")
+            file.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            provider.stat(requireNotNull(provider.referenceTo(file.path)))
+        }
+        val loader = harness.viewModel.thumbnails
+        compose.setContent {
+            MaterialTheme {
+                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {}
+            }
+        }
+        choose("Harness")
+        compose.waitUntil(5_000) {
+            val visible = compose.onAllNodesWithTag("pickerCheckbox", useUnmergedTree = true).fetchSemanticsNodes().size
+            visible > 1 && pictures.take(visible + 1).all { loader.cached(it, 1) != null }
+        }
+        assertTrue(pictures.takeLast(12).all { loader.cached(it, 1) == null })
     }
 
     @Test

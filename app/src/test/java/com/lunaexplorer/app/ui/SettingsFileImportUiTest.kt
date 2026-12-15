@@ -33,7 +33,7 @@ class SettingsFileImportUiTest : RobolectricBrowserUiTest() {
             """.trimIndent())
         }
         openSettingsPage("Export and import")
-        compose.onNodeWithText("Import").performScrollTo().performClick()
+        compose.onNodeWithText("Import settings").performScrollTo().performClick()
         val viewModel = compose.runOnUiThread {
             val activity = compose.activity
             val request = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
@@ -45,7 +45,7 @@ class SettingsFileImportUiTest : RobolectricBrowserUiTest() {
 
         awaitText("Import 2")
         compose.onNodeWithText("Import 2").performScrollTo().performClick()
-        val importAction = hasText("Import") and hasClickAction()
+        val importAction = hasText("Import settings") and hasClickAction()
         awaitCondition("Settings from the backup are active", 10_000) {
             val preferences = viewModel.state.value.preferences
             preferences.showHidden && preferences.largeDeleteGb == 7 &&

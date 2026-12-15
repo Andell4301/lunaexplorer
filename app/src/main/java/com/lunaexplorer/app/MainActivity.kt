@@ -47,6 +47,7 @@ import com.lunaexplorer.app.ui.LunaActions
 import com.lunaexplorer.app.ui.LunaApp
 import com.lunaexplorer.app.model.ThemeMode
 import com.lunaexplorer.app.model.Overlay
+import com.lunaexplorer.app.work.OperationNotifications
 import com.lunaexplorer.app.work.ProcedureNotifications
 import com.lunaexplorer.app.terminal.TerminalService
 import com.lunaexplorer.core.Capability
@@ -61,6 +62,8 @@ import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.File
 import java.util.UUID
+
+private fun Intent.opensOperations() = action == ProcedureNotifications.ACTION || action == OperationNotifications.ACTION
 
 open class MainActivity : FragmentActivity() {
     private val graph get() = (application as LunaApplication).graph
@@ -139,7 +142,7 @@ open class MainActivity : FragmentActivity() {
         setIntent(intent)
         Shortcuts.folderFrom(intent)?.let { requestedFolder.value = it }
         ViewerAdvertising.fileRequestFrom(intent)?.let { requestedFile.value = it }
-        if (intent.action == ProcedureNotifications.ACTION) requestedQueue.value = true
+        if (intent.opensOperations()) requestedQueue.value = true
         if (intent.action == TerminalService.ACTION_OPEN) requestedTerminal.value = true
     }
 
@@ -170,7 +173,7 @@ open class MainActivity : FragmentActivity() {
         requestedFolder.value = Shortcuts.folderFrom(intent)
         // On recreation the ViewModel already holds whatever this intent opened.
         if (savedInstanceState == null) requestedFile.value = ViewerAdvertising.fileRequestFrom(intent)
-        if (savedInstanceState == null) requestedQueue.value = intent.action == ProcedureNotifications.ACTION
+        if (savedInstanceState == null) requestedQueue.value = intent.opensOperations()
         if (savedInstanceState == null) requestedTerminal.value = intent.action == TerminalService.ACTION_OPEN
         pictureInPicture = ActivityPictureInPicture(this)
         screenLock = AppScreenLock(this, vaultOverview, appGraph.appScreenLockGrace)
@@ -368,7 +371,7 @@ open class MainActivity : FragmentActivity() {
                 val report = withContext(Dispatchers.IO) {
                     val directory = File(cacheDir, "reports").apply { mkdirs() }
                     directory.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 86_400_000L }?.forEach { it.delete() }
-                    File(directory, "luna-operation-${UUID.randomUUID()}.txt").also {
+                    File(directory, "LunaExplorer-operation-${UUID.randomUUID()}.txt").also {
                         graph.database.exportReport(id, it)
                     }
                 }

@@ -19,6 +19,15 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = LunaApplication::class)
 class ViewerAliasManifestTest {
+    @Test fun `the audio chooser identifies the file manager separately from Luna Player`() {
+        val context = ApplicationProvider.getApplicationContext<LunaApplication>()
+        val media = ViewerAdvertising.componentFor(context, ViewerAdvertising.kinds.single { it.key == "media" })
+        val info = context.packageManager.getActivityInfo(media, PackageManager.MATCH_DISABLED_COMPONENTS)
+        val label = info.loadLabel(context.packageManager).toString()
+        assertTrue(label.contains(context.getString(R.string.app_name)))
+        assertFalse(label.equals("Luna Player", ignoreCase = true))
+    }
+
     @Test fun `every kind has an exported alias that starts off`() {
         val context = ApplicationProvider.getApplicationContext<LunaApplication>()
         for (kind in ViewerAdvertising.kinds) {

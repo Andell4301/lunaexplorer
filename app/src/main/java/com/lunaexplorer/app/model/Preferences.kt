@@ -77,7 +77,7 @@ data class FolderView(val view: ViewMode, val sort: SortOrder, val descending: B
 const val FOLDER_VIEW_LIMIT = 240
 
 enum class Accent(val label: String) {
-    SYSTEM("Match system"),
+    SYSTEM("System"),
     TEAL("Teal"),
     INDIGO("Indigo"),
     VIOLET("Violet"),

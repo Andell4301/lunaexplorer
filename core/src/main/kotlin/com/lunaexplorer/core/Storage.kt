@@ -302,7 +302,8 @@ interface DeferredWrites {
  * Coroutine context element identifying one run. A [DeferredWrites] provider reads it to keep each
  * run's pending writes separate. A write made outside any run is applied immediately.
  */
-class StorageRun(val sourcesContainVaultData: Boolean = false) : AbstractCoroutineContextElement(StorageRun) {
+class StorageRun(val sourcesContainVaultData: Boolean = false, internal val onArchiveUpdate: suspend (String) -> Unit = {}) :
+    AbstractCoroutineContextElement(StorageRun) {
     companion object Key : CoroutineContext.Key<StorageRun>
 }
 

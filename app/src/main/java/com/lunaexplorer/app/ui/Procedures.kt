@@ -13,6 +13,7 @@ import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.containsProcedurePlaceholder
 import com.lunaexplorer.core.escapeProcedurePlaceholders
+import com.lunaexplorer.core.inFolder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -57,14 +58,11 @@ class Procedures internal constructor(
         graph.procedureScheduler.synchronize()
     }
 
-    fun run(procedure: StoredProcedure) = enqueue { procedure }
-
-    fun run(id: String) = enqueue { requireNotNull(graph.procedures.get(id)) { "Stored procedure not found" } }
-
-    private fun enqueue(procedure: suspend () -> StoredProcedure) {
+    fun run(procedure: StoredProcedure, folder: NodeRef? = null) {
         scope.launch {
             try {
-                message(if (graph.queue.enqueueProcedure(procedure())) "Procedure queued" else "Procedure is already queued")
+                val run = if (folder == null) procedure else procedure.copy(steps = procedure.steps.inFolder(folder))
+                message(if (graph.queue.enqueueProcedure(run)) "Procedure queued" else "Procedure is already queued")
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
                 ensureActive()
@@ -81,11 +79,12 @@ class Procedures internal constructor(
         }
     }
 
-    fun shownPath(location: ProcedureLocation): String? = resolver.shownPathOf(location.ref)?.let { base ->
+    fun shownPath(location: ProcedureLocation): String? = if (location.isCurrentFolder) null else resolver.shownPathOf(location.ref)?.let { base ->
         if (location.children.isEmpty()) base else base + (if (base.endsWith('/')) "" else "/") + location.children.joinToString("/")
     }
 
     suspend fun label(location: ProcedureLocation): String = withContext(Dispatchers.IO) {
+        if (location.isCurrentFolder) return@withContext (listOf("Current folder") + location.children).joinToString("/")
         shownPath(location) ?: try {
             val name = graph.providers.provider(location.ref).stat(location.ref).name
             if (location.children.isEmpty()) name else "$name/${location.children.joinToString("/")}"
@@ -118,7 +117,7 @@ class Procedures internal constructor(
     }
 
     suspend fun resolve(location: ProcedureLocation, allowMissing: Boolean = false): ProcedureLocation = withContext(Dispatchers.IO) {
-        if (!allowMissing) return@withContext location
+        if (!allowMissing || location.isCurrentFolder) return@withContext location
         val entry = existing(location.ref)
         val anchored = if (entry != null) anchor(entry) else {
             val path = resolver.shownPathOf(location.ref)

@@ -55,6 +55,8 @@ class NetworkThumbnailDecodeTest {
                 size = bytes.size.toLong(), mimeType = "image/png", capabilities = setOf(Capability.READ))
             val loader = ThumbnailLoader(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider)))
             try {
+                loader.preloadLocalPicture(entry, 32)
+                assertEquals(0, connector.share.readersOpened)
                 val bitmap = requireNotNull(loader.load(entry, 32, 2L * bytes.size))
                 assertEquals(1, bitmap.width)
                 assertEquals(2, bitmap.height)
@@ -86,12 +88,10 @@ class NetworkThumbnailDecodeTest {
                 val before = connector.share.bytesServed
                 val openedBefore = connector.share.readersOpened
 
-                // Decoding reads the source twice (bounds, then pixels), so one file's worth of
-                // budget is too small.
-                val tooSmall = png.size.toLong()
+                val tooSmall = 16L
                 assertNull(loader.load(entry, sizePx = 32, networkBudget = tooSmall))
-                assertTrue("The pixel-read pass was reached", connector.share.readersOpened - openedBefore >= 2)
-                assertTrue("Both passes stay within one budget", connector.share.bytesServed - before <= tooSmall)
+                assertTrue(connector.share.readersOpened > openedBefore)
+                assertTrue("Reads stay within one budget", connector.share.bytesServed - before <= tooSmall)
                 assertEquals(0, connector.share.readersOpen)
 
                 val afterFailure = connector.share.bytesServed
@@ -100,9 +100,10 @@ class NetworkThumbnailDecodeTest {
                 assertEquals("The same failed allowance is not retried", afterFailure, connector.share.bytesServed)
                 assertEquals(openedAfterFailure, connector.share.readersOpened)
 
-                val enough = 2L * png.size
+                val enough = png.size.toLong()
                 val bitmap = loader.load(entry, sizePx = 32, networkBudget = enough)
                 assertNotNull("Increasing the budget permits decoding even for a $declaredSize-byte listing", bitmap)
+                assertEquals("Bounds, EXIF and pixels share one stream", 1, connector.share.readersOpened - openedAfterFailure)
                 assertEquals(Color.RED, requireNotNull(bitmap).getPixel(3, 3))
                 assertTrue("Retry stays within its own budget", connector.share.bytesServed - afterFailure <= enough)
                 assertEquals(0, connector.share.readersOpen)
@@ -110,6 +111,9 @@ class NetworkThumbnailDecodeTest {
                 val afterSuccess = connector.share.bytesServed
                 val openedAfterSuccess = connector.share.readersOpened
                 assertSame(bitmap, loader.load(entry, sizePx = 32, networkBudget = enough))
+                assertSame("A smaller row can display a cached grid preview",
+                    bitmap, loader.load(entry, sizePx = 16, networkBudget = enough))
+                assertNull(loader.cached(entry.copy(version = "changed"), 16, networkBudget = enough))
                 assertNull("Off hides even an already cached network preview", loader.load(entry, sizePx = 32, networkBudget = 0))
                 assertEquals("Cache hits and Off fetch nothing", afterSuccess, connector.share.bytesServed)
                 assertEquals(openedAfterSuccess, connector.share.readersOpened)

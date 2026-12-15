@@ -367,7 +367,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
 
     fun defaultLogName(): String =
-        "luna-log-${LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))}.txt"
+        "LunaExplorer-local-log-${LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))}.txt"
 
     suspend fun saveDebugLog(folder: String, name: String): Result<String> {
         val file = name.trim()
@@ -1196,7 +1196,25 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
                 return
             }
             is Destination.Tool -> { showScreen(destination.screen); return }
-            is Destination.Procedure -> { procedures.run(destination.procedureId); return }
+            is Destination.Procedure -> {
+                val from = state.value
+                bookmarkJob = viewModelScope.launch {
+                    try {
+                        val procedure = requireNotNull(graph.procedures.get(destination.procedureId)) { "Stored procedure not found" }
+                        if (procedure.steps.requiresCurrentFolder) {
+                            val now = state.value
+                            if (now.activeTabId == from.activeTabId && now.location == from.location && now.overlay == from.overlay) {
+                                showOverlay(Overlay.RunProcedure(procedure))
+                            }
+                        } else procedures.run(procedure)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: Exception) {
+                        ensureActive()
+                        showMessage(error.message ?: "Could not run the procedure")
+                    }
+                }
+                return
+            }
             is Destination.Place -> destination
         }
         bookmarkJob = viewModelScope.launch {

@@ -53,6 +53,7 @@ class VaultThumbnailTest {
             }
         }
         val loader = ThumbnailLoader(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider)))
+        loader.preloadLocalPicture(entry, 32)
         assertNull(loader.load(entry, 32, networkBudget = 0, vaultLimit = size * 2))
         assertTrue(budgets.isEmpty())
         for ((network, vault) in listOf(size to size * 2, size * 2 to size)) {
@@ -116,6 +117,8 @@ class VaultThumbnailTest {
         val pic = requireNotNull(loader.load(picture, 32, vaultLimit = limit))
         assertNotNull(loader.load(another, 32, vaultLimit = limit))
         assertSame(pic, loader.cached(picture, 32, vaultLimit = limit))
+        assertSame(pic, loader.cached(picture, 16, vaultLimit = limit))
+        assertNull(loader.cached(picture, 64, vaultLimit = limit))
         val otherPic = loader.load(elsewhere, 32, vaultLimit = limit)
         assertNotNull(otherPic)
         assertSame(pic, loader.cached(picture, 32, vaultLimit = limit))

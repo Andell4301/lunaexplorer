@@ -29,8 +29,8 @@ internal data class ProcedurePlaceInput(
 internal fun Procedures.input(location: ProcedureLocation, pickedLabel: String? = null): ProcedurePlaceInput {
     val path = shownPath(location)
     return if (path != null) ProcedurePlaceInput(text = path, location = location) else ProcedurePlaceInput(
-        text = pickedLabel ?: "${location.ref.provider}: Selected item",
-        location = ProcedureLocation(location.ref),
+        text = if (location.isCurrentFolder) "Current folder" else pickedLabel ?: "${location.ref.provider}: Selected item",
+        location = location.copy(children = emptyList()),
         children = location.children.joinToString("/"),
     )
 }
@@ -50,10 +50,17 @@ internal fun ProcedurePlaceField(
     onBrowse: () -> Unit,
 ) {
     val saved = input.location
+    val currentFolder = saved?.isCurrentFolder == true
+    if (!currentFolder) {
+        TextButton(onClick = { onChange(procedures.input(ProcedureLocation.currentFolder())) },
+            modifier = Modifier.semantics { contentDescription = "Use current folder for $label" }) {
+            Text("Current folder")
+        }
+    }
     val opaque = saved != null && procedures.shownPath(saved) == null
     var selectedLabel by remember(saved, procedures) { mutableStateOf<String?>(null) }
     LaunchedEffect(saved, procedures) {
-        if (saved != null && opaque) {
+        if (saved != null && opaque && !currentFolder) {
             selectedLabel = procedures.label(saved)
         }
     }
@@ -64,7 +71,7 @@ internal fun ProcedurePlaceField(
         return
     }
     var focused by remember { mutableStateOf(false) }
-    var field by remember { mutableStateOf(TextFieldValue(input.children, TextRange(input.children.length))) }
+    var field by remember(saved) { mutableStateOf(TextFieldValue(input.children, TextRange(input.children.length))) }
     val current = field.copy(text = input.children)
     Surface(
         modifier = Modifier.fillMaxWidth(),

@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.model
 
 import com.lunaexplorer.core.ProcedureStep
+import com.lunaexplorer.core.requiresCurrentFolder
 import com.lunaexplorer.core.validateProcedureSteps
 import kotlinx.serialization.Serializable
 import java.time.Instant
@@ -16,11 +17,13 @@ data class StoredProcedure(
     val schedule: ProcedureSchedule? = null,
     val notifyOnSuccess: Boolean = false,
     val notifyOnFailure: Boolean = false,
+    val showInFolderMenu: Boolean = false,
 ) {
     fun validate() {
         require(id.isNotEmpty()) { "A procedure needs an ID" }
         require(name.isNotEmpty()) { "Enter a name" }
         validateProcedureSteps(steps)
+        require(schedule?.enabled != true || !steps.requiresCurrentFolder) { "Current folder procedures cannot be scheduled" }
         schedule?.validate()
     }
 }

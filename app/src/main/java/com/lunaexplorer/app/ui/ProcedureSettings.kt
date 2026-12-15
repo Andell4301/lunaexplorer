@@ -7,6 +7,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.*
@@ -19,6 +20,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.model.BookmarkList
 import com.lunaexplorer.app.model.BrowserState
@@ -48,6 +50,7 @@ internal fun ProcedureSettings(
     var editing by remember { mutableStateOf<StoredProcedure?>(null) }
     var deleting by remember { mutableStateOf<StoredProcedure?>(null) }
     var previewing by remember { mutableStateOf<StoredProcedure?>(null) }
+    var running by remember { mutableStateOf<StoredProcedure?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     DisposableEffect(Unit) { onDispose { onBackChanged(null) } }
@@ -91,7 +94,9 @@ internal fun ProcedureSettings(
                 }
                 latest?.let { Text("Last run: ${it.status.lowercase()}", style = MaterialTheme.typography.bodySmall) }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(onClick = { procedures.run(procedure) },
+                    FilledTonalButton(onClick = {
+                        if (procedure.steps.requiresCurrentFolder) running = procedure else procedures.run(procedure)
+                    },
                         enabled = latest?.status !in setOf("QUEUED", "RUNNING"),
                         modifier = Modifier.semantics { contentDescription = "Run ${procedure.name}" }) {
                         Icon(Icons.Outlined.PlayArrow, null, Modifier.size(18.dp))
@@ -123,7 +128,8 @@ internal fun ProcedureSettings(
             }
         }
     }
-    previewing?.let { ProcedurePreviewDialog(it.steps, procedures, it.id) { previewing = null } }
+    previewing?.let { PreviewStoredProcedure(it, state, procedures) { previewing = null } }
+    running?.let { ChooseProcedureFolder(it, state, procedures) { running = null } }
     deleting?.let { procedure ->
         AlertDialog(
             onDismissRequest = { deleting = null },
@@ -181,6 +187,7 @@ private fun ProcedureEditor(
 ) {
     var name by remember { mutableStateOf(original.name) }
     var steps by remember { mutableStateOf(original.steps) }
+    var showInFolderMenu by remember { mutableStateOf(original.showInFolderMenu) }
     var schedule by remember { mutableStateOf(original.schedule ?: ProcedureSchedule()) }
     var scheduleValid by remember { mutableStateOf(true) }
     var notifyOnSuccess by remember { mutableStateOf(original.notifyOnSuccess) }
@@ -201,11 +208,13 @@ private fun ProcedureEditor(
                 usedByTagAction = clone == null && originalStep != null && steps.any { it.tagAction?.copyStepId == originalStep.id },
                 onClose = { stepIndex = null; clonedStep = null },
                 onSave = { step ->
+                    val hadCurrentFolder = steps.requiresCurrentFolder
                     steps = when {
                         clone != null -> steps.toMutableList().also { it.add(index, step) }
                         index == steps.size -> steps + step
                         else -> steps.toMutableList().also { it[index] = step }
                     }
+                    if (!hadCurrentFolder && steps.requiresCurrentFolder) showInFolderMenu = true
                     failure = null
                     failureStep = null
                     stepIndex = null
@@ -283,9 +292,16 @@ private fun ProcedureEditor(
         }
         OutlinedButton(enabled = !busy && steps.isNotEmpty(), onClick = { previewing = true }) { Text("Preview") }
     }
-    if (previewing) ProcedurePreviewDialog(steps, procedures, original.id) { previewing = false }
+    if (previewing) PreviewStoredProcedure(original.copy(steps = steps), state, procedures) { previewing = false }
     HorizontalDivider(Modifier.padding(vertical = 12.dp))
-    ProcedureScheduleEditor(schedule, onChange = { schedule = it }, onValid = { scheduleValid = it })
+    SwitchRow("Show in Folder actions", showInFolderMenu) { showInFolderMenu = it }
+    val needsFolder = steps.requiresCurrentFolder
+    if (!needsFolder) {
+        ProcedureScheduleEditor(schedule, onChange = { schedule = it }, onValid = { scheduleValid = it })
+    } else if (schedule.enabled) {
+        SwitchRow("Schedule", true) { schedule = schedule.copy(enabled = it) }
+        ProcedureFailure("Turn off the schedule to use Current folder")
+    }
     HorizontalDivider(Modifier.padding(vertical = 12.dp))
     Text("Notifications", style = MaterialTheme.typography.titleMedium)
     SwitchRow("Notify on success", notifyOnSuccess) {
@@ -298,12 +314,12 @@ private fun ProcedureEditor(
     }
     if (failureStep == null) failure?.let { ProcedureFailure(it) }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(enabled = !busy && name.isNotEmpty() && steps.isNotEmpty() && (!schedule.enabled || scheduleValid), onClick = {
+        Button(enabled = !busy && name.isNotEmpty() && steps.isNotEmpty() && (!schedule.enabled || !needsFolder && scheduleValid), onClick = {
             busy = true; failure = null; failureStep = null
             scope.launch {
                 try {
                     procedures.save(original.copy(name = name, steps = steps, schedule = schedule,
-                        notifyOnSuccess = notifyOnSuccess, notifyOnFailure = notifyOnFailure))
+                        notifyOnSuccess = notifyOnSuccess, notifyOnFailure = notifyOnFailure, showInFolderMenu = showInFolderMenu))
                     onClose()
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
@@ -320,20 +336,26 @@ private data class ProcedureSourceInput(
     val place: ProcedurePlaceInput = ProcedurePlaceInput(),
     val matching: Boolean = false,
     val pattern: String = "*",
-    val recursive: Boolean = false,
+    val depth: ProcedureDepth = ProcedureDepth.TOP_LEVEL,
     val kind: ProcedureEntryKind = ProcedureEntryKind.FILES,
     val tag: String = "",
+    val filters: ProcedureFilters = ProcedureFilters(),
 )
 
 private enum class ProcedureAction(val type: OperationType?, val title: String, val tagChange: ProcedureTagChange? = null) {
     COPY(OperationType.COPY, "Copy"), COPY_CHANGES(OperationType.COPY, "Copy changes"), MOVE(OperationType.MOVE, "Move"),
-    DELETE(OperationType.DELETE, "Delete permanently"), RENAME(OperationType.RENAME, "Rename"),
+    DELETE(OperationType.DELETE, "Delete permanently"),
+    DELETE_EMPTY_FOLDERS(OperationType.DELETE, "Delete empty folders"),
+    RENAME(OperationType.RENAME, "Rename"),
     CREATE_FOLDER(OperationType.CREATE_FOLDER, "Create folder"),
     CREATE_ARCHIVE(OperationType.CREATE_ARCHIVE, "Create archive"),
     EXTRACT_ARCHIVE(OperationType.EXTRACT_ARCHIVE, "Extract archive"),
     ADD_TAG(null, ProcedureTagChange.ADD.label, ProcedureTagChange.ADD),
     REMOVE_TAG(null, ProcedureTagChange.REMOVE.label, ProcedureTagChange.REMOVE),
-    STOP(null, "Stop procedure"),
+    STOP(null, "Stop procedure");
+
+    val folderSource get() = this == COPY_CHANGES || this == DELETE_EMPTY_FOLDERS
+    val singleSource get() = folderSource || this == RENAME || this == EXTRACT_ARCHIVE
 }
 
 @Composable
@@ -354,6 +376,7 @@ private fun ProcedureStepEditor(
         mutableStateOf(when {
             original?.control == ProcedureControl.STOP -> ProcedureAction.STOP
             original?.copyChanges != null -> ProcedureAction.COPY_CHANGES
+            original?.deleteEmptyFolders == true -> ProcedureAction.DELETE_EMPTY_FOLDERS
             change != null -> ProcedureAction.entries.first { it.tagChange == change }
             else -> ProcedureAction.entries.first { it.type == (original?.type ?: OperationType.COPY) }
         })
@@ -362,9 +385,10 @@ private fun ProcedureStepEditor(
     var sources by remember {
         mutableStateOf(original?.sources?.map { source ->
             ProcedureSourceInput(procedures.input(source.location), source.pattern != null,
-                source.pattern ?: "*", source.recursive, source.kind, source.tag.orEmpty())
+                source.pattern ?: "*", source.matchDepth, source.kind, source.tag.orEmpty(), source.filters)
         }?.takeIf { it.isNotEmpty() } ?: listOf(ProcedureSourceInput()))
     }
+    var folderDepth by remember { mutableStateOf(original?.folderDepth ?: ProcedureDepth.ALL_LEVELS) }
     var destination by remember { mutableStateOf(original?.destination?.let(procedures::input) ?: ProcedurePlaceInput()) }
     var createDestination by remember { mutableStateOf(original?.createDestination ?: false) }
     var ignoreMissingSources by remember { mutableStateOf(original?.ignoreMissingSources ?: false) }
@@ -388,7 +412,7 @@ private fun ProcedureStepEditor(
     val scope = rememberCoroutineScope()
     val browse = browsing
     if (browse != null) {
-        ProcedureLocationPicker(state, procedures, foldersOnly = browse == -1 || action == ProcedureAction.COPY_CHANGES ||
+        ProcedureLocationPicker(state, procedures, foldersOnly = browse == -1 || action.folderSource ||
             sources.getOrNull(browse)?.matching == true,
             onBackChanged = onBackChanged, onClose = { browsing = null }, onChoose = { ref, selectedLabel ->
                 val location = ProcedureLocation(ref)
@@ -405,16 +429,16 @@ private fun ProcedureStepEditor(
     Spacer(Modifier.height(12.dp))
     ProcedureChoice("Action", action, ProcedureAction.entries, { it.title }) { chosen ->
         action = chosen
-        if (chosen == ProcedureAction.COPY_CHANGES || chosen.type == OperationType.RENAME || chosen.type == OperationType.EXTRACT_ARCHIVE) {
-            sources = sources.take(1).map { it.copy(matching = false) }
-        }
+        if (chosen.singleSource) sources = sources.take(1)
+        if (chosen.folderSource) sources = sources.map { it.copy(matching = false) }
     }
     val type = action.type
     val copyChanges = action == ProcedureAction.COPY_CHANGES
+    val deleteEmptyFolders = action == ProcedureAction.DELETE_EMPTY_FOLDERS
     val stopped = action == ProcedureAction.STOP
     val tagChange = action.tagChange
     val needsSources = !stopped && type != OperationType.CREATE_FOLDER && (tagChange == null || tagCopyStep.isEmpty())
-    val singleSource = copyChanges || type == OperationType.RENAME || type == OperationType.EXTRACT_ARCHIVE
+    val singleSource = action.singleSource
     val needsDestination = type != null && type !in listOf(OperationType.DELETE, OperationType.RENAME)
     val needsName = type in listOf(OperationType.RENAME, OperationType.CREATE_FOLDER, OperationType.CREATE_ARCHIVE)
     if (stopped) {
@@ -453,7 +477,7 @@ private fun ProcedureStepEditor(
                                 sources = sources.filterIndexed { at, _ -> at != sourceIndex }
                             })
                     }
-                    if (!singleSource) {
+                    if (!action.folderSource) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(selected = !source.matching, onClick = {
                                 sources = sources.toMutableList().also { it[sourceIndex] = source.copy(matching = false) }
@@ -464,21 +488,32 @@ private fun ProcedureStepEditor(
                         }
                     }
                     ProcedurePlaceField("Source ${sourceIndex + 1}", source.place, procedures,
-                        onChange = { changed -> sources = sources.toMutableList().also { it[sourceIndex] = source.copy(place = changed) } },
+                        onChange = { changed ->
+                            val matchContents = !singleSource && changed.location?.isCurrentFolder == true &&
+                                source.place.location?.isCurrentFolder != true
+                            sources = sources.toMutableList().also {
+                                it[sourceIndex] = source.copy(place = changed, matching = source.matching || matchContents)
+                            }
+                        },
                         onBrowse = { browsing = sourceIndex })
-                    if (source.matching && !singleSource) {
+                    if (action.folderSource) {
+                        ProcedureChoice("Scope", folderDepth, ProcedureDepth.entries, ProcedureDepth::label) { folderDepth = it }
+                    } else if (source.matching) {
                         OutlinedTextField(source.pattern,
                             { value -> sources = sources.toMutableList().also { it[sourceIndex] = source.copy(pattern = value) } },
                             label = { Text("Name pattern") }, supportingText = { Text("* matches any characters; ? matches one character.") },
                             singleLine = true, modifier = Modifier.fillMaxWidth().testTag("procedure-source-pattern-$sourceIndex"))
-                        ProcedureChoice("Items", source.kind, ProcedureEntryKind.entries, ::kindLabel) { value ->
+                        ProcedureChoice("Items", source.kind, ProcedureEntryKind.entries, ProcedureEntryKind::label) { value ->
                             sources = sources.toMutableList().also { it[sourceIndex] = source.copy(kind = value) }
                         }
-                        SwitchRow("Include subfolders ${sourceIndex + 1}", source.recursive) { value ->
-                            sources = sources.toMutableList().also { it[sourceIndex] = source.copy(recursive = value) }
+                        ProcedureChoice("Scope", source.depth, ProcedureDepth.entries, ProcedureDepth::label) { value ->
+                            sources = sources.toMutableList().also { it[sourceIndex] = source.copy(depth = value) }
+                        }
+                        ProcedureSourceFilters(source.filters) { filters ->
+                            sources = sources.toMutableList().also { it[sourceIndex] = source.copy(filters = filters) }
                         }
                     }
-                    if (!copyChanges) OutlinedTextField(source.tag,
+                    if (!action.folderSource) OutlinedTextField(source.tag,
                         { value -> sources = sources.toMutableList().also { it[sourceIndex] = source.copy(tag = value) } },
                         label = { Text("Tag filter (optional)") }, singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("procedure-source-tag-$sourceIndex"))
@@ -545,7 +580,7 @@ private fun ProcedureStepEditor(
     if (advanced) {
         OutlinedTextField(label, { label = it }, label = { Text("Step label (optional)") },
             singleLine = true, modifier = Modifier.fillMaxWidth())
-        if (type in listOf(OperationType.DELETE, OperationType.MOVE, OperationType.RENAME)) {
+        if (!deleteEmptyFolders && type in listOf(OperationType.DELETE, OperationType.MOVE, OperationType.RENAME)) {
             SwitchRow("Keep older versions", keepVersions) { keepVersions = it }
         }
     }
@@ -560,21 +595,26 @@ private fun ProcedureStepEditor(
                         type = type ?: OperationType.COPY,
                         control = if (stopped) ProcedureControl.STOP else null,
                         sources = if (!needsSources) emptyList() else sources.map { source ->
-                            ProcedureSource(procedures.resolve(source.place, allowMissing = !copyChanges && ignoreMissingSources),
-                                if (source.matching && !singleSource) source.pattern else null,
-                                source.recursive && !singleSource, source.kind, source.tag.takeIf { !copyChanges && it.isNotEmpty() })
+                            val place = procedures.resolve(source.place, allowMissing = !copyChanges && ignoreMissingSources)
+                            val matching = source.matching
+                            if (action.folderSource) ProcedureSource(place) else ProcedureSource(place,
+                                source.pattern.takeIf { matching }, matching && source.depth.recursive, source.kind,
+                                source.tag.takeIf(String::isNotEmpty), if (matching) source.filters else ProcedureFilters(),
+                                subfoldersOnly = matching && source.depth == ProcedureDepth.SUBFOLDERS_ONLY)
                         },
                         ignoreMissingSources = needsSources && !copyChanges && ignoreMissingSources,
                         destination = if (needsDestination) procedures.resolve(destination, !copyChanges && createDestination) else null,
                         createDestination = needsDestination && !copyChanges && createDestination,
                         name = if (needsName || type == OperationType.EXTRACT_ARCHIVE) name.takeIf { it.isNotEmpty() } else null,
-                        conflictPolicy = if (type == null || copyChanges) ConflictPolicy.ASK else conflict,
+                        conflictPolicy = if (type == null || action.folderSource) ConflictPolicy.ASK else conflict,
                         archive = if (type == OperationType.CREATE_ARCHIVE) ArchiveSpec(format = format, level = compression) else null,
-                        keepVersions = !stopped && type in listOf(OperationType.DELETE, OperationType.MOVE, OperationType.RENAME) && keepVersions,
+                        keepVersions = !deleteEmptyFolders && type in listOf(OperationType.DELETE, OperationType.MOVE, OperationType.RENAME) && keepVersions,
                         conditions = conditions, conditionMatch = conditionMatch,
                         onFailure = if (stopped) ProcedureFailurePolicy.STOP else onFailure,
                         tagAction = tagChange?.let { ProcedureTagAction(it, tag, tagCopyStep.takeIf(String::isNotEmpty), tagTarget) },
                         copyChanges = if (copyChanges) ProcedureCopyChanges(exclusions.lines().filter(String::isNotEmpty), verifyContents) else null,
+                        deleteEmptyFolders = deleteEmptyFolders,
+                        folderDepth = if (action.folderSource) folderDepth else ProcedureDepth.ALL_LEVELS,
                     )
                     require(!usedByTagAction || step.isCopyAction) { "A tag action uses this Copy step" }
                     validateProcedureSteps(preceding + step)
@@ -588,6 +628,55 @@ private fun ProcedureStepEditor(
         TextButton(enabled = !busy, onClick = onClose) { Text("Cancel step") }
     }
     Spacer(Modifier.height(24.dp))
+}
+
+@Composable
+private fun ProcedureSourceFilters(filters: ProcedureFilters, onChange: (ProcedureFilters) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val rules = filters.rules
+    TextButton(onClick = { expanded = !expanded }) {
+        Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null)
+        Text(if (rules.isEmpty()) "Custom filters" else "Custom filters (${rules.size})")
+    }
+    if (!expanded) return
+    if (rules.isNotEmpty()) {
+        ProcedureChoice("Match", filters.mode, ProcedureFilterMode.entries, ProcedureFilterMode::label) {
+            onChange(filters.copy(mode = it))
+        }
+        SwitchRow("Match case", filters.matchCase) { onChange(filters.copy(matchCase = it)) }
+    }
+    rules.forEachIndexed { index, rule ->
+        fun change(value: ProcedureRule) {
+            onChange(filters.copy(rules = rules.toMutableList().also { it[index] = value }))
+        }
+        HorizontalDivider()
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Rule ${index + 1}", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+            ToolIcon(Icons.Outlined.Close, "Remove rule ${index + 1}", onClick = {
+                val remaining = rules.filterIndexed { at, _ -> at != index }
+                onChange(if (remaining.isEmpty()) ProcedureFilters() else filters.copy(rules = remaining))
+            })
+        }
+        val field = rule.field
+        ProcedureChoice("Field", field, ProcedureField.entries, ProcedureField::label) { chosen ->
+            if (chosen != field) change(ProcedureRule(chosen, chosen.operators.first(), chosen.choices.firstOrNull().orEmpty()))
+        }
+        if (field.operators.size > 1) {
+            ProcedureChoice("Operator", rule.operator, field.operators, ProcedureOperator::label) {
+                change(rule.copy(operator = it))
+            }
+        }
+        if (field.choices.isEmpty()) {
+            val numeric = field == ProcedureField.SIZE || field == ProcedureField.MODIFIED
+            OutlinedTextField(rule.value, { change(rule.copy(value = it)) }, label = { Text("Value") },
+                keyboardOptions = KeyboardOptions(keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text,
+                    autoCorrectEnabled = false),
+                singleLine = true, modifier = Modifier.fillMaxWidth().testTag("procedure-rule-value-$index"))
+        } else {
+            ProcedureChoice("Value", rule.value, field.choices, { it }) { change(rule.copy(value = it)) }
+        }
+    }
+    OutlinedButton(onClick = { onChange(filters.copy(rules = rules + ProcedureRule())) }) { Text("Add rule") }
 }
 
 @Composable
@@ -678,7 +767,7 @@ private fun ProcedureConditions(
 }
 
 @Composable
-private fun ProcedureLocationPicker(
+internal fun ProcedureLocationPicker(
     state: BrowserState,
     procedures: Procedures,
     foldersOnly: Boolean,
@@ -704,13 +793,15 @@ private fun ProcedureLocationPicker(
     Text(here?.second ?: "Locations", style = MaterialTheme.typography.titleMedium)
     FlowRow {
         TextButton(onClick = back) { Text(if (here == null) "Cancel browse" else "Up") }
-        if (here != null) Button(onClick = { onChoose(here.first, here.second) }) { Text("Choose this folder") }
+        if (here != null) Button(onClick = { onChoose(here.first, trail.joinToString(" / ") { it.second }) }) {
+            Text("Choose this folder")
+        }
     }
     failure?.let { ProcedureFailure(it) }
     if (here != null && entries == null && failure == null) Text("Reading")
     LazyColumn(Modifier.fillMaxWidth().height(420.dp).testTag("procedure-locations")) {
         if (here == null) {
-            items(state.roots.filterNot { it.hidden }, key = { "${it.ref.provider}:${it.ref.key}" }) { root ->
+            items(state.roots.filterNot { it.hidden || it.ref.isVaultEntry }, key = { "${it.ref.provider}:${it.ref.key}" }) { root ->
                 ProcedureLocationRow(root.title, true) { trail = trail + (root.ref to root.title) }
             }
         } else {
@@ -830,7 +921,12 @@ private fun ProcedureStepSummary(step: ProcedureStep, procedures: Procedures) {
     val summary by produceState("", step, procedures) {
         val source = step.sources.take(2).map { selected ->
             val place = procedures.label(selected.location)
-            val match = selected.pattern?.let { "$it in $place" } ?: place
+            val match = selected.pattern?.let { pattern ->
+                val rules = selected.filters.rules.size
+                listOfNotNull(selected.kind.label.takeIf { selected.kind != ProcedureEntryKind.FILES },
+                    "$pattern in $place", selected.matchDepth.label, "Custom filters ($rules)".takeIf { rules > 0 })
+                    .joinToString(" · ")
+            } ?: if (step.deleteEmptyFolders || step.copyChanges != null) "$place · ${step.folderDepth.label}" else place
             selected.tag?.let { "$match · Tagged $it" } ?: match
         }.joinToString("\n") + if (step.sources.size > 2) "\n+${step.sources.size - 2} sources" else ""
         val destination = step.destination?.let { procedures.label(it) }
@@ -853,6 +949,7 @@ private fun ProcedureStepSummary(step: ProcedureStep, procedures: Procedures) {
 
 internal fun stepTitle(step: ProcedureStep): String {
     val action = if (step.control == ProcedureControl.STOP) "Stop procedure"
+        else if (step.deleteEmptyFolders) ProcedureAction.DELETE_EMPTY_FOLDERS.title
         else if (step.copyChanges != null) "Copy changes" else step.tagAction?.change?.label ?: operationLabel(step.type)
     return if (step.label.isEmpty()) action else "${step.label} · $action"
 }
@@ -884,12 +981,6 @@ private fun operationLabel(type: OperationType): String = when (type) {
     OperationType.CREATE_ARCHIVE -> "Create archive"
     OperationType.EXTRACT_ARCHIVE -> "Extract archive"
     OperationType.PROCEDURE -> "Stored procedure"
-}
-
-private fun kindLabel(kind: ProcedureEntryKind): String = when (kind) {
-    ProcedureEntryKind.FILES -> "Files"
-    ProcedureEntryKind.FOLDERS -> "Folders"
-    ProcedureEntryKind.ALL -> "Files and folders"
 }
 
 private fun conflictLabel(policy: ConflictPolicy): String = when (policy) {

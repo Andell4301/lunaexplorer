@@ -93,43 +93,52 @@ internal fun OperationsStrip(operation: QueueItem, active: Int, onQueue: () -> U
     val status = operation.status.uppercase()
     val interrupted = status == "INTERRUPTED"
     val waiting = status == "CONFLICT" || interrupted
+    val progress = operation.progress.takeIf { status == "RUNNING" }
+    val fraction = progress?.fraction
     val colors = MaterialTheme.colorScheme
     val accent = if (waiting) colors.onErrorContainer else colors.primary
     val muted = if (waiting) colors.onErrorContainer else colors.onSurfaceVariant
     Surface(color = if (waiting) colors.errorContainer else colors.surfaceContainerHigh) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Row(
-                Modifier.weight(1f)
-                    .clickable(onClickLabel = "Open operations", role = Role.Button, onClick = onQueue)
-                    .heightIn(min = 48.dp).padding(start = 14.dp, end = if (interrupted) 0.dp else 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (waiting) Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = accent)
-                else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                    Text(operation.title, style = MaterialTheme.typography.bodyLarge,
-                        color = if (waiting) colors.onErrorContainer else colors.onSurface,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        if (waiting) status.lowercase().replaceFirstChar { it.uppercase() }
-                        else listOfNotNull("$active running", operation.bytes.takeIf { it > 0 }?.let { formatBytes(it) })
-                            .joinToString("  ·  "),
-                        style = MaterialTheme.typography.bodySmall, color = muted,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
+        Column {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.weight(1f)
+                        .clickable(onClickLabel = "Open operations", role = Role.Button, onClick = onQueue)
+                        .heightIn(min = 48.dp).padding(start = 14.dp, end = if (interrupted) 0.dp else 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (waiting) Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(16.dp), tint = accent)
+                    else if (fraction != null) Text("${progress.percent}%", style = MaterialTheme.typography.labelLarge, color = accent)
+                    else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
+                        Text(operation.title, style = MaterialTheme.typography.bodyLarge,
+                            color = if (waiting) colors.onErrorContainer else colors.onSurface,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            if (waiting) status.lowercase().replaceFirstChar { it.uppercase() }
+                            else if (progress != null) listOfNotNull(progress.heading, progress.speed ?: progress.volume,
+                                progress.remaining).joinToString(" · ")
+                            else listOfNotNull(if (status == "QUEUED") "Queued" else "Running",
+                                "$active active".takeIf { active > 1 }, operation.bytes.takeIf { it > 0 }?.let { formatBytes(it) })
+                                .joinToString("  ·  "),
+                            style = MaterialTheme.typography.bodySmall, color = muted,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(when {
+                        interrupted -> "Details"
+                        waiting -> "Resolve"
+                        else -> "Operations"
+                    }, style = MaterialTheme.typography.labelLarge, color = accent)
+                    Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp), tint = accent)
                 }
-                Spacer(Modifier.width(8.dp))
-                Text(when {
-                    interrupted -> "Details"
-                    waiting -> "Resolve"
-                    else -> "Operations"
-                }, style = MaterialTheme.typography.labelLarge, color = accent)
-                Icon(Icons.Outlined.ChevronRight, null, Modifier.size(18.dp), tint = accent)
+                if (interrupted) IconButton(onClick = { onDismiss(operation.id) }) {
+                    Icon(Icons.Outlined.Close, "Dismiss interrupted operation", tint = accent)
+                }
             }
-            if (interrupted) IconButton(onClick = { onDismiss(operation.id) }) {
-                Icon(Icons.Outlined.Close, "Dismiss interrupted operation", tint = accent)
-            }
+            if (fraction != null) LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
         }
     }
 }

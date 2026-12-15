@@ -179,6 +179,12 @@ internal fun PathBar(
             }
             key(state.activeTabId, state.screen, volume, folder, search?.filter, category, virtual?.id, selection) {
                 var menu by remember { mutableStateOf(false) }
+                var choosingProcedure by remember { mutableStateOf(false) }
+                var selectedProcedure by remember { mutableStateOf<StoredProcedure?>(null) }
+                val procedureFolder = if (pickingFiles || selection.isNotEmpty()) null else state.procedureFolder
+                val saved = if (procedureFolder != null && (menu || choosingProcedure))
+                    viewModel.procedures.saved.collectAsState().value else emptyList()
+                val shortcuts = remember(saved) { saved.filter { it.showInFolderMenu } }
                 val label = when {
                     selection.isNotEmpty() -> "Selection actions"
                     virtual != null -> "Virtual folder actions"
@@ -248,6 +254,9 @@ internal fun PathBar(
                                             viewModel.showOverlay(Overlay.CompareFolders(directory.ref, title))
                                         })
                                     }
+                                    if (shortcuts.isNotEmpty()) add(PathMenuAction(ExplorerAction.STORED_PROCEDURES) {
+                                        choosingProcedure = true
+                                    })
                                     if (viewModel.supportsVersionHistory(directory)) {
                                         add(PathMenuAction(ExplorerAction.RECOVER_HIDDEN_FILES) {
                                             viewModel.showOverlay(Overlay.VersionHistory(directory.ref, directory.name, hiddenFiles = true))
@@ -302,6 +311,26 @@ internal fun PathBar(
                                 showEmpty = pickingFiles || virtual == null)
                         }
                     }
+                    if (procedureFolder != null && choosingProcedure) {
+                        FastDropdownMenu(expanded = true, onDismissRequest = { choosingProcedure = false }) {
+                            DropdownMenuItem(text = { Text(ExplorerAction.STORED_PROCEDURES.label) },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.ArrowBack, null) },
+                                onClick = { choosingProcedure = false; menu = true })
+                            HorizontalDivider()
+                            for (procedure in shortcuts) {
+                                DropdownMenuItem(text = { Text(procedure.name) }, onClick = {
+                                    choosingProcedure = false
+                                    selectedProcedure = procedure
+                                })
+                            }
+                        }
+                    }
+                }
+                selectedProcedure?.let { procedure ->
+                    if (procedureFolder != null) {
+                        val title = state.directoryPath ?: crumbs.joinToString(" / ") { it.name }.ifEmpty { procedureFolder.name }
+                        FolderProcedureRun(procedure, procedureFolder.ref, title, viewModel.procedures) { selectedProcedure = null }
+                    }
                 }
             }
         }
@@ -334,6 +363,9 @@ private fun PathMenuGroups(groups: List<List<PathMenuAction>>, configured: List<
         if (previousGroup >= 0 && group != previousGroup) HorizontalDivider()
         previousGroup = group
         DropdownMenuItem(text = { Text(action.label) }, leadingIcon = { Icon(action.icon, null) },
+            trailingIcon = if (action.id == ExplorerAction.STORED_PROCEDURES) {
+                { Icon(Icons.Outlined.ChevronRight, null) }
+            } else null,
             onClick = { dismiss(); action.onClick() })
     }
 }

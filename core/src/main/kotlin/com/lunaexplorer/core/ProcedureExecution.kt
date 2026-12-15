@@ -43,7 +43,7 @@ class ProcedureExecution(
         onOperation: suspend (OperationRequest) -> Unit = {},
         onStepFinished: suspend (Int, ProcedureStep, ProcedureStepResult) -> Unit = { _, _, _ -> },
     ): ProcedureExecutionResult = withContext(Dispatchers.IO) {
-        validateProcedureSteps(request.steps)
+        validateProcedureRun(request.steps)
         val names = ProcedureNames(now())
         val outcomes = mutableListOf<ItemOutcome>()
         val steps = mutableListOf<ProcedureStepResult>()

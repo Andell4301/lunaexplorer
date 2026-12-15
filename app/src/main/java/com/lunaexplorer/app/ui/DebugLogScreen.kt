@@ -65,7 +65,7 @@ internal fun DebugLogScreen(viewModel: BrowserViewModel, currentFolder: String?,
                 Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).zIndex(1f)
                     .height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = onDismiss)
-                    Text("Debug log", Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.titleLarge)
+                    Text("Local logging", Modifier.weight(1f).padding(start = 8.dp), style = MaterialTheme.typography.titleLarge)
                     ToolIcon(Icons.Outlined.ContentCopy, "Copy all") {
                         scope.launch {
                             val clip = withContext(Dispatchers.IO) { DebugLog.tailForClipboard(log.snapshot().text) }
@@ -73,7 +73,7 @@ internal fun DebugLogScreen(viewModel: BrowserViewModel, currentFolder: String?,
                                 clip.text.isEmpty() -> "Nothing to copy"
                                 else -> try {
                                     context.getSystemService(ClipboardManager::class.java)
-                                        .setPrimaryClip(ClipData.newPlainText("Luna debug log", clip.text))
+                                        .setPrimaryClip(ClipData.newPlainText("Luna local log", clip.text))
                                     if (clip.lines < clip.totalLines) "Copied last ${clip.lines} of ${clip.totalLines} lines"
                                     else "Copied ${lines(clip.lines)}"
                                 } catch (_: RuntimeException) {

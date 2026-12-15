@@ -28,6 +28,7 @@ internal val ExplorerAction.actionIcon: ImageVector get() = when (this) {
     NEW_TAB -> Icons.Outlined.Add
     PROPERTIES, VAULT_CONFIG -> Icons.Outlined.Info
     COMPARE_FOLDERS -> Icons.AutoMirrored.Outlined.CompareArrows
+    STORED_PROCEDURES -> Icons.Outlined.AccountTree
     SYSTEM_FILES, OPEN -> Icons.AutoMirrored.Outlined.OpenInNew
     TERMINAL_HERE, TERMINAL -> Icons.Outlined.Terminal
     VAULT_THUMBNAILS -> Icons.Outlined.Image

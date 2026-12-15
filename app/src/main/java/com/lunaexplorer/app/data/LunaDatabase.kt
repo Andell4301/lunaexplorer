@@ -11,6 +11,7 @@ import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteOpenHelper
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.ConflictRow
+import com.lunaexplorer.app.model.OperationProgress
 import com.lunaexplorer.app.model.QueueItem
 import com.lunaexplorer.app.model.ProcedureRun
 import com.lunaexplorer.core.*
@@ -319,7 +320,8 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
                     val (messages, artifacts) = if (prior == null) operationEvents(operationId) else prior.results to prior.artifacts
                     add(QueueItem(operationId, cursor.getString(1), status, cursor.getString(3), cursor.getLong(4), cursor.getString(5),
                         messages, artifacts, conflicts = conflictRows(operationId, cursor.getString(6)),
-                        interruptionDismissed = cursor.getInt(7) != 0))
+                        interruptionDismissed = cursor.getInt(7) != 0,
+                        progress = if (status == "RUNNING") previous[operationId]?.progress else null))
                 }
             }
         }
@@ -509,9 +511,20 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         writableDatabase.update("operations", ContentValues().apply { put("detail", detail) }, "status='QUEUED'", null)
         publish()
     }
-    suspend fun progress(id: String, bytes: Long, name: String, detail: String) = io {
-        writableDatabase.update("operations", ContentValues().apply { put("bytes", bytes); put("current_name", name); put("detail", detail) }, "id=? AND status!='INTERRUPTED'", arrayOf(id))
-        publish(force = false)
+    internal suspend fun progress(id: String, progress: OperationProgress) = io {
+        val detail = progress.heading
+        val updated = writableDatabase.update("operations", ContentValues().apply {
+            put("bytes", progress.transferred)
+            put("current_name", progress.name)
+            put("detail", detail)
+        }, "id=? AND status='RUNNING' AND cancelled=0", arrayOf(id))
+        if (updated > 0) {
+            _queue.value = _queue.value.map {
+                if (it.id == id) it.copy(progress = progress, bytes = progress.transferred, currentName = progress.name, detail = detail)
+                else it
+            }
+        }
+        updated > 0
     }
     suspend fun journal(id: String, detail: String, artifacts: List<NodeRef>, result: String? = null, source: NodeRef? = null, destination: NodeRef? = null) = io {
         val db = writableDatabase
@@ -526,8 +539,10 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         changedJournals.add(id)
         publish(force = false)
     }
-    suspend fun finish(id: String, status: String, detail: String) = io {
-        writableDatabase.execSQL("UPDATE operations SET status=CASE WHEN cancelled=1 AND ?='CONFLICT' THEN 'CANCELLED' ELSE ? END,detail=? WHERE id=? AND status!='INTERRUPTED'", arrayOf(status, status, detail, id))
+    suspend fun finish(id: String, status: String, detail: String, progress: OperationProgress? = null) = io {
+        writableDatabase.execSQL("""UPDATE operations SET status=CASE WHEN cancelled=1 AND ?='CONFLICT' THEN 'CANCELLED' ELSE ? END,
+            detail=?,bytes=COALESCE(?,bytes),current_name=COALESCE(?,current_name) WHERE id=? AND status!='INTERRUPTED'""",
+            arrayOf<Any?>(status, status, detail, progress?.transferred, progress?.name, id))
         pruneOperationHistory()
         publish()
     }

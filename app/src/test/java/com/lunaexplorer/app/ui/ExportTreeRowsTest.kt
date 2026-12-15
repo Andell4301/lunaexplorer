@@ -52,7 +52,7 @@ class ExportTreeRowsTest {
                     }
                 }
             }
-            compose.onNodeWithText("Export").performScrollTo().performClick()
+            compose.onNodeWithText("Export settings").performScrollTo().performClick()
             assertTrue(harness.awaitUntil { viewModel.transfer.hasVaultPasswords.value })
             compose.onNodeWithText("Vaults").performScrollTo().performClick()
             compose.onNodeWithContentDescription("Saved vault passwords").assertIsOff()
@@ -92,7 +92,7 @@ class ExportTreeRowsTest {
                 }
             }
         }
-        compose.onNodeWithText("Export").performScrollTo().performClick()
+        compose.onNodeWithText("Export settings").performScrollTo().performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Credential vault").performScrollTo().performClick()
         compose.onNodeWithText("Require device authentication for network credentials").performScrollTo().assertExists()

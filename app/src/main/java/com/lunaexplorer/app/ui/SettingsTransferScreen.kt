@@ -55,8 +55,8 @@ internal fun SettingsTransferPage(
     Text("Settings travel as one file. Choose what it carries on the way out and again on the way in.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Spacer(Modifier.height(12.dp))
-    SettingsLink("Export", "Write settings to a file") { exporting = true }
-    SettingsLink("Import", "Read settings from a file") { actions.openSettings() }
+    SettingsLink("Export settings", "Write settings to a file") { exporting = true }
+    SettingsLink("Import settings", "Read settings from a file") { actions.openSettings() }
 }
 
 @Composable
@@ -206,7 +206,7 @@ private fun describe(value: JsonElement?): String {
 
 private fun suggestedName(): String {
     val stamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-    return "luna-settings-$stamp.json"
+    return "LunaExplorer-settings-$stamp.json"
 }
 
 @Composable

@@ -28,7 +28,7 @@ class ProcedurePreview(private val registry: ProviderRegistry, tags: ProcedureTa
         names: ProcedureNames = ProcedureNames(),
         procedureId: String = "",
     ): List<ProcedureStepPreview> {
-        validateProcedureSteps(steps)
+        validateProcedureRun(steps)
         val changes = linkedMapOf<Int, List<ProcedureLocation>>()
         val tagChanges = linkedMapOf<Int, TagChange>()
         val stepNumbers = steps.mapIndexed { index, step -> step.id to index + 1 }.toMap()
@@ -150,8 +150,9 @@ class ProcedurePreview(private val registry: ProviderRegistry, tags: ProcedureTa
             earlier.any { changed -> scopes.any { scope -> overlap(changed, scope) } }
         }.map { (index, _) -> index }
         val requiredTags = step.sources.mapNotNullTo(mutableSetOf()) { it.tag }
+        val tagFilters = step.sources.flatMap { it.filters.tagPredicates(names) }
         val affectedByTags = tagChanges.entries.filter { (_, earlier) ->
-            earlier.tag in requiredTags && (earlier.locations == null ||
+            (earlier.tag in requiredTags || tagFilters.any { matches -> matches(earlier.tag) }) && (earlier.locations == null ||
                 earlier.locations.any { changed -> sourceLocations.any { scope -> overlap(changed, scope) } })
         }.map { (index, _) -> index }
         val affectedBy = (affectedByFiles + affectedByTags).distinct().sorted()

@@ -7,6 +7,7 @@ import com.lunaexplorer.core.NodeRef
 enum class ViewerKind { IMAGE, PSD, TEXT, CODE, JSON, MEDIA, DATABASE, PDF, DOCUMENT, MARKDOWN, RTF, HEX, CHECKSUM_MANIFEST, NONE }
 
 sealed interface Overlay {
+    data class RunProcedure(val procedure: StoredProcedure) : Overlay
     data object Create : Overlay
     data object BatchRename : Overlay
     data object Rename : Overlay

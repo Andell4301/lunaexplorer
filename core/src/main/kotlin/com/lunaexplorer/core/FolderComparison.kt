@@ -72,6 +72,7 @@ class FolderComparison(
         right: NodeRef,
         includeHidden: Boolean = true,
         verifyContents: Boolean = false,
+        recursive: Boolean = true,
         excluded: (List<String>) -> Boolean = { false },
     ): FolderComparisonResult = withContext(dispatcher) {
         val leftProvider = registry.provider(left)
@@ -84,8 +85,8 @@ class FolderComparison(
         }
         val leftRoot = leftProvider.stat(left)
         val rightRoot = rightProvider.stat(right)
-        val leftEntries = readTree(leftProvider, leftRoot, includeHidden, excluded)
-        val rightEntries = readTree(rightProvider, rightRoot, includeHidden, excluded)
+        val leftEntries = readTree(leftProvider, leftRoot, includeHidden, recursive, excluded)
+        val rightEntries = readTree(rightProvider, rightRoot, includeHidden, recursive, excluded)
         val paths = (leftEntries.keys + rightEntries.keys).sortedBy { it.joinToString("/") }
         val rows = paths.mapNotNull { path ->
             currentCoroutineContext().ensureActive()
@@ -113,6 +114,7 @@ class FolderComparison(
         provider: StorageProvider,
         root: Entry,
         includeHidden: Boolean,
+        recursive: Boolean,
         excluded: (List<String>) -> Boolean,
     ): Map<List<String>, Entry> {
         require(root.directory && !root.link && Capability.LIST in root.capabilities) { "Choose a readable folder" }
@@ -133,7 +135,7 @@ class FolderComparison(
                     if (entries.put(path, child) != null) {
                         throw StorageException(StorageError.UNSUPPORTED, "Duplicate name: ${path.joinToString("/")}")
                     }
-                    if (child.directory && !child.link) folders += path to child.ref
+                    if (recursive && child.directory && !child.link) folders += path to child.ref
                 }
             }
             for ((path, folder) in folders) read(folder, path)

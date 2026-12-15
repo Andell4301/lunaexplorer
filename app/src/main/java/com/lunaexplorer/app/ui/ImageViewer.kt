@@ -153,10 +153,7 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
             beyondViewportPageCount = if (vault == null) 1 else 0,
         ) { page ->
             if (vault != null && page != pager.settledPage) {
-                val preview = vault.previewFor(siblings[page].ref)
-                if (preview != null && pager.isScrollInProgress) {
-                    Image(preview.asImageBitmap(), siblings[page].name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                } else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                LoadingImage(siblings[page], vault)
                 return@HorizontalPager
             }
             ImagePage(
@@ -395,11 +392,22 @@ private fun ImagePage(
     val background = if (svg) Color(0xff808080) else Color.Black
     Box(Modifier.fillMaxSize().background(background).pointerInput(Unit) { detectTapGestures(onTap = { tapped() }) }) {
         image?.let { ZoomableImage(it, entry.name, entry.ref, resting = !isCurrent, onScaleChanged = onScaleChanged, onTap = onTap) }
-        if (image == null && failure == null) {
-            CircularProgressIndicator(Modifier.align(Alignment.Center), color = Color.White)
-        }
+        if (image == null && failure == null) LoadingImage(entry, vault)
         failure?.let {
             Text(it, Modifier.align(Alignment.Center).padding(24.dp), color = Color.White)
+        }
+    }
+}
+
+@Composable
+private fun LoadingImage(entry: Entry, vault: VaultImagePreloader?) {
+    // The settled page can still be waiting for the previous photo to release the foreground lock.
+    val preview = vault?.previewFor(entry.ref)
+    if (preview != null) {
+        Image(preview.asImageBitmap(), entry.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+    } else {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = Color.White)
         }
     }
 }

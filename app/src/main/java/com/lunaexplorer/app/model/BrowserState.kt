@@ -32,6 +32,7 @@ data class QueueItem(
     /** Items awaiting a decision, in retry order. A typed name renames the first. */
     val conflicts: List<ConflictRow> = emptyList(),
     val interruptionDismissed: Boolean = false,
+    val progress: OperationProgress? = null,
 ) {
     internal val isHistoryEntry: Boolean get() = status.uppercase() !in RUNNING_OPERATIONS && !status.equals("CONFLICT", ignoreCase = true)
     val conflictFolders: Boolean get() = conflicts.any { it.directory && it.canMerge }

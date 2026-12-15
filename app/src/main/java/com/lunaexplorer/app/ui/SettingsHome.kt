@@ -49,8 +49,8 @@ internal enum class SettingsPage(val title: String, val section: SettingsSection
     PROCEDURES("Stored procedures", TOOLS, Icons.Outlined.AccountTree),
     TRANSFER("Export and import", APP, Icons.AutoMirrored.Outlined.CompareArrows),
     ADVANCED("Advanced", APP, Icons.Outlined.Tune),
-    LOGS("Debug log", APP, Icons.Outlined.BugReport),
-    ABOUT("Reset and about", APP, Icons.Outlined.Info),
+    LOGS("Local logging", APP, Icons.Outlined.BugReport),
+    ABOUT("About", APP, Icons.Outlined.Info),
 }
 
 private val settingsPagesBySection = SettingsPage.entries.groupBy(SettingsPage::section)

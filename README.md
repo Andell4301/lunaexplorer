@@ -26,7 +26,7 @@ I'm primarily a Python and Rust developer. I'm very new to Kotlin. I'm learning,
 - **Settings:** search for a control by name, or choose which settings to export and import. In **Explorer actions**, choose and reorder actions for the folder and page menu, selection menu, selection bar, and **More**. Actions appear where they apply.
 - **Stored procedures:** saved sequences of file operations, Home and Sidebar bookmarks for quick runs, multiple sources, filename patterns, conditional steps, schedules, run history, and optional result notifications.
 - **Archives:** browse and extract archives, with filename detection for older Japanese ZIPs. Create ZIP, TAR, GZIP and XZ archives, including encrypted ZIP files. When a ZIP folder already exists, **Merge** replaces matching files and keeps unrelated files. **Keep both** uses a new name.
-- **Viewers and editors:** images, PDF, EPUB, Markdown, RTF, DOCX/PPTX previews, text and code editing with find and syntax highlighting, and a searchable hex viewer. In another app’s **Open with** menu, choose a Luna viewer to read an attachment or **Save with Luna** to keep a copy. Apps that use Android’s sound picker can offer **Luna sound picker** for alarms, ringtones and notifications. Configure these choices in **Settings → Open with Luna**.
+- **Viewers and editors:** images, PDF, EPUB, Markdown, RTF, DOCX/PPTX previews, text and code editing with find and syntax highlighting, and a searchable hex viewer. In another app’s **Open with** menu, choose a Luna Explorer viewer such as **Luna Explorer · Media viewer** to open an attachment or **Save with Luna Explorer** to keep a copy. Apps that use Android’s sound picker can offer **Luna Explorer · Sound picker** for alarms, ringtones and notifications. Configure these choices in **Settings → Open with Luna**.
 - **Photo editing:** open a still photo and choose **Edit photo** to crop, rotate, flip, adjust brightness, contrast, and saturation, draw, or add text. Set the brush color and size or use the eraser to remove part of a drawing. Move text and choose its color, size, font, bold, and italic. Pinch or double-tap to zoom, or use **Fit** and **1:1**. The editor supports images up to 320 MP, loads original pixels on zoom for supported formats, and shows the output dimensions for large photos. Large JPEGs and non-interlaced PNGs can export a full-resolution PNG copy with drawing and text applied.
 - **File conversion:** select a supported file and choose **More → Convert file**. Export images to PNG, JPEG, WebP, BMP, or TIFF. Convert audio or extract a video’s audio track to FLAC, MP3, WAV, or M4A. Luna copies the encoded audio when it fits the output format. PCM audio can also convert between WAV, AIFF, and AU. Convert tables between UTF‑8 CSV, TSV, and JSON arrays of string rows, or subtitles between SRT and WebVTT. **More → Reduce file size** can recompress an image at its original dimensions, resize it, or do both. Lock the aspect ratio to fill in the other dimension automatically. **Preview** shows the encoded image and its measured size before saving. Tap the image to open the full-size zoomable preview.
 - **Text from images:** choose **More → Copy text** in the still image viewer. Select a region or use the whole image, then copy the recognized text. Recognition uses Luna’s bundled on-device English model.
@@ -40,7 +40,7 @@ I'm primarily a Python and Rust developer. I'm very new to Kotlin. I'm learning,
 
 ## Diagnostics
 
-Luna does not send analytics or crash reports. **Settings → Debug log** lets you record a local log and choose whether to copy or save it. Recording is off by default.
+Luna does not send analytics or crash reports. **Settings → Local logging** lets you record a local log and choose whether to copy or save it. Recording is off by default.
 
 Luna uses native renderers for the terminal, document previews and subtitles on all supported Android versions. On Android 9 and later, Luna also blocks Android System WebView from starting in its process, including through a library. This prevents WebView’s own crash reporter from starting. [Android WebView reporting](https://developer.android.com/develop/ui/views/layout/webapps/webview-privacy)
 
@@ -85,13 +85,13 @@ For signed APKs attached to draft GitHub Releases, follow the [GitHub release se
 
 Luna can request all-files access for shared storage or use individual folders granted through Android's file picker. It does not require root access. Android's restrictions on other apps' private data and protected folders still apply.
 
-If another app opens a PDF in Luna, choose **⋮ → Save as…** in the viewer to keep it. You can also select **Save with Luna** directly from Android’s **Open with** menu. Choose a destination and edit the filename before saving. A PDF named `attachment.tmp` is suggested as `attachment.pdf`. After you confirm, Luna keeps a verified copy of the incoming attachment in private storage while the save is queued or waiting for a filename conflict to be resolved. Luna removes that copy when the operation finishes or is cancelled.
+If another app opens a PDF in Luna, choose **⋮ → Save as…** in the viewer to keep it. You can also select **Save with Luna Explorer** directly from Android’s **Open with** menu. Choose a destination and edit the filename before saving. A PDF named `attachment.tmp` is suggested as `attachment.pdf`. After you confirm, Luna keeps a verified copy of the incoming attachment in private storage while the save is queued or waiting for a filename conflict to be resolved. Luna removes that copy when the operation finishes or is cancelled.
 
-**Save with Luna** is also available in Android’s **Share** sheet. Share one or more files, choose a folder or unlocked vault, and review their names. Luna prepares the whole batch and queues it as one copy operation. Choose **Pin for Save with Luna** in a folder bookmark’s menu to put it at the top of the destination picker. Tap a favorite to go straight to filename review. Manage pins in **Settings → Open with Luna**.
+**Save with Luna Explorer** is also available in Android’s **Share** sheet. Share one or more files, choose a folder or unlocked vault, and review their names. Luna prepares the whole batch and queues it as one copy operation. Choose **Pin for Save with Luna** in a folder bookmark’s menu to put it at the top of the destination picker. Tap a favorite to go straight to filename review. Manage pins in **Settings → Open with Luna**.
 
 When an app offers a choice of file import pickers, choose **Pick with Luna** to browse Luna’s storage, bookmarks and search. Select the files and choose **Open** to return them to the app. Select files across folders when the requesting app supports multiple selections.
 
-In **Luna sound picker**, choose **Browse files…** to pick your own audio from Android’s file picker. **Use sound** saves a copy in the device’s shared `Alarms`, `Ringtones`, or `Notifications` folder. Apps that require system sounds may reject files chosen with **Browse files…**.
+In **Luna Explorer · Sound picker**, choose **Browse files…** to pick your own audio from Android’s file picker. **Use sound** saves a copy in the device’s shared `Alarms`, `Ringtones`, or `Notifications` folder. Apps that require system sounds may reject files chosen with **Browse files…**.
 
 Android 11 and later close `Android/data` and `Android/obb` to file managers. With [Shizuku](https://shizuku.rikka.app/) installed and running, Luna can optionally browse and edit them through a small helper that Shizuku runs as the adb shell user (Settings, Storage access). The helper is part of Luna, runs only while Luna does, and touches nothing outside those folders.
 
@@ -165,7 +165,7 @@ Choose **Remember vault** to list a vault in **Home → Tools → Vault hub** an
 
 After selecting **Remember vault**, choose **Save password** for a local vault or **Save credentials** for WebDAV or S3. Using a saved credential requires device authentication. **Forget saved credential** keeps the remembered location. The same action in a network account editor keeps the connection. Forgetting the vault removes both. Discarding the credential vault under **Settings → Credential vault** clears all saved network credentials, remembered vault locations and saved vault logins.
 
-**Settings → Export and import → Export → Vaults** offers **Remembered vault locations**, **Saved vault passwords** and **Saved remote vault credentials** separately. Locations include the WebDAV username or S3 access key ID. These options require device authentication and write the selected data in cleartext. To restore credentials, import the matching vault locations first or select them in the same import.
+**Settings → Export and import → Export settings → Vaults** offers **Remembered vault locations**, **Saved vault passwords** and **Saved remote vault credentials** separately. Locations include the WebDAV username or S3 access key ID. These options require device authentication and write the selected data in cleartext. To restore credentials, import the matching vault locations first or select them in the same import.
 
 Choose **Sidebar vault bookmarks** or **Home vault bookmarks** on that page to include vault shortcuts. These options start unchecked and write vault names and locations in cleartext.
 
@@ -191,11 +191,21 @@ Choose **Lock vault** in Folder actions to close it immediately. The background 
 
 In **Settings → Advanced**, set **App lock timeout** in hours, minutes and seconds. Zero locks Luna as soon as it goes into the background. Under **Playback**, app lock allows background play for audio and video and allows picture in picture by default. You can turn off either permission independently. The player’s exit settings still determine what happens when you leave. If app lock stops playback, Luna posts a notification naming the disabled setting when notifications are allowed. Vault videos cannot enter picture in picture. Locking a vault stops its playback.
 
+Tap the progress strip or the file operation notification to open **Operations**. The queue tracks the batch and the current file separately. Speed and time remaining are estimates for the current phase, such as copying or verifying. When the byte total is unknown, Luna uses the completed item count if available. Vault operations hide filenames.
+
 **Settings → Advanced → Operation history limit** keeps all finished operations or the most recent entries. Choose **Custom…** for any count from 1 to 10,000 and tap **Apply**. Pending operations and unresolved conflicts stay in the queue.
 
 Under **Settings → Advanced → Overwrite before deleting by default**, choose **Off**, **Vault imports only** or **Everywhere**. You can change the choice at each prompt. **Everywhere** also preselects overwriting for eligible local deletions, emptying the recycle bin and **Delete archive after extraction**. Luna verifies the extracted files before removing the original archive. Overwriting replaces accessible file contents before removing the name. Flash wear leveling, filesystem snapshots and backups can retain older copies.
 
 Stored procedures is available from Home, the sidebar and Settings. Save ordered copy, move, permanent delete, rename, create-folder, create-archive and extract-archive actions. Steps can be reordered or cloned and edited independently. Sources can be specific files or folders, or folder contents matched by `*` and `?`, optionally including subfolders. Each step resolves its locations when it runs, so later steps can use folders created by earlier ones. Destinations can create missing subfolders automatically. Archive passwords are not stored in procedures.
+
+Choose **Current folder** for a source or destination to supply the folder when you run the procedure. Add a relative path to use a child location. **Show in Folder actions** puts a shortcut in **⋮ → Stored procedures** and turns on automatically the first time you use **Current folder**. Choose **Preview** or **Run** after checking the folder. Fixed locations stay fixed. Opening a folder-dependent procedure from a bookmark or the procedure list lets you choose the folder. These procedures run manually and cannot target a vault.
+
+Choose a **Scope** for each **Match names** source, **Delete empty folders** step or **Copy changes** backup. **Top level only** checks items directly in the source folder. **All levels** also checks every subfolder. **Subfolders only** skips direct children while searching inside them. For example, with `X` as the source, **Subfolders only** includes `X/Trips/photo.jpg` and skips `X/photo.jpg`. During cleanup it preserves `X/Trips` even if it becomes empty.
+
+Under **Match names**, choose an **Items** category. **Custom filters** can match all, any or none of a set of rules for names, extensions, file types, MIME types, relative paths, size, modification age, hidden status, tags and comments. For example, choose **Files**, then match **Any** of two extension rules for `csv` and `tsv`. A matched folder includes its contents, so choose a file category to filter individual files. **Rename** and **Extract archive** require a single match.
+
+To gather media in the folder you are browsing, add **Move** with **Current folder** as both source and destination. Match `*`, choose **Media files**, set **Scope** to **Subfolders only** and choose **Keep both** for duplicate names. Files already at the destination stay in place. Add **Delete empty folders** with **Current folder** as its source and **All levels** as its scope. This action checks descendants from the bottom up after the move. It preserves the starting folder, skips links and the recycle bin, and leaves nonempty folders alone.
 
 Filter a procedure source by tag or add an **Add tag** or **Remove tag** step. A tag step can use selected sources or target the originals or copies from an earlier **Copy** step. In the latter case, it only acts on items that step successfully copied.
 
@@ -254,10 +264,18 @@ This runs core tests, Android JVM tests, source checks, Android lint and an opti
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development conventions, testing and release signing. Report reproducible bugs and feature requests through [GitHub Issues](https://github.com/Andell4301/lunaexplorer/issues).
 
+## App information and settings
+
+**Settings → About** shows the version, build number, license and project link. Search settings for **build number** to open it directly.
+
+**Settings → Appearance** follows the system theme and accent by default. Choose a theme and a color swatch separately. **Custom** opens the color picker.
+
+Under **Settings → Export and import**, choose **Export settings** to save selected settings as `LunaExplorer-settings-YYYY-MM-DD.json`. Choose **Import settings** to review changes and warnings before applying them. Existing settings files still work. **Reset all settings** is under **Settings → Advanced**.
+
 ## License
 
 Copyright (C) 2026 Luna Explorer contributors.
 
 Luna Explorer is free software licensed under the **GNU General Public License, version 3 only** (`GPL-3.0-only`). You may redistribute and modify it under those terms. It is provided without warranty; see [LICENSE](LICENSE) for the full terms.
 
-Third-party components retain their own licenses and notices, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Third-party components retain their own licenses and notices, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Open **Settings → About → Open source licenses** to search **Third-party notices** or **App license** offline.

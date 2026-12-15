@@ -7,6 +7,7 @@ import net.lingala.zip4j.ZipFile
 import org.apache.commons.compress.utils.SeekableInMemoryByteChannel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -235,6 +236,21 @@ class ArchiveMemberEditTest {
 
         assertEquals(listOf("added.txt", "one.txt"), names(root))
         assertEquals("new body", textOf(refIn(root, "added.txt")))
+    }
+
+    @Test fun `a pending member edit reports which archive is being rewritten`() {
+        val root = open("bundle.zip", zip("one.txt" to "first"))
+        val loose = loose("added.txt", "new body")
+        val progress = mutableListOf<OperationEvent.Progress>()
+        runBlocking {
+            val request = OperationRequest(type = OperationType.COPY, sources = listOf(loose.ref), destination = root)
+            OperationEngine(registry).run(request) { if (it is OperationEvent.Progress) progress += it }
+        }
+        val flush = progress.last()
+        assertEquals("bundle.zip", flush.currentName)
+        assertEquals(ProgressPhase.UPDATING_ARCHIVE, flush.phase)
+        assertNull(flush.phaseTotal)
+        assertEquals(8L, progress.last { it.source == loose.ref }.bytesCopied)
     }
 
     @Test fun `a name already in the archive is refused rather than duplicated`() {

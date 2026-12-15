@@ -15,9 +15,19 @@ import org.junit.Test
 class ExplorerMenusTransferTest {
     private val units = setOf("explorer.locationMenu", "explorer.selectionMenu", "explorer.selectionBar", "explorer.selectionMore")
 
+    @Test fun `a customized folder menu gains procedures on upgrade until explicitly hidden`() {
+        val old = SessionCodec.decode("""{"preferences":{"explorerMenus":{"layouts":{"LOCATION_MENU":["REFRESH","NEW_TAB"]}}}}""")
+        val menus = old.preferences.explorerMenus
+        assertEquals(listOf(REFRESH, NEW_TAB, STORED_PROCEDURES), menus.actions(LOCATION_MENU))
+
+        val hidden = menus.withActions(LOCATION_MENU, listOf(REFRESH, NEW_TAB))
+        val restored = SessionCodec.decode(SessionCodec.encode(old.copy(preferences = old.preferences.copy(explorerMenus = hidden))))
+        assertEquals(listOf(REFRESH, NEW_TAB), restored.preferences.explorerMenus.actions(LOCATION_MENU))
+    }
+
     @Test fun `customized layouts retain order and empty lists through a session and transfer`() {
         val menus = ExplorerMenus()
-            .withActions(LOCATION_MENU, listOf(VIEW_SORT, REFRESH))
+            .withActions(LOCATION_MENU, listOf(STORED_PROCEDURES, VIEW_SORT, REFRESH))
             .withActions(SELECTION_MENU, listOf(PROPERTIES, OPEN))
             .withActions(SELECTION_BAR, listOf(SHARE_WITHOUT_METADATA, SHARE, COPY))
             .withActions(SELECTION_MORE, emptyList())

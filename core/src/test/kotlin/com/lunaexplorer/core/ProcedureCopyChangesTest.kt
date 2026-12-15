@@ -82,6 +82,32 @@ class ProcedureCopyChangesTest {
         assertEquals("rght", storage.text(independent))
     }
 
+    @Test fun `scoped backups preserve relative paths and skip out of scope conflicts`() = runBlocking {
+        storage.file(source, "top", "top")
+        val nested = storage.folder(source, "nested")
+        storage.file(nested, "inside", "inside")
+        storage.file(nested, "skip.tmp", "skip")
+        val shallow = step(ProcedureCopyChanges(listOf("*.tmp"))).copy(folderDepth = ProcedureDepth.TOP_LEVEL)
+        val guarded = object : StorageProvider by storage {
+            override fun list(parent: NodeRef, complete: Boolean) = storage.list(parent, complete).also {
+                assertNotEquals(nested, parent)
+            }
+        }
+        assertEquals(listOf(listOf("top")), preview(shallow).rows.map { it.path })
+        assertTrue(run(shallow, ProviderRegistry(listOf(guarded))).successful)
+        assertNull(storage.childRef(destination, "nested"))
+        val existing = requireNotNull(storage.childRef(destination, "top"))
+        storage.setText(existing, "independent changes")
+
+        val nestedOnly = shallow.copy(folderDepth = ProcedureDepth.SUBFOLDERS_ONLY)
+        assertEquals(listOf(listOf("nested", "inside")), preview(nestedOnly).rows.map { it.path })
+        assertTrue(run(nestedOnly).successful)
+        assertEquals("independent changes", storage.text(existing))
+        val target = requireNotNull(storage.childRef(destination, "nested"))
+        assertEquals("inside", storage.text(requireNotNull(storage.childRef(target, "inside"))))
+        assertNull(storage.childRef(target, "skip.tmp"))
+    }
+
     @Test fun `backup refuses a destination within the source before any copy`() = runBlocking {
         val nested = storage.folder(source, "nested")
         storage.file(source, "source.txt", "file")

@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -52,6 +54,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,7 +84,9 @@ import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -158,6 +163,31 @@ internal fun VaultImportChooser(viewModel: BrowserViewModel, showHidden: Boolean
     CompositionLocalProvider(LocalThumbnails provides viewModel.thumbnails.takeIf { showThumbnails }) {
         FolderChooserContent(viewModel, showHidden, onDismiss, pathsOnly = false, importDestination = destination,
             onToggleThumbnails = { showThumbnails = !showThumbnails }, onImport = onImport)
+    }
+}
+
+@Composable
+private fun ImportPreviews(entries: List<Entry>, list: LazyListState, sizePx: Int) {
+    val loader = LocalThumbnails.current ?: return
+    if (!LocalVaultThumbnailsVisible.current || entries.isEmpty()) return
+    LaunchedEffect(entries, list, loader, sizePx) {
+        fun nearby(): IntProgression? {
+            val visible = list.layoutInfo.visibleItemsInfo
+            return when {
+                list.isScrollInProgress || visible.isEmpty() -> null
+                list.lastScrolledBackward -> (visible.first().index - 1) downTo (visible.first().index - 4)
+                else -> (visible.last().index + 1)..(visible.last().index + 4)
+            }
+        }
+        // Scrolling can bring the in-flight picture on screen. Let that decode finish for the visible row.
+        snapshotFlow { nearby() }.conflate().collect { next ->
+            if (next == null) return@collect
+            delay(100)
+            for (index in next) {
+                if (next != nearby()) break
+                loader.preloadLocalPicture(entries.getOrNull(index) ?: break, sizePx)
+            }
+        }
     }
 }
 
@@ -406,7 +436,9 @@ private fun FolderChooserContent(
                     onChooseReadableFile != null -> listModifier.testTag("readable-file-chooser")
                     else -> listModifier
                 }
-                LazyColumn(pickerModifier) {
+                val list = rememberLazyListState()
+                if (showSelections && !vault) ImportPreviews(rows.orEmpty(), list, thumbPx)
+                LazyColumn(pickerModifier, state = list) {
                     if (sameFolderTrail != null && here != sameFolderTrail.last().first) item {
                         TextButton(onClick = {
                             favorite = null

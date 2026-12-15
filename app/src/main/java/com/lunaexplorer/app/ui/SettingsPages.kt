@@ -34,9 +34,8 @@ import com.lunaexplorer.app.model.VideoExitBehavior
 import com.lunaexplorer.app.model.canFavoriteForSaving
 import com.lunaexplorer.app.storage.LunaDocumentsProvider
 import com.lunaexplorer.app.storage.ViewerAdvertising
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun StorageAccessSettings(state: BrowserState, viewModel: BrowserViewModel, actions: LunaActions) {
@@ -279,13 +278,18 @@ internal fun OpenWithLunaSettings(state: BrowserState, bookmarks: Bookmarks, onC
 
 @Composable
 internal fun DebugLogSettings(recordingLog: Boolean, viewModel: BrowserViewModel, onViewLog: () -> Unit) {
-    SwitchRow("Record debug log", recordingLog) { viewModel.setDebugLogging(it) }
+    SwitchRow("Record local log", recordingLog) { viewModel.setDebugLogging(it) }
     Spacer(Modifier.height(6.dp))
     OutlinedButton(onClick = onViewLog) { Text("View log") }
 }
 
 @Composable
-internal fun AdvancedSettings(preferences: Preferences, onChange: (Preferences) -> Unit, onMessage: (String) -> Unit) {
+internal fun AdvancedSettings(
+    preferences: Preferences,
+    onChange: (Preferences) -> Unit,
+    onMessage: (String) -> Unit,
+    onReset: () -> Unit,
+) {
     val context = LocalContext.current
     SettingsSectionHeading("Security", divider = false)
     SwitchRow("App screen lock", preferences.appScreenLock, "Other apps can still access files. Use encrypted vaults to protect files.") { enabled ->
@@ -317,6 +321,10 @@ internal fun AdvancedSettings(preferences: Preferences, onChange: (Preferences) 
     SwitchRow("Request updated emoji font on startup", preferences.requestEmojiFontOnStartup,
         "Sends the font name “emojicompat-emoji-font” to the device’s font provider.") {
         onChange(preferences.copy(requestEmojiFontOnStartup = it))
+    }
+    SettingsSectionHeading("Reset")
+    OutlinedButton(onClick = onReset, modifier = Modifier.settingsSearchAnchor("Reset all settings")) {
+        Text("Reset all settings")
     }
 }
 
@@ -414,35 +422,22 @@ private fun OperationHistoryLimit(limit: Int?, onChange: (Int?) -> Unit) {
 }
 
 @Composable
-internal fun AboutSettings(onReset: () -> Unit) {
-    SectionHeading("Reset")
-    OutlinedButton(onClick = onReset) { Text("Reset all settings") }
-    Spacer(Modifier.height(6.dp))
-    Text("Restores defaults and clears per-folder views and bookmarks to Luna’s data folder.",
-        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-    SectionHeading("About")
-    BuildFacts()
-    Spacer(Modifier.height(32.dp))
-}
-
-@Composable
-private fun BuildFacts() {
-    val context = LocalContext.current
-    val facts = remember {
-        runCatching {
-            val info = context.packageManager.getPackageInfo(context.packageName, 0)
-            val code = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else {
-                @Suppress("DEPRECATION") info.versionCode.toLong()
-            }
-            val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(info.lastUpdateTime))
-            Triple(info.versionName ?: "?", code, stamp)
-        }.getOrNull()
+internal fun OpenSourceLicenses(onDismiss: () -> Unit) {
+    val assets = LocalContext.current.assets
+    val scope = rememberCoroutineScope()
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val asset = if (tab == 0) "third-party-notices.txt" else "luna-license.txt"
+    val session = remember(assets, asset) {
+        TextEditorSession.forText(asset, SettingsDetail.LICENSES.title, scope, "Could not read licenses", CodeLanguage.PLAIN_TEXT) {
+            withContext(Dispatchers.IO) { assets.open(asset).bufferedReader().use { it.readText() } }
+        }
     }
-    Text("Luna Explorer ${facts?.first ?: "?"}", style = MaterialTheme.typography.bodyMedium)
-    facts?.let { (_, code, stamp) ->
-        Text("Build $code  ·  installed $stamp", style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    DisposableEffect(session) { onDispose { session.close() } }
+    TextEditorScreen(session, code = false, onDismiss = onDismiss, onScheme = {}, copySubject = null) {
+        PrimaryTabRow(selectedTabIndex = tab) {
+            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Third-party notices") })
+            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("App license") })
+        }
     }
 }
 

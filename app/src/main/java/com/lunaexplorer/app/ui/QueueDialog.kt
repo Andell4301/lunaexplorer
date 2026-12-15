@@ -149,8 +149,10 @@ private fun OperationRow(
             if (cancellable) ToolIcon(Icons.Outlined.Close, "Cancel", onClick = { onCancel(operation.id) })
             else Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null)
         }
-        if (running) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 6.dp))
-        if (operation.currentName.isNotBlank() || operation.bytes > 0) {
+        val progress = operation.progress.takeIf { running }
+        if (progress != null) RunningProgress(progress)
+        else if (running) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 6.dp))
+        if (progress == null && (operation.currentName.isNotBlank() || operation.bytes > 0)) {
             Text(listOfNotNull(operation.currentName.takeIf { it.isNotBlank() },
                 operation.bytes.takeIf { it > 0 }?.let { formatBytes(it) }).joinToString("  ·  "),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -188,7 +190,7 @@ private fun OperationRow(
                     onConfirm = { renamed -> renaming = false; onConflict(operation.id, ConflictPolicy.ASK, renamed) },
                 )
             }
-        } else if (operation.detail.isNotBlank() && (failed || expanded)) {
+        } else if (operation.detail.isNotBlank() && operation.detail != progress?.heading && (failed || expanded)) {
             Text(operation.detail, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall)
         }
         if (expanded) {
@@ -215,6 +217,32 @@ private fun OperationRow(
         }
     }
     HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+}
+
+@Composable
+private fun RunningProgress(progress: OperationProgress) {
+    val colors = MaterialTheme.colorScheme
+    val percent = progress.percent
+    val fraction = progress.fraction
+    val batch = progress.batchFraction
+    Column(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (batch != null) {
+            val total = if (progress.transferred > 0) " · ${formatBytes(progress.transferred)} transferred" else ""
+            Text(progress.position + total, style = MaterialTheme.typography.labelLarge, color = colors.secondary)
+            LinearProgressIndicator(progress = { batch }, modifier = Modifier.fillMaxWidth(), color = colors.secondary)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (batch == null) progress.heading else progress.phase, Modifier.weight(1f),
+                style = MaterialTheme.typography.labelLarge, color = colors.primary)
+            if (percent != null) Text("$percent%", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+        }
+        if (fraction != null) LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+        else LinearProgressIndicator(Modifier.fillMaxWidth())
+        val metrics = progress.metrics
+        if (metrics.isNotEmpty()) Text(metrics, style = MaterialTheme.typography.bodySmall)
+        if (progress.name.isNotEmpty()) Text(progress.name, style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
 }
 
 @Composable

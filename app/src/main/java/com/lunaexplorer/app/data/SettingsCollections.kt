@@ -9,7 +9,10 @@ import com.lunaexplorer.app.storage.vaultPasswordId
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import com.lunaexplorer.app.storage.b2.B2Account
 import com.lunaexplorer.app.storage.smb.SmbAccount
+import com.lunaexplorer.core.ProcedureDepth
+import com.lunaexplorer.core.ProcedureEntryKind
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.requiresCurrentFolder
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonArray
@@ -156,6 +159,13 @@ internal fun storedProcedures() = TransferUnit(
             val steps = procedures.flatMap { it.steps }
             // Older readers would silently drop new actions and filters from a plain procedure array.
             when {
+                steps.any { it.folderDepth != ProcedureDepth.ALL_LEVELS || it.sources.any { source -> source.subfoldersOnly } } ->
+                    JsonObject(mapOf("scopedProcedures" to encoded))
+                procedures.any { it.showInFolderMenu } || steps.requiresCurrentFolder ||
+                    steps.any { it.deleteEmptyFolders || it.sources.any { source ->
+                        source.filters.rules.isNotEmpty() || source.kind !in setOf(ProcedureEntryKind.FILES,
+                            ProcedureEntryKind.FOLDERS, ProcedureEntryKind.ALL)
+                    } } -> JsonObject(mapOf("folderProcedures" to encoded))
                 steps.any { it.copyChanges != null } -> JsonObject(mapOf("copyChanges" to encoded))
                 steps.any { it.tagAction != null || it.sources.any { source -> source.tag != null } } -> JsonObject(mapOf("tagAware" to encoded))
                 else -> encoded
@@ -186,8 +196,10 @@ internal fun storedProcedures() = TransferUnit(
     },
 )
 
-private fun procedureRows(json: JsonElement): JsonElement =
-    if (json is JsonObject) json["copyChanges"] ?: json["tagAware"] ?: json else json
+private fun procedureRows(json: JsonElement): JsonElement {
+    if (json !is JsonObject) return json
+    return json["scopedProcedures"] ?: json["folderProcedures"] ?: json["copyChanges"] ?: json["tagAware"] ?: json
+}
 
 private val Bookmark.isVaultRoot get() = destination is Destination.Vault || destination is Destination.RemoteVault
 

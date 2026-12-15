@@ -27,7 +27,7 @@ class SettingsFolderExportUiTest : RobolectricBrowserUiTest() {
                 containerFile = true), BookmarkList.SIDEBAR)
         }
         openSettingsPage("Export and import")
-        compose.onNodeWithText("Export").performScrollTo().performClick()
+        compose.onNodeWithText("Export settings").performScrollTo().performClick()
         val warning = compose.onNodeWithText("Vault bookmark names and locations are written in cleartext.")
         warning.assertDoesNotExist()
 
@@ -43,7 +43,7 @@ class SettingsFolderExportUiTest : RobolectricBrowserUiTest() {
     @Test fun exportsSelectedSettingsToTheChosenNestedFolder() {
         awaitListing()
         openSettingsPage("Export and import")
-        compose.onNodeWithText("Export").performScrollTo().performClick()
+        compose.onNodeWithText("Export settings").performScrollTo().performClick()
         compose.onNodeWithText("None").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Files and folders").performScrollTo().performClick()
         compose.onNode(hasText("Export ", substring = true) and !hasText("Export and import") and hasClickAction())
@@ -65,7 +65,7 @@ class SettingsFolderExportUiTest : RobolectricBrowserUiTest() {
         compose.onNode(choose).performClick()
         awaitText("Write settings to a file")
 
-        val exported = destination.listFiles().orEmpty().single { it.name.startsWith("luna-settings-") && it.extension == "json" }
+        val exported = destination.listFiles().orEmpty().single { it.name.startsWith("LunaExplorer-settings-") && it.extension == "json" }
         val settings = requireNotNull(TransferCodec.decode(exported.readText()))
         assertTrue(settings.readable)
         assertTrue(settings.values.containsKey("files.showHidden"))

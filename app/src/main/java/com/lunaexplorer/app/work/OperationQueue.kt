@@ -11,6 +11,7 @@ import com.lunaexplorer.app.model.StoredProcedure
 import com.lunaexplorer.core.ConflictPolicy
 import com.lunaexplorer.core.OperationRequest
 import com.lunaexplorer.core.OperationType
+import com.lunaexplorer.core.requiresCurrentFolder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -76,6 +77,7 @@ class OperationQueue(private val context: Context, private val database: LunaDat
 
     suspend fun enqueueProcedure(procedure: StoredProcedure, due: Long? = null): Boolean {
         procedure.validate()
+        require(!procedure.steps.requiresCurrentFolder) { "Choose a folder for this procedure" }
         val request = OperationRequest(
             id = due?.let { "procedure:${procedure.id}:$it" } ?: java.util.UUID.randomUUID().toString(),
             type = OperationType.PROCEDURE, steps = procedure.steps, procedureId = procedure.id,

@@ -10,6 +10,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.core.CopyChangesAction
+import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.inFolder
 import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.ProcedureStep
 import com.lunaexplorer.core.ProcedureStepPreview
@@ -18,12 +20,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 
 @Composable
-internal fun ProcedurePreviewDialog(steps: List<ProcedureStep>, procedures: Procedures, procedureId: String, onDismiss: () -> Unit) {
-    var rows by remember(steps, procedureId) { mutableStateOf<List<ProcedureStepPreview>?>(null) }
-    var failure by remember(steps, procedureId) { mutableStateOf<String?>(null) }
-    LaunchedEffect(steps, procedures, procedureId) {
+internal fun ProcedurePreviewDialog(steps: List<ProcedureStep>, procedures: Procedures, procedureId: String,
+    folder: NodeRef? = null, onDismiss: () -> Unit) {
+    var rows by remember(steps, procedureId, folder) { mutableStateOf<List<ProcedureStepPreview>?>(null) }
+    var failure by remember(steps, procedureId, folder) { mutableStateOf<String?>(null) }
+    LaunchedEffect(steps, procedures, procedureId, folder) {
         try {
-            rows = procedures.preview(steps, procedureId)
+            rows = procedures.preview(if (folder == null) steps else steps.inFolder(folder), procedureId)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -57,9 +60,10 @@ internal fun ProcedurePreviewDialog(steps: List<ProcedureStep>, procedures: Proc
                                 }
                             }
                             itemsIndexed(row.sources, key = { at, _ -> "step-$index-source-$at" }) { _, source ->
-                                val folder = step.type == OperationType.DELETE && source.entry.directory && !source.entry.link
+                                val recursive = step.type == OperationType.DELETE && !step.deleteEmptyFolders &&
+                                    source.entry.directory && !source.entry.link
                                 val path = procedures.previewPath(source)
-                                Text(if (folder) "$path and contents" else path, Modifier.padding(vertical = 3.dp),
+                                Text(if (recursive) "$path and contents" else path, Modifier.padding(vertical = 3.dp),
                                     style = MaterialTheme.typography.bodyMedium)
                             }
                             itemsIndexed(row.existingNames.toList(), key = { at, _ -> "step-$index-existing-$at" }) { _, name ->

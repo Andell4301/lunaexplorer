@@ -71,7 +71,7 @@ internal fun TextEditorScreen(
     onDismiss: () -> Unit,
     onScheme: (SyntaxScheme) -> Unit,
     viewModel: BrowserViewModel? = null,
-    copySubject: String = "manifest",
+    copySubject: String? = "manifest",
     vaultId: String? = session.file?.ref?.takeIf { it.isVaultEntry }?.provider,
     onShowTree: ((Entry) -> Unit)? = null,
     controls: @Composable ColumnScope.() -> Unit = {},
@@ -92,8 +92,8 @@ internal fun TextEditorScreen(
     var copyStatus by remember(session) { mutableStateOf<String?>(null) }
     var fieldLayout by remember(session) { mutableStateOf<TextLayoutResult?>(null) }
     val vertical = rememberScrollState()
-    val horizontal = rememberScrollState()
-    val rows = rememberLazyListState()
+    val horizontal = key(session.key) { rememberScrollState() }
+    val rows = key(session.key) { rememberLazyListState() }
     val clipboard = LocalClipboard.current
     val density = LocalDensity.current
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -135,7 +135,7 @@ internal fun TextEditorScreen(
                     IconButton(onClick = { if (find.open) find.hide() else find.show(anchor()) }) {
                         Icon(Icons.Outlined.Search, "Find")
                     }
-                    if (file == null && document != null && !vaultContent) {
+                    if (file == null && document != null && !vaultContent && copySubject != null) {
                         TextButton(onClick = {
                             scope.launch {
                                 copyStatus = try {

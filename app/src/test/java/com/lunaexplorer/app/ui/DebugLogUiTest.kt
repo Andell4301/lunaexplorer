@@ -24,9 +24,9 @@ class DebugLogUiTest : RobolectricBrowserUiTest() {
         awaitListing()
         val viewModel = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
         val folder = requireNotNull(viewModel.state.value.directoryPath)
-        openSettingsPage("Debug log")
+        openSettingsPage("Local logging")
 
-        compose.onNodeWithContentDescription("Record debug log").performClick()
+        compose.onNodeWithContentDescription("Record local log").performClick()
         compose.waitUntil(10_000) { compose.waitForIdle(); viewModel.debugLog.enabled }
         compose.onNodeWithText("View log").performClick()
         compose.waitUntil(10_000) { compose.waitForIdle(); compose.onAllNodesWithContentDescription("Copy all").fetchSemanticsNodes().isNotEmpty() }
@@ -65,7 +65,7 @@ class DebugLogUiTest : RobolectricBrowserUiTest() {
         compose.onNodeWithText("Save").performClick()
         compose.waitUntil(10_000) {
             compose.waitForIdle()
-            File(folder).listFiles().orEmpty().any { it.name.startsWith("luna-log-") && it.readText().contains("marker-line-4242") }
+            File(folder).listFiles().orEmpty().any { it.name.startsWith("LunaExplorer-local-log-") && it.readText().contains("marker-line-4242") }
         }
     }
 }

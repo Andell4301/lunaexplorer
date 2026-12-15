@@ -1099,6 +1099,7 @@ class ArchiveProvider(
             },
         )
         try {
+            if (run is StorageRun) run.onArchiveUpdate(archive.label)
             applyEdits(handle, archive, edits)
         } finally {
             pending.clear()

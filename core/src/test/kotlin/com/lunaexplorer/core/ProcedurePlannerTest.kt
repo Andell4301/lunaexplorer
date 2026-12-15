@@ -41,6 +41,45 @@ class ProcedurePlannerTest {
         assertTrue(completeListings.all { it })
     }
 
+    @Test fun `subfolders only selects nested contents relative to each source and preserves direct children`() = runBlocking {
+        val root = storage.folder(source, "Inbox")
+        val direct = storage.file(root, "top.txt", "keep")
+        val folder = storage.folder(root, "work")
+        val nested = storage.file(folder, "nested.txt", "move")
+        val deep = storage.file(storage.folder(folder, "deep"), "report.txt", "move")
+        val other = storage.folder(storage.root, "other")
+        val extra = storage.file(other, "extra.txt", "move")
+        val nestedOnly = ProcedureSource(ProcedureLocation.currentFolder(listOf("Inbox")), "*.txt",
+            recursive = true, subfoldersOnly = true)
+        val topOnly = ProcedureSource(ProcedureLocation(other), "*.txt")
+        val steps = listOf(ProcedureStep(OperationType.MOVE, listOf(nestedOnly, topOnly), ProcedureLocation(destination)))
+            .inFolder(source)
+        val preview = ProcedurePreview(registry).inspect(steps).single()
+        assertEquals(setOf(nested, deep, extra), preview.sources.map { it.entry.ref }.toSet())
+        val request = planner.plan(steps.single()).single()
+        assertEquals(setOf(nested, deep, extra), request.sources.toSet())
+        assertTrue(OperationEngine(registry).run(request).successful)
+        assertTrue(storage.exists(direct))
+        assertTrue(storage.exists(folder))
+        assertNull(storage.childRef(destination, "top.txt"))
+        assertNotNull(storage.childRef(destination, "report.txt"))
+    }
+
+    @Test fun `a matching top level folder is traversed but never selected in subfolders only mode`() = runBlocking {
+        val top = storage.folder(source, "first")
+        val nested = storage.folder(top, "second")
+        val selection = ProcedureSource(ProcedureLocation(source), "*", recursive = true, kind = ProcedureEntryKind.FOLDERS,
+            subfoldersOnly = true)
+        val step = ProcedureStep(OperationType.DELETE, listOf(selection))
+        assertThrows(IllegalArgumentException::class.java) {
+            step.copy(sources = listOf(selection.copy(pattern = null))).validate()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            step.copy(sources = listOf(selection.copy(recursive = false))).validate()
+        }
+        assertEquals(listOf(nested), planner.plan(step).single().sources)
+    }
+
     @Test fun `patterns treat regex characters and spaces literally`() = runBlocking {
         val literal = storage.file(source, " [draft]+.txt ", "one")
         storage.file(source, "draft.txt", "two")

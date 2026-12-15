@@ -119,7 +119,7 @@ private fun seeded(seed: Int, dark: Boolean): AccentColors {
 }
 
 @Composable
-private fun rememberColorScheme(mode: ThemeMode, accent: Accent, seed: Int): ColorScheme {
+internal fun rememberColorScheme(mode: ThemeMode, accent: Accent, seed: Int): ColorScheme {
     val dark = mode == ThemeMode.DARK || (mode == ThemeMode.SYSTEM && isSystemInDarkTheme())
     val context = LocalContext.current
     return remember(mode, accent, seed, dark, context) {

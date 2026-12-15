@@ -37,28 +37,11 @@ import com.lunaexplorer.app.model.Accent
 import com.lunaexplorer.app.model.HIDDEN_FADE_PERCENT
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.SyntaxScheme
-import com.lunaexplorer.app.model.ThemeMode
 import kotlin.math.round
 
 @Composable
 internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
-    SettingsSectionHeading("Theme", divider = false)
-    ThemeMode.entries.forEach { mode ->
-        ChoiceRow(
-            when (mode) { ThemeMode.SYSTEM -> "Follow system"; ThemeMode.LIGHT -> "Light"; ThemeMode.DARK -> "Dark" },
-            mode == preferences.theme,
-        ) { onChange(preferences.copy(theme = mode)) }
-    }
-    Spacer(Modifier.height(10.dp))
-    FlowRow(Modifier.settingsSearchAnchor("Accent"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Accent.entries.forEach { accent ->
-            FilterChip(
-                selected = preferences.accent == accent,
-                onClick = { onChange(preferences.copy(accent = accent)) },
-                label = { Text(accent.label) },
-            )
-        }
-    }
+    LunaColors(preferences, onChange)
     if (preferences.accent == Accent.CUSTOM) {
         Spacer(Modifier.height(10.dp))
         ColourPicker(preferences.accentSeed) { onChange(preferences.copy(accentSeed = it)) }

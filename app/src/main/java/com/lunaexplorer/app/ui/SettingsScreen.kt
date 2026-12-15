@@ -233,14 +233,17 @@ internal fun SettingsScreen(
                             }
                             SettingsPage.TRANSFER -> SettingsTransferPage(state, viewModel, actions, location.exportCategory)
                             SettingsPage.LOGS -> DebugLogSettings(recordingLog, viewModel) { viewingLog = true }
-                            SettingsPage.ADVANCED -> AdvancedSettings(preferences, onChange, viewModel::showMessage)
-                            SettingsPage.ABOUT -> AboutSettings { confirmReset = true }
+                            SettingsPage.ADVANCED -> AdvancedSettings(preferences, onChange, viewModel::showMessage) {
+                                confirmReset = true
+                            }
+                            SettingsPage.ABOUT -> LunaAbout { location = location.copy(detail = SettingsDetail.LICENSES) }
                         }
                     }
                 }
                 BackHandler(enabled = searching, onBack = leave)
                 Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
 
+                if (!searching && location.detail == SettingsDetail.LICENSES) OpenSourceLicenses(leave)
                 if (!searching && location.detail == SettingsDetail.FOLDERS) {
                     AlertDialog(
                         onDismissRequest = leave,

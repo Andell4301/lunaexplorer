@@ -1,21 +1,14 @@
 package com.lunaexplorer.app.work
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
-import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.lunaexplorer.app.LunaApplication
-import com.lunaexplorer.app.MainActivity
-import com.lunaexplorer.app.R
 import com.lunaexplorer.app.debug.DebugLog
+import com.lunaexplorer.app.model.OperationProgress
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.withLock
@@ -25,7 +18,14 @@ private fun StorageFailureDetail.reportText(): String = when (this) {
     StorageFailureDetail.MissingStrongETag -> "Strong ETag unavailable"
 }
 
+private fun ProcedureStep.reportTitle() = label.ifEmpty {
+    if (deleteEmptyFolders) "delete empty folders"
+    else (copyChanges?.let { "Copy changes" } ?: tagAction?.change?.label ?: control?.name ?: type.name)
+        .lowercase().replace('_', ' ')
+}
+
 class OperationWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
+    private val notifications by lazy { OperationNotifications(applicationContext) }
     private val graph get() = (applicationContext as LunaApplication).graph
     override suspend fun doWork(): Result = graph.queue.execution.withLock {
         graph.queue.recoverInterrupted()
@@ -43,6 +43,8 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
         }
         while (currentCoroutineContext().isActive) {
             val request = graph.database.claimNext() ?: break
+            val vault = request.involvesVault
+            val tracker = OperationProgressTracker(request)
             var completedMutation = false
             var annotationUpdateFailed = false
             var stepType: OperationType? = null
@@ -53,8 +55,18 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                 supervisorScope {
                     val job = async(start = CoroutineStart.LAZY) {
                         if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
+                        var lastCancelCheck = 0L
                         val emit: suspend (OperationEvent) -> Unit = { event ->
-                            record(event, request)
+                            // Cleanup journal writes must still run after cancellation.
+                            if (event is OperationEvent.Progress) {
+                                val now = System.nanoTime()
+                                if (lastCancelCheck == 0L || now - lastCancelCheck >= 100_000_000L) {
+                                    lastCancelCheck = now
+                                    if (graph.database.isCancelled(event.requestId)) throw CancellationException("Cancelled by user")
+                                }
+                            }
+                            tracker.record(event)
+                            record(event, vault, request.overwriteSource)
                             if (event is OperationEvent.SourceChanged) {
                                 completedMutation = true
                                 try {
@@ -92,32 +104,43 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                             ProcedureExecution(ProcedurePlanner(graph.providers, graph.annotations, graph.procedures), graph.engine).run(request,
                                 onStep = { number, step ->
                                     if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
+                                    tracker.step(number)
                                     stepType = step.type.takeIf { step.control == null }
                                     stepDestination = null
-                                    val action = step.copyChanges?.let { "Copy changes" } ?: step.tagAction?.change?.label
-                                        ?: step.control?.name ?: step.type.name
-                                    val title = step.label.ifEmpty { action.lowercase().replace('_', ' ') }
+                                    val title = step.reportTitle()
                                     graph.database.journal(request.id,
                                         "Step $number/${request.steps.size}: $title", emptyList())
                                 }, onEvent = emit, onOperation = { stepDestination = it.destination }, onStepFinished = { number, step, result ->
-                                    val action = step.copyChanges?.let { "Copy changes" } ?: step.tagAction?.change?.label
-                                        ?: step.control?.name ?: step.type.name
-                                    val title = step.label.ifEmpty { action.lowercase().replace('_', ' ') }
+                                    val title = step.reportTitle()
                                     val detail = "Step $number/${request.steps.size}: $title — " +
                                         result.status.name.lowercase() +
                                         if (result.status == ProcedureStepStatus.SKIPPED) " (condition not met)"
                                         else " · ${result.outputCount} items"
                                     graph.database.journal(request.id, detail, emptyList(), detail)
                                 }).also { procedureResult = it }.operation
-                        } else if (request.involvesVault) {
+                        } else if (vault) {
                             DebugLog.duringVaultOperation { graph.engine.run(request, graph.queue.secretFor(request.id), emit) }
                         } else graph.engine.run(request, graph.queue.secretFor(request.id), emit)
                     }
                     graph.queue.running[request.id] = job
-                    val result = job.await()
+                    val reporting = launch {
+                        // Sample the latest state even if the next provider call blocks.
+                        delay(150)
+                        tracker.updates.collect { progress ->
+                            try {
+                                if (graph.database.progress(request.id, progress)) notifications.update(progress)
+                            } catch (cancelled: CancellationException) { throw cancelled }
+                            catch (_: Exception) {
+                                // A missed display update must not interrupt a journalled file operation.
+                                currentCoroutineContext().ensureActive()
+                            }
+                            delay(400)
+                        }
+                    }
+                    val result = try { job.await() } finally { reporting.cancelAndJoin() }
                     val conflicts = result.outcomes.filter { it.status == ItemStatus.CONFLICT }
                     val procedure = request.type == OperationType.PROCEDURE
-                    graph.database.saveConflicts(request.id, if (procedure) emptyList() else conflicts, request.involvesVault)
+                    graph.database.saveConflicts(request.id, if (procedure) emptyList() else conflicts, vault)
                     val status = when {
                         conflicts.isNotEmpty() && !procedure -> "CONFLICT"
                         annotationUpdateFailed -> "PARTIAL"
@@ -133,9 +156,9 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                         else emptyList())
                     val detail = if (procedure) {
                         requireNotNull(procedureResult).summary() + if (counts.isEmpty()) "" else " · $counts"
-                    } else if (request.involvesVault) counts else conflicts.firstOrNull()?.message ?: counts
+                    } else if (vault) counts else conflicts.firstOrNull()?.message ?: counts
                     val report = if (annotationUpdateFailed) "$detail · Could not update some tags or comments" else detail
-                    finish(request, status, report)
+                    finish(request, status, report, tracker.updates.value)
                 }
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
@@ -144,15 +167,15 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                     finish(request, if (byUser) "CANCELLED" else "INTERRUPTED",
                         if (request.overwriteSource) "Overwrite interrupted. Originals may be partially overwritten."
                         else if (byUser) "Cancelled. Completed changes remain; inspect the results."
-                        else "Background execution stopped. Inspect results and staging data before retrying.")
+                        else "Background execution stopped. Inspect results and staging data before retrying.", tracker.updates.value)
                 }
                 currentCoroutineContext().ensureActive()
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 graph.database.reconcileTrash(request.id, emptyList())
-                val detail = if (request.involvesVault) listOfNotNull("Vault operation failed", failure.storageFailureDetail?.reportText()).joinToString(" · ")
+                val detail = if (vault) listOfNotNull("Vault operation failed", failure.storageFailureDetail?.reportText()).joinToString(" · ")
                     else failure.message ?: "Operation failed"
-                finish(request, if (completedMutation) "PARTIAL" else "FAILED", detail)
+                finish(request, if (completedMutation) "PARTIAL" else "FAILED", detail, tracker.updates.value)
             } finally {
                 graph.queue.running.remove(request.id)
                 if (graph.database.queue.value.none { it.id == request.id && it.status == "CONFLICT" }) {
@@ -173,30 +196,16 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
         }
         Result.success()
     }
-    private suspend fun finish(request: OperationRequest, status: String, detail: String) {
-        graph.database.finish(request.id, status, detail)
+    private suspend fun finish(request: OperationRequest, status: String, detail: String, progress: OperationProgress) {
+        graph.database.finish(request.id, status, detail, progress)
         if (request.type == OperationType.PROCEDURE) {
             val title = graph.database.procedureRuns.value.firstOrNull { it.id == request.id }?.title ?: "Procedure"
             ProcedureNotifications(applicationContext).post(request, title, status, detail)
         }
     }
-    private suspend fun record(event: OperationEvent, request: OperationRequest) {
-        val vault = request.involvesVault
-        // Only progress events cancel: the engine's NonCancellable cleanup must still reach its journal writes.
-        if (event is OperationEvent.Progress && graph.database.isCancelled(event.requestId)) {
-            throw CancellationException("Cancelled by user")
-        }
+    private suspend fun record(event: OperationEvent, vault: Boolean, overwriteSource: Boolean) {
         when (event) {
-            is OperationEvent.Started -> graph.database.progress(event.requestId, 0, "", "Starting ${event.totalItems} item(s)")
-            is OperationEvent.Progress -> {
-                val name = if (vault) "Vault operation" else event.currentName
-                // An extraction does not know its member count up front; totalItems is then 0.
-                val items = if (event.totalItems > 0) "Item ${event.completedItems + 1}/${event.totalItems}"
-                    else "Item ${event.completedItems + 1}"
-                graph.database.progress(event.requestId, event.bytesCopied, name,
-                    items + (event.totalBytes?.let { " · ${event.bytesCopied}/$it bytes" } ?: " · total size unknown"))
-                notificationManager().notify(NOTIFICATION_ID, notification(if (vault) name else "Working on $name"))
-            }
+            is OperationEvent.Started, is OperationEvent.Progress -> Unit
             is OperationEvent.Journal -> if (vault) {
                 val phase = event.phase.name.lowercase().replace('_', ' ')
                 graph.database.journal(event.requestId, event.stagingName?.let { "$phase · $it" } ?: phase,
@@ -207,7 +216,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                 if (event.phase != JournalPhase.STAGING || event.artifact == null) event.message else null,
                 source = event.source, destination = event.destination)
             is OperationEvent.ItemFinished -> if (vault) {
-                val detail = if (request.overwriteSource && event.outcome.status != ItemStatus.SUCCESS &&
+                val detail = if (overwriteSource && event.outcome.status != ItemStatus.SUCCESS &&
                     event.outcome.destination != null) "Verified copy published; source removal incomplete"
                     else event.outcome.status.name.lowercase()
                 val errno = event.outcome.errno?.let { "${it.call.name.lowercase()} (errno ${it.number})" }
@@ -220,17 +229,10 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
         }
     }
     override suspend fun getForegroundInfo(): ForegroundInfo = foreground("File operations")
-    private fun notificationManager() = applicationContext.getSystemService(NotificationManager::class.java)
-    private fun notification(text: String): Notification {
-        notificationManager().createNotificationChannel(NotificationChannel(CHANNEL, "File operations", NotificationManager.IMPORTANCE_LOW))
-        val open = PendingIntent.getActivity(applicationContext, 0, Intent(applicationContext, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return NotificationCompat.Builder(applicationContext, CHANNEL)
-            .setSmallIcon(R.drawable.ic_operation).setContentTitle("Luna Explorer").setContentText(text)
-            .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
-            .addAction(0, "Manage queue", open).build()
+    private fun foreground(text: String): ForegroundInfo {
+        val notice = notifications.build(OperationProgress(text))
+        return if (Build.VERSION.SDK_INT >= 29)
+            ForegroundInfo(OperationNotifications.ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        else ForegroundInfo(OperationNotifications.ID, notice)
     }
-    private fun foreground(text: String): ForegroundInfo = if (Build.VERSION.SDK_INT >= 29)
-        ForegroundInfo(NOTIFICATION_ID, notification(text), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-    else ForegroundInfo(NOTIFICATION_ID, notification(text))
-    private companion object { const val CHANNEL = "file_operations"; const val NOTIFICATION_ID = 101 }
 }

@@ -44,7 +44,7 @@ internal class FileAnnotations(
         !ref.isVaultEntry && ref.provider != transientProvider &&
             providers.all.any { it.id == ref.provider && Feature.STABLE_KEYS in it.features && it !is DeferredWrites }
 
-    suspend fun snapshot(): Map<NodeRef, FileAnnotation> = database.fileAnnotations().mapValues { it.value.annotation }
+    override suspend fun snapshot(): Map<NodeRef, FileAnnotation> = database.fileAnnotations().mapValues { it.value.annotation }
 
     suspend fun get(refs: Collection<NodeRef>): Map<NodeRef, FileAnnotation> =
         database.fileAnnotations(refs).mapValues { it.value.annotation }

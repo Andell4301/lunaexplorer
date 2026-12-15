@@ -141,11 +141,17 @@ class VaultImageGalleryTest : RobolectricBrowserUiTest() {
                 moveBy(Offset(-width * .2f, 0f))
                 moveBy(Offset(-width * .5f, 0f))
             }
+            val neighbor = compose.onNodeWithContentDescription(pictures[1].name)
+            awaitCondition("Neighbor visible during drag", 5_000) { neighbor.isDisplayed() }
+            compose.mainClock.autoAdvance = false
             try {
-                awaitCondition("Neighbor visible during drag", 5_000) {
-                    compose.onNodeWithContentDescription(pictures[1].name).isDisplayed()
+                window.performTouchInput { up() }
+                // Waiting for idle would miss a single loading frame when the pager settles.
+                repeat(60) {
+                    compose.mainClock.advanceTimeByFrame()
+                    neighbor.assertIsDisplayed()
                 }
-            } finally { window.performTouchInput { up() } }
+            } finally { compose.mainClock.autoAdvance = true }
             loaded(1, listOf(1, 2))
             compose.onNodeWithContentDescription(pictures[1].name).performTouchInput { swipeLeft() }
             loaded(2, listOf(1, 2, 3))

@@ -10,6 +10,7 @@ import com.lunaexplorer.app.model.Bookmark
 import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.BrowserTab
+import com.lunaexplorer.app.model.OperationProgress
 import com.lunaexplorer.app.model.Crumb
 import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Preferences
@@ -59,6 +60,22 @@ class LunaDatabaseTest {
 
     private fun operation(type: OperationType = OperationType.COPY) =
         OperationRequest(type = type, sources = listOf(source), destination = destination)
+
+    @Test fun `live progress survives queue refresh and cannot overwrite a finished operation`() = runBlocking {
+        val request = operation()
+        database.enqueue(request, "Copy")
+        database.claimNext()
+        val progress = OperationProgress("Copying", "file", bytes = 250, totalBytes = 1000, transferred = 250)
+        assertTrue(database.progress(request.id, progress))
+        database.enqueue(operation(), "Another copy")
+        assertEquals(25, database.queue.value.first { it.id == request.id }.progress?.percent)
+        database.finish(request.id, "SUCCEEDED", "Done", progress.copy(transferred = 1000))
+        assertFalse(database.progress(request.id, progress))
+        val finished = database.queue.value.first { it.id == request.id }
+        assertNull(finished.progress)
+        assertEquals(1000L, finished.bytes)
+        assertEquals("Done", finished.detail)
+    }
 
     @Test fun `vault jobs and conflict names stay in memory until the volume is locked`() = runBlocking {
         val vault = NodeRef("vault-test", "opaque")

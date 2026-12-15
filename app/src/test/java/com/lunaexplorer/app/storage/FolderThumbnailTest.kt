@@ -7,10 +7,13 @@ import android.graphics.Paint
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.StorageProvider
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
@@ -18,6 +21,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -33,6 +37,9 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
@@ -58,6 +65,30 @@ class FolderThumbnailTest {
     }
 
     private fun entryOf(file: File) = runBlocking { local.stat(requireNotNull(local.referenceTo(file.path))) }
+
+    @Test fun `a visible row uses its in-flight local import preview`() = runBlocking {
+        picture(temporary.root, "next.png", Color.GREEN)
+        val item = entryOf(File(temporary.root, "next.png"))
+        val opened = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val source = object : StorageProvider by local, PathAddressable by local {
+            override fun pathOf(ref: NodeRef): String? {
+                calls.incrementAndGet()
+                opened.complete(Unit)
+                check(release.await(5, TimeUnit.SECONDS))
+                return local.pathOf(ref)
+            }
+        }
+        val loader = ThumbnailLoader(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(source)))
+        launch { loader.preloadLocalPicture(item, 48) }
+        val visible = try {
+            withTimeout(5_000) { opened.await() }
+            async(start = CoroutineStart.UNDISPATCHED) { loader.load(item, 48) }
+        } finally { release.countDown() }
+        assertEquals(Color.GREEN, requireNotNull(visible.await()).getPixel(0, 0))
+        assertEquals(1, calls.get())
+    }
 
     @Test fun `a folder of pictures previews as a picture of its own`() {
         val loader = loader()

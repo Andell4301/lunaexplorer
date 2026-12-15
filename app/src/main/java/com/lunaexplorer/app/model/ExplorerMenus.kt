@@ -25,6 +25,7 @@ enum class ExplorerAction(val label: String) {
     NEW_TAB("New tab"),
     PROPERTIES("Properties"),
     COMPARE_FOLDERS("Compare folders"),
+    STORED_PROCEDURES("Stored procedures"),
     SYSTEM_FILES("Open in system files app"),
     TERMINAL_HERE("Open terminal here"),
     TERMINAL("Terminal"),
@@ -61,9 +62,16 @@ enum class ExplorerAction(val label: String) {
 }
 
 @Serializable
-data class ExplorerMenus(val layouts: Map<ExplorerSurface, List<ExplorerAction>> = emptyMap()) {
-    fun actions(surface: ExplorerSurface): List<ExplorerAction> =
-        layouts[surface]?.let { normalize(surface, it) } ?: defaultActions(surface)
+data class ExplorerMenus(
+    val layouts: Map<ExplorerSurface, List<ExplorerAction>> = emptyMap(),
+    private val locationVersion: Int = 0,
+) {
+    fun actions(surface: ExplorerSurface): List<ExplorerAction> {
+        val saved = layouts[surface] ?: return defaultActions(surface)
+        // Older custom menus predate procedure shortcuts and could not explicitly hide them.
+        val upgraded = if (surface == ExplorerSurface.LOCATION_MENU && locationVersion == 0) saved + STORED_PROCEDURES else saved
+        return normalize(surface, upgraded)
+    }
 
     fun available(surface: ExplorerSurface): List<ExplorerAction> = when (surface) {
         ExplorerSurface.LOCATION_MENU -> locationActions
@@ -71,9 +79,11 @@ data class ExplorerMenus(val layouts: Map<ExplorerSurface, List<ExplorerAction>>
     }
 
     fun withActions(surface: ExplorerSurface, actions: List<ExplorerAction>): ExplorerMenus =
-        copy(layouts = layouts + (surface to normalize(surface, actions)))
+        copy(layouts = layouts + (surface to normalize(surface, actions)),
+            locationVersion = if (surface == ExplorerSurface.LOCATION_MENU) 1 else locationVersion)
 
-    fun reset(surface: ExplorerSurface): ExplorerMenus = copy(layouts = layouts - surface)
+    fun reset(surface: ExplorerSurface): ExplorerMenus = copy(layouts = layouts - surface,
+        locationVersion = if (surface == ExplorerSurface.LOCATION_MENU) 0 else locationVersion)
 
     fun isCustomized(surface: ExplorerSurface): Boolean = surface in layouts
 
@@ -84,7 +94,8 @@ data class ExplorerMenus(val layouts: Map<ExplorerSurface, List<ExplorerAction>>
 }
 
 private val locationActions = listOf(NEW_FOLDER, NEW_FILE, IMPORT_VAULT, FILTER, VIEW_SORT, HIDDEN_FILES,
-    SELECT_ALL, REFRESH, FORWARD, BOOKMARK, PIN_HOME, NEW_TAB, PROPERTIES, COMPARE_FOLDERS, RECOVER_HIDDEN_FILES, SYSTEM_FILES, TERMINAL_HERE, TERMINAL,
+    SELECT_ALL, REFRESH, FORWARD, BOOKMARK, PIN_HOME, NEW_TAB, PROPERTIES, COMPARE_FOLDERS, STORED_PROCEDURES,
+    RECOVER_HIDDEN_FILES, SYSTEM_FILES, TERMINAL_HERE, TERMINAL,
     VAULT_THUMBNAILS, VAULT_CONFIG, VAULT_SCREENSHOTS, BOOKMARK_VAULT, LOCK_VAULT, GOCRYPTFS_VAULT, CRYPTOMATOR_VAULT)
 
 private val selectionActions = listOf(OPEN, GO_TO_LOCATION, TERMINAL_HERE, COPY, COPY_ARCHIVE_MEMBERS, MOVE,

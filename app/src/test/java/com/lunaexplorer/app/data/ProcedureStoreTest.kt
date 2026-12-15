@@ -21,8 +21,12 @@ import com.lunaexplorer.core.OperationEngine
 import com.lunaexplorer.core.OperationRequest
 import com.lunaexplorer.core.ProcedureCopyChanges
 import com.lunaexplorer.core.ProcedureExecution
+import com.lunaexplorer.core.ProcedureField
+import com.lunaexplorer.core.ProcedureFilters
+import com.lunaexplorer.core.ProcedureRule
 import com.lunaexplorer.core.ProcedurePlanner
 import com.lunaexplorer.core.ProviderRegistry
+import com.lunaexplorer.core.inFolder
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -63,6 +67,30 @@ class ProcedureStoreTest {
     private fun reopen() {
         store.close()
         store = ProcedureStore(context, databaseName) { now }
+    }
+
+    @Test fun `a scheduled shortcut needs fixed locations and a manual shortcut stays reusable after reopening`() = runBlocking {
+        val fixed = StoredProcedure(name = "Clean", steps = listOf(step), showInFolderMenu = true, schedule = schedule)
+        store.save(fixed)
+        val source = step.sources.single().copy(location = ProcedureLocation.currentFolder(listOf(" inbox ")),
+            filters = ProcedureFilters(rules = listOf(ProcedureRule(ProcedureField.COMMENT, value = "expired"))))
+        val dynamic = fixed.copy(steps = listOf(step.copy(sources = listOf(source))))
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { store.save(dynamic) } }
+        assertEquals(fixed, store.get(fixed.id))
+        assertTrue(store.hasScheduled())
+
+        val manual = dynamic.copy(schedule = schedule.copy(enabled = false))
+        store.save(manual)
+        reopen()
+        val restored = store.list().single()
+        assertEquals(manual, restored)
+        assertFalse(store.hasScheduled())
+        for (target in listOf(NodeRef("local", "first"), NodeRef("sftp", "second"))) {
+            val bound = restored.steps.inFolder(target).single().sources.single()
+            assertEquals(target, bound.location.ref)
+            assertEquals(source.location.children, bound.location.children)
+            assertEquals(source.filters, bound.filters)
+        }
     }
 
     @Test fun `editing a procedure preserves its place and scheduled occurrence after reopening`() = runBlocking {

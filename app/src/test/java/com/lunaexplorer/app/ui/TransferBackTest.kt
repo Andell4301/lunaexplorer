@@ -51,7 +51,7 @@ class TransferBackTest {
 
         compose.onNodeWithText("Export and import").performScrollTo().performClick()
         compose.waitForIdle()
-        compose.onNodeWithText("Export").performScrollTo().performClick()
+        compose.onNodeWithText("Export settings").performScrollTo().performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Appearance").performScrollTo().performClick()
         compose.waitForIdle()
