@@ -85,15 +85,8 @@ class MediaMetadataUiTest : RobolectricBrowserUiTest() {
         compose.onNodeWithText("Clear").performClick()
         compose.onNodeWithText("Comments").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Save a copy").performClick()
-        awaitText("Go to same folder")
-        compose.onNodeWithText("Go to same folder").performClick()
-        awaitText(fixture.directory.absolutePath)
-        compose.onNode(hasText("Choose this folder") and dialog).assertExists()
-        awaitText("alpha")
-        compose.onNode(hasText("alpha") and hasClickAction() and dialog).performClick()
+        chooseAlphaFolder()
         val output = fixture.directory.resolve("alpha/camera-metadata.jpg")
-        awaitText(output.parentFile!!.absolutePath)
-        compose.onNode(hasText("Choose this folder") and dialog and isEnabled()).performClick()
         compose.onNode(hasText("Save") and dialog).performClick()
         awaitText("Saved")
 
@@ -120,12 +113,7 @@ class MediaMetadataUiTest : RobolectricBrowserUiTest() {
         compose.onNode(hasText("Clear") and dialog).performClick()
         compose.onNode(hasText("Comments") and dialog).performScrollTo().performClick()
         compose.onNodeWithContentDescription("Save copies").performClick()
-        awaitText("Go to same folder")
-        compose.onNodeWithText("Go to same folder").performClick()
-        awaitText("alpha")
-        compose.onNode(hasText("alpha") and hasClickAction() and dialog).performClick()
-        awaitText(fixture.directory.resolve("alpha").absolutePath)
-        compose.onNode(hasText("Choose this folder") and dialog and isEnabled()).performClick()
+        chooseAlphaFolder()
         compose.onNode(hasText("Save") and dialog).performClick()
         awaitText("Saved")
 
@@ -185,6 +173,24 @@ class MediaMetadataUiTest : RobolectricBrowserUiTest() {
         compose.onNode(hasText("Continue") and choice).performClick()
         awaitText("Close")
         assertNull(shadowOf(compose.activity).peekNextStartedActivity())
+    }
+
+    private fun chooseAlphaFolder() {
+        val dialog = hasAnyAncestor(isDialog())
+        fun clickInPicker(label: String) {
+            // The browser behind the picker already contains an "alpha" row.
+            val target = hasText(label) and hasClickAction() and dialog and isEnabled()
+            awaitCondition("Picker is ready for $label", 15_000) {
+                compose.onAllNodes(target).fetchSemanticsNodes().size == 1
+            }
+            compose.onNode(target).performClick()
+        }
+        clickInPicker("Go to same folder")
+        awaitText(fixture.directory.absolutePath)
+        compose.onNode(hasText("Choose this folder") and dialog).assertExists()
+        clickInPicker("alpha")
+        awaitText(fixture.directory.resolve("alpha").absolutePath)
+        clickInPicker("Choose this folder")
     }
 
     private fun openMetadata() {
